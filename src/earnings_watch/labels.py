@@ -135,7 +135,7 @@ def format_status_label(status: str) -> str:
 
 
 def format_document_role(role: str) -> str:
-    raw = (role or "").strip().lower()
+    raw = (role or "").strip().lower().replace("_", "-")
     if not raw:
         return ""
     return _DOC_ROLE_LABELS.get(raw, raw.replace("-", " ").title())

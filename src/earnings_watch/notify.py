@@ -202,6 +202,10 @@ def urgent_transition(db, identifier):
     return None
 
 
+def _brief_material_signature(event: dict) -> tuple:
+    return (timing_signature(event), event.get("time_hint"), event.get("date_precision"))
+
+
 def _curate_brief_changes(
     db,
     raw_changes: list[dict],
@@ -235,7 +239,11 @@ def _curate_brief_changes(
         latest_date = str(latest_doc.get("date") or "")
         prior_date = str(prior_doc.get("date") or "") if prior_doc else ""
         if latest_change == "removed":
-            if latest_date and latest_date < today_iso:
+            if (
+                latest_date
+                and latest_date < today_iso
+                and (not prior_date or prior_date < today_iso)
+            ):
                 continue
             if prior_doc is None:
                 suppressed += 1
@@ -253,7 +261,7 @@ def _curate_brief_changes(
                 net_change = "added"
                 previous = None
             else:
-                if timing_signature(prior_doc) == timing_signature(latest_doc):
+                if _brief_material_signature(prior_doc) == _brief_material_signature(latest_doc):
                     suppressed += 1
                     continue
                 net_change = "redated" if prior_date != latest_date else "updated"

@@ -157,7 +157,9 @@ def _format_event_time(event: dict[str, Any], timezone_name: str) -> str:
 
 def _issuer_label(item: dict[str, Any]) -> str:
     ticker = str(item.get("ticker") or "").strip()
-    company = str(item.get("issuer_name") or item.get("name") or "").strip()
+    company = str(
+        item.get("issuer_name") or item.get("company_name") or item.get("name") or ""
+    ).strip()
     if ticker and company and company.lower() != ticker.lower():
         return f"{ticker} · {company}"
     return ticker or company

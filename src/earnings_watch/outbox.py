@@ -272,18 +272,24 @@ def _eligible(
         payload = json.loads(row["payload"])
         mutated = False
         if row["kind"] in {"brief", "weekly_brief"}:
-            payload["events"] = [e for e in payload.get("events", []) if e["issuer_key"] in keys]
+            before_changes_len = len(payload.get("changes") or [])
+            payload["events"] = [
+                e for e in (payload.get("events") or []) if e["issuer_key"] in keys
+            ]
             payload["changes"] = [
-                c for c in payload.get("changes", []) if c["doc"]["issuer_key"] in keys
+                c for c in (payload.get("changes") or []) if c["doc"]["issuer_key"] in keys
             ]
             payload["documents"] = [
                 d
-                for d in payload.get("documents", [])
+                for d in (payload.get("documents") or [])
                 if db.execute(
                     f"SELECT 1 FROM events WHERE id=? AND source_key IN (SELECT source_key FROM follows f WHERE person=?{holdings_clause} AND NOT EXISTS (SELECT 1 FROM mutes m WHERE m.person=f.person AND m.ticker=f.ticker AND (m.exchange='' OR m.exchange=f.exchange)))",
                     (d["event_id"], person),
                 ).fetchone()
             ]
+            if not include_holdings or len(payload["changes"]) != before_changes_len:
+                payload.pop("suppressed_updates_count", None)
+                payload.pop("omitted_changes_count", None)
             mutated = True
         if not include_holdings:
             if payload.get("has_holdings"):
@@ -291,14 +297,39 @@ def _eligible(
                 mutated = True
             items_to_strip = [
                 payload.get("event"),
-                *payload.get("events", []),
-                *(ch.get("doc") for ch in payload.get("changes", []) if isinstance(ch, dict)),
-                *payload.get("documents", []),
+                payload.get("previous"),
+                *(payload.get("events") or []),
+                *(ch.get("doc") for ch in (payload.get("changes") or []) if isinstance(ch, dict)),
+                *(
+                    ch.get("previous")
+                    for ch in (payload.get("changes") or [])
+                    if isinstance(ch, dict)
+                ),
+                *(payload.get("documents") or []),
             ]
             for ev in items_to_strip:
                 if isinstance(ev, dict) and "holding" in (ev.get("why_followed") or []):
                     ev["why_followed"] = [w for w in ev["why_followed"] if w != "holding"]
                     mutated = True
+            if row["kind"] in {"brief", "weekly_brief"}:
+                change_rank = {"redated": 0, "removed": 1, "added": 2, "updated": 3}
+                payload["events"] = sorted(
+                    payload.get("events") or [],
+                    key=lambda ev: (
+                        str(ev.get("date") or "9999-99-99"),
+                        str(ev.get("release_time") or "99:99"),
+                        str(ev.get("ticker") or ""),
+                    ),
+                )
+                payload["changes"] = sorted(
+                    payload.get("changes") or [],
+                    key=lambda item: (
+                        change_rank.get(str(item.get("change") or ""), 9),
+                        str((item.get("doc") or {}).get("date") or "9999-99-99"),
+                        str((item.get("doc") or {}).get("ticker") or ""),
+                    ),
+                )
+                mutated = True
         if mutated:
             row["payload"] = encode(payload)
             db.execute(

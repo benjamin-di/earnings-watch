@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import source
 from earnings_watch.labels import (
     format_document_role,
     format_event_summary,
@@ -17,6 +18,7 @@ from earnings_watch.model.events import (
     Event,
     EventStatus,
     EventType,
+    TimeHint,
 )
 from earnings_watch.notify import notices
 from earnings_watch.outbox import deliver, enqueue
@@ -83,6 +85,7 @@ def test_label_humanization_handles_real_world_slugs():
     assert format_event_title("ALPHA", "2026-egm", "agm") == "ALPHA · 2026 EGM"
     assert format_status_label("ir-confirmed") == "Confirmed"
     assert format_document_role("release") == "Earnings Release"
+    assert format_document_role("press_release") == "Press Release"
 
 
 def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(seeded):
@@ -348,3 +351,146 @@ def test_brief_footer_links_prefer_digests_external_url_and_reject_unsafe_urls(t
     assert "javascript:alert" not in unsafe.html
     assert "http://insecure.example.com" not in unsafe.html
     assert "http://insecure.example.com" not in unsafe.text
+
+
+@pytest.mark.asyncio
+async def test_outbox_revocation_strips_counts_and_resorts_holding_side_channel(seeded):
+    Catalogue(seeded.db).put_source(source("beta", "BETA", "XNAS"))
+    PersonalStore(seeded.db, "alice").watch("ALPHA", "XNAS")
+    PersonalStore(seeded.db, "alice").watch("BETA", "XNAS")
+    sync_holdings(seeded.db, "alice", "portfolio", [{"ticker": "ALPHA", "exchange": "XNAS"}])
+    prof = accounts.profile(seeded.db, "alice")
+    accounts.preferences(
+        seeded.db,
+        "alice",
+        prof["revision"],
+        prof["settings"] | {"results": False, "brief": True, "weekly_brief": False, "hour": 7},
+        "UTC",
+    )
+
+    # Enqueue a brief where dual-followed holding ALPHA (updated, later date) was sorted ahead
+    # of watchlist-only BETA (redated, earlier date) and includes count metadata + previous holding tag.
+    payload = {
+        "day": "2026-12-05",
+        "has_holdings": True,
+        "suppressed_updates_count": 7,
+        "omitted_changes_count": 3,
+        "events": [
+            {
+                "id": "earnings:alpha:2026Q4",
+                "issuer_key": "alpha",
+                "ticker": "ALPHA",
+                "company_name": "Example Components",
+                "period": "2026Q4",
+                "type": "earnings",
+                "date": "2026-12-06",
+                "why_followed": ["holding", "watchlist"],
+            },
+            {
+                "id": "earnings:beta:2026Q4",
+                "issuer_key": "beta",
+                "ticker": "BETA",
+                "company_name": "Beta Synthetic",
+                "period": "2026Q4",
+                "type": "earnings",
+                "date": "2026-12-06",
+                "why_followed": ["watchlist"],
+            },
+        ],
+        "changes": [
+            {
+                "change": "updated",
+                "doc": {
+                    "id": "earnings:alpha:2026Q4",
+                    "issuer_key": "alpha",
+                    "ticker": "ALPHA",
+                    "period": "2026Q4",
+                    "type": "earnings",
+                    "date": "2027-02-10",
+                    "why_followed": ["holding", "watchlist"],
+                },
+                "previous": {
+                    "date": "2027-02-10",
+                    "why_followed": ["holding", "watchlist"],
+                },
+            },
+            {
+                "change": "redated",
+                "doc": {
+                    "id": "earnings:beta:2026Q4",
+                    "issuer_key": "beta",
+                    "ticker": "BETA",
+                    "period": "2026Q4",
+                    "type": "earnings",
+                    "date": "2027-01-15",
+                    "why_followed": ["watchlist"],
+                },
+                "previous": {"date": "2027-01-20"},
+            },
+        ],
+        "documents": [],
+        "sequence": 1,
+        "cutoff": "2026-12-05T08:00:00+00:00",
+    }
+    enqueue(seeded.db, "alice", "brief:2026-12-05", "brief", payload)
+
+    delivered_payloads: list[dict] = []
+
+    class _Capture:
+        async def send(self, _person, _key, _kind, body):
+            delivered_payloads.append(body)
+            return "msg-revoked"
+
+    res = await deliver(seeded.db, "alice", _Capture(), include_holdings=False)
+    assert res["sent"] == ["brief:2026-12-05"]
+    body = delivered_payloads[0]
+    assert "suppressed_updates_count" not in body
+    assert "omitted_changes_count" not in body
+    # BETA (redated) must now sort ahead of ALPHA (updated) after holding priority is removed.
+    assert [c["doc"]["ticker"] for c in body["changes"]] == ["BETA", "ALPHA"]
+    assert "holding" not in body["changes"][1]["previous"].get("why_followed", [])
+
+    rendered = render_email("brief", body, timezone_name="UTC")
+    assert "Example Components" in rendered.html
+    assert "routine refresh" not in rendered.html
+    assert "additional calendar change" not in rendered.html
+
+
+def test_brief_treats_time_hint_change_as_material(seeded):
+    PersonalStore(seeded.db, "alice").watch("ALPHA", "XNAS")
+    prof = accounts.profile(seeded.db, "alice")
+    accounts.preferences(
+        seeded.db,
+        "alice",
+        prof["revision"],
+        prof["settings"] | {"results": False, "brief": True, "weekly_brief": False, "hour": 7},
+        "UTC",
+    )
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    t_now = datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc)
+    cat = Catalogue(seeded.db)
+    base_ev = _make_event("alpha", "ALPHA", period="2027Q1", ev_date=date(2027, 4, 20)).model_copy(
+        update={"time_hint": TimeHint.BMO}
+    )
+    cat.commit_issuer("alpha", [base_ev], run_id="bmo-base")
+    with connect(seeded.db, write=True) as db:
+        max_seq = db.execute("SELECT max(seq) FROM event_revisions").fetchone()[0]
+        db.execute("UPDATE event_revisions SET at=?", ((t0 - timedelta(hours=2)).isoformat(),))
+        db.execute("UPDATE people SET notify_seq=? WHERE id='alice'", (max_seq,))
+        for key in ("baseline:alice", "brief-cutoff:alice"):
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, t0.isoformat()))
+
+    amc_ev = base_ev.model_copy(update={"time_hint": TimeHint.AMC})
+    cat.commit_issuer("alpha", [amc_ev], run_id="amc-update")
+    with connect(seeded.db, write=True) as db:
+        db.execute(
+            "UPDATE event_revisions SET at=? WHERE seq>?",
+            ((t_now - timedelta(hours=1)).isoformat(), max_seq),
+        )
+
+    briefs = [p for _k, kind, p in notices(seeded, "alice", at=t_now) if kind == "brief"]
+    assert len(briefs) == 1
+    assert len(briefs[0]["changes"]) == 1
+    assert briefs[0]["changes"][0]["change"] == "updated"
+    rendered = render_email("brief", briefs[0], timezone_name="UTC")
+    assert "before market open → Tue 20 Apr 2027, after market close" in rendered.html
