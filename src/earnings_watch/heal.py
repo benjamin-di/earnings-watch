@@ -17,7 +17,7 @@ from .ir_harvest import _is_exchange_portal, _source_hosts, extract_link_manifes
 from .llm.runner import AgentTask
 from .model.sources import Source
 from .model.urls import apex_domain, public_url, same_apex
-from .providers.generic_ir import capture
+from .providers.generic_ir import Links, capture
 from .transport import Transport
 
 _CONSUMER_NEWSROOM_SUBDOMAINS = frozenset({"news", "newsroom", "press", "media", "blog", "stories"})
@@ -269,34 +269,90 @@ async def discover_ir_hubs(
     page_url: str | None = None
     page_text = ""
     captured_links: tuple[dict[str, str], ...] = ()
+    prompt_links: list[dict[str, str]] = []
+    cal_host = (urlsplit(source.calendar_url).hostname or "").lower()
+
+    def _normalize_prompt_links(
+        items: Sequence[dict[str, str]],
+    ) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in items:
+            raw_url = item.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                continue
+            if raw_url in seen:
+                continue
+            seen.add(raw_url)
+            text = str(item.get("text") or item.get("title") or "").strip()[:120]
+            context = str(item.get("context") or "").strip()[:180]
+            entry: dict[str, str] = {"url": raw_url, "text": text}
+            if context:
+                entry["context"] = context
+            out.append(entry)
+            if len(out) >= 200:
+                break
+        return out
+
     try:
         resp = await active_transport.get(source.calendar_url)
         if resp.status != 304 and resp.body and "html" in resp.content_type.lower():
             html_body = resp.body.decode("utf-8", errors="replace")
             manifest = extract_link_manifest(resp.url, html_body, max_links=200)
-            captured_links = tuple({"url": entry.url, "title": entry.text} for entry in manifest)
+            captured_links = tuple(
+                {"url": entry.url, "text": entry.text, "context": entry.context}
+                for entry in manifest
+            )
+            # Include same-apex nav/header links for hub discovery (presentations/results menus),
+            # while keeping `captured_links` strictly main-content for non-same-apex corroboration.
+            nav_same_apex: list[dict[str, str]] = []
+            parser = Links(resp.url)
+            parser.feed(html_body)
+            for item in parser.links:
+                u = item.get("url") or ""
+                h = (urlsplit(u).hostname or "").lower()
+                if u and cal_host and same_apex(h, cal_host):
+                    nav_same_apex.append({"url": u, "text": str(item.get("title") or "")})
+            prompt_links = _normalize_prompt_links(list(captured_links) + nav_same_apex)
             converter = html2text.HTML2Text()
             converter.ignore_images, converter.body_width = True, 0
             page_text = converter.handle(html_body)
             page_url = resp.url
         if browser is not None and (
-            page_url is None or len(page_text.strip()) < 100 or not captured_links
+            page_url is None or len(page_text.strip()) < 100 or not prompt_links
         ):
             try:
                 cap = await _browser_read(source.calendar_url)
                 page_url = cap.url
                 page_text = cap.text
-                captured_links = tuple(cap.links[:200])
+                captured_links = tuple(
+                    {
+                        "url": str(item.get("url") or ""),
+                        "text": str(item.get("text") or item.get("title") or ""),
+                    }
+                    for item in cap.links[:200]
+                    if isinstance(item, dict) and item.get("url")
+                )
+                prompt_links = _normalize_prompt_links(captured_links)
             except Exception:
                 pass
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", 0)
-        if browser is not None and (status == 403 or 500 <= status < 600):
+        is_transport_err = type(exc).__module__.startswith("httpx")
+        if browser is not None and (status == 403 or 500 <= status < 600 or is_transport_err):
             try:
                 cap = await _browser_read(source.calendar_url)
                 page_url = cap.url
                 page_text = cap.text
-                captured_links = tuple(cap.links[:200])
+                captured_links = tuple(
+                    {
+                        "url": str(item.get("url") or ""),
+                        "text": str(item.get("text") or item.get("title") or ""),
+                    }
+                    for item in cap.links[:200]
+                    if isinstance(item, dict) and item.get("url")
+                )
+                prompt_links = _normalize_prompt_links(captured_links)
             except Exception:
                 page_url = None
 
@@ -309,8 +365,8 @@ async def discover_ir_hubs(
                 "calendar_url": source.calendar_url,
             },
             "page_url": page_url,
-            "page_text": page_text[:30000],
-            "links": list(captured_links),
+            "page": page_text[:30000],
+            "links": prompt_links,
         }
         result = await runner.run(
             AgentTask(

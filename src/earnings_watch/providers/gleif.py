@@ -12,6 +12,45 @@ from earnings_watch.transport import Transport
 
 _LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
 _GLEIF_BASE = "https://api.gleif.org/api/v1/lei-records"
+_LEGAL_SUFFIX_TOKENS = frozenset(
+    {
+        "ag",
+        "aktiengesellschaft",
+        "asa",
+        "ab",
+        "bv",
+        "co",
+        "company",
+        "corp",
+        "corporation",
+        "gmbh",
+        "inc",
+        "incorporated",
+        "kgaa",
+        "limited",
+        "llc",
+        "lp",
+        "ltd",
+        "nv",
+        "oyj",
+        "plc",
+        "sa",
+        "se",
+        "spa",
+        "srl",
+    }
+)
+_EXCLUDED_CATEGORIES = frozenset({"BRANCH", "FUND"})
+
+
+def _normalize_core_name(raw: str) -> str:
+    collapsed = re.sub(r"\b([a-z])\.\s*(?=[a-z]\.)", r"\1", raw.lower())
+    collapsed = re.sub(r"\b([a-z])\.([a-z])\.([a-z])\.?", r"\1\2\3", collapsed)
+    collapsed = re.sub(r"\b([a-z])\.([a-z])\.?", r"\1\2", collapsed)
+    tokens = re.findall(r"[a-z0-9]+", collapsed)
+    while tokens and tokens[-1] in _LEGAL_SUFFIX_TOKENS:
+        tokens.pop()
+    return " ".join(tokens)
 
 
 def _extract_lei(
@@ -22,6 +61,8 @@ def _extract_lei(
 ) -> str | None:
     if not isinstance(records, list):
         return None
+    target_core = _normalize_core_name(source.name or source.issuer or "")
+    exact_active_matches: list[str] = []
     active_matches: list[str] = []
     other_matches: list[str] = []
     for item in records:
@@ -36,6 +77,14 @@ def _extract_lei(
         entity = attrs.get("entity")
         if not isinstance(entity, dict):
             entity = {}
+        category = str(entity.get("category") or "").strip().upper()
+        if category in _EXCLUDED_CATEGORIES:
+            continue
+        registration = attrs.get("registration")
+        if isinstance(registration, dict):
+            reg_status = str(registration.get("status") or "").strip().upper()
+            if reg_status and reg_status != "ISSUED":
+                continue
         legal_name_obj = entity.get("legalName")
         legal_name = (
             str(legal_name_obj.get("name") or "")
@@ -46,10 +95,15 @@ def _extract_lei(
             continue
         status = str(entity.get("status") or "").strip().upper()
         if status == "ACTIVE":
+            if target_core and _normalize_core_name(legal_name) == target_core:
+                if raw_lei not in exact_active_matches:
+                    exact_active_matches.append(raw_lei)
             if raw_lei not in active_matches:
                 active_matches.append(raw_lei)
         elif raw_lei not in other_matches:
             other_matches.append(raw_lei)
+    if len(exact_active_matches) == 1:
+        return exact_active_matches[0]
     if len(active_matches) == 1:
         return active_matches[0]
     if not active_matches and len(other_matches) == 1:

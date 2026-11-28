@@ -1044,3 +1044,132 @@ def test_canonicalize_tz_maps_gmt_to_utc_and_bst_to_london():
         evidence="Results at 07:00 GMT",
     )
     assert claim.release_tz == "UTC"
+
+
+async def test_gleif_filters_branch_and_fund_and_prefers_exact_core_name():
+    from earnings_watch.providers.gleif import resolve_lei
+
+    src_bank = source(key="euro-bank", ticker="EUBK").model_copy(
+        update={"issuer": "Nordic Bank", "name": "Nordic Bank"}
+    )
+    payload = {
+        "data": [
+            {
+                "id": "52990000000000000001",
+                "attributes": {
+                    "lei": "52990000000000000001",
+                    "entity": {
+                        "legalName": {"name": "Nordic Bank-Stiftung"},
+                        "status": "ACTIVE",
+                        "category": "GENERAL",
+                    },
+                    "registration": {"status": "ISSUED"},
+                },
+            },
+            {
+                "id": "52990000000000000002",
+                "attributes": {
+                    "lei": "52990000000000000002",
+                    "entity": {
+                        "legalName": {"name": "NORDIC BANK Aktiengesellschaft"},
+                        "status": "ACTIVE",
+                        "category": "GENERAL",
+                    },
+                    "registration": {"status": "ISSUED"},
+                },
+            },
+            {
+                "id": "52990000000000000003",
+                "attributes": {
+                    "lei": "52990000000000000003",
+                    "entity": {
+                        "legalName": {"name": "Nordic Bank S.p.A."},
+                        "status": "ACTIVE",
+                        "category": "BRANCH",
+                    },
+                    "registration": {"status": "ISSUED"},
+                },
+            },
+            {
+                "id": "52990000000000000004",
+                "attributes": {
+                    "lei": "52990000000000000004",
+                    "entity": {
+                        "legalName": {"name": "Nordic Bank Finance B.V."},
+                        "status": "ACTIVE",
+                        "category": "GENERAL",
+                    },
+                    "registration": {"status": "ISSUED"},
+                },
+            },
+        ]
+    }
+    transport = _make_transport(
+        {"api.gleif.org"},
+        lambda req: httpx.Response(200, json=payload),
+    )
+    lei = await resolve_lei(src_bank, transport=transport)
+    assert lei == "52990000000000000002"
+
+
+async def test_discover_ir_hubs_uses_sanitized_page_and_text_keys_and_includes_same_apex_nav(
+    tmp_path,
+):
+    import json
+
+    from earnings_watch.heal import IrHubProposal, discover_ir_hubs
+    from earnings_watch.store.database import initialize
+
+    db = tmp_path / "earnings.db"
+    initialize(db)
+    cat = Catalogue(db)
+    src = source(key="nav-issuer", ticker="NAVI").model_copy(
+        update={
+            "issuer": "Nav Issuer",
+            "name": "Nav Issuer",
+            "calendar_url": "https://ir.nav-issuer.example/calendar",
+        }
+    )
+    cat.put_source(src)
+
+    html_doc = (
+        "<html><body>"
+        "<nav><a href='/presentations'>Presentations</a>"
+        "<a href='https://evil.example/nav-spoof'>External Nav</a></nav>"
+        "<main><h1>Financial Calendar</h1>"
+        "<p>Annual results and investor briefings are published on this official IR portal.</p>"
+        "</main></body></html>"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "GetEventList" in str(req.url):
+            return httpx.Response(404)
+        return httpx.Response(200, text=html_doc, headers={"content-type": "text/html"})
+
+    transport = _make_transport({"ir.nav-issuer.example"}, handler)
+
+    seen_prompts: list[dict] = []
+
+    class _Runner:
+        async def run(self, task):
+            seen_prompts.append(json.loads(task.prompt))
+            return AgentResult(
+                IrHubProposal(
+                    presentations_url="https://ir.nav-issuer.example/presentations",
+                    archive_url="https://evil.example/nav-spoof",
+                ),
+                "stub",
+            )
+
+    changed = await discover_ir_hubs(src, cat, _Runner(), transport=transport)
+    assert changed is True
+    assert len(seen_prompts) == 1
+    assert "page" in seen_prompts[0]
+    assert "page_text" not in seen_prompts[0]
+    link_map = {item["url"]: item.get("text") for item in seen_prompts[0]["links"]}
+    assert link_map.get("https://ir.nav-issuer.example/presentations") == "Presentations"
+    assert "https://evil.example/nav-spoof" not in link_map
+
+    saved = next(s for s in cat.sources() if s.key == "nav-issuer")
+    assert saved.presentations_url == "https://ir.nav-issuer.example/presentations"
+    assert saved.archive_url is None
