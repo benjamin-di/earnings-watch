@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.2] - 2026-11-29
+
+### Fixed
+- Compare canonicalized UTC instants in `notify.timing_signature()` instead of raw `release_tz` strings so timezone aliases (such as `EST` vs `America/New_York`) or equivalent cross-timezone clocks in `event_revisions` do not trigger false-positive urgent timing-change emails.
+- Canonicalize legacy timezone abbreviations in `notify.notices()` and `render._format_event_time()` before constructing `ZoneInfo`.
+- Compare `clock_key()` for same-date updates in `engine.reconcile()` so equivalent same-instant clocks are not recorded as `retimed`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.16.1.
+
 ## [0.16.1] - 2026-11-29
 
 ### Fixed
