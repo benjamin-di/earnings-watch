@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.0] - 2026-11-29
+
+### Added
+- Always include `calendar_url` (when not an exchange portal) in `harvest_ir_assets()` so events and webcast pages are harvested alongside results hubs.
+- Add bounded 2-hop crawling on official same-apex event-detail pages with a `T-1..T+14` post-call re-check window to capture official transcript PDFs, inline HTML transcripts, and media links posted after earnings calls.
+- Pre-cache fetched official event-detail HTML and newly discovered `transcript` assets in `ir_asset_cache` during worker harvest so `/internal/ir-assets/{asset_id}/download` serves cached assets without WAF 502s.
+- Surface verified `ir_assets` (transcripts, decks, webcasts, databooks) directly on the Companies tab in `connections.py`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.16.2.
+
 ## [0.16.2] - 2026-11-29
 
 ### Fixed
