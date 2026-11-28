@@ -188,3 +188,50 @@ def test_explicit_calendar_only_and_no_unfollow_deletions(seeded):
     service.unwatch("ALPHA")
     assert not service.calendar_plan()["operations"]
     assert service.person.ledger("delegated")[1][0]["provider_id"] == "owned"
+
+
+def test_outbox_deliver_honors_pref_override(seeded):
+    import asyncio
+    from earnings_watch import outbox
+
+    service = open(seeded, "alice")
+    service.watch("ALPHA")
+    # Default profile settings have brief=False, results=True
+    outbox.enqueue(
+        seeded.db,
+        "alice",
+        "brief:2026-11-28",
+        "brief",
+        {
+            "sequence": 1,
+            "cutoff": "2026-11-28T07:00:00Z",
+            "events": [{"issuer_key": event().issuer_key}],
+            "changes": [],
+            "documents": [],
+        },
+    )
+    outbox.enqueue(
+        seeded.db,
+        "alice",
+        "results:ev-1",
+        "results",
+        {"event": {"id": event().id, "issuer_key": event().issuer_key}},
+    )
+
+    sent_calls: list[tuple[str, str]] = []
+
+    class _FakeNotifier:
+        async def send(self, person: str, key: str, kind: str, payload: dict) -> str:
+            sent_calls.append((key, kind))
+            return f"msg:{key}"
+
+    res = asyncio.run(
+        outbox.deliver(
+            seeded.db,
+            "alice",
+            _FakeNotifier(),
+            pref_override={"brief": True, "results": False},
+        )
+    )
+    assert res["sent"] == ["brief:2026-11-28"]
+    assert sent_calls == [("brief:2026-11-28", "brief")]

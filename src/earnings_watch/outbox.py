@@ -56,15 +56,35 @@ def delivery_lock(path, person):
         os.close(fd)
 
 
-async def deliver(path, person: str, notifier: Notifier, *, include_holdings: bool = True) -> dict:
+async def deliver(
+    path,
+    person: str,
+    notifier: Notifier,
+    *,
+    include_holdings: bool = True,
+    pref_override: dict[str, Any] | None = None,
+) -> dict:
     try:
         with delivery_lock(path, person):
-            return await _deliver(path, person, notifier, include_holdings=include_holdings)
+            return await _deliver(
+                path,
+                person,
+                notifier,
+                include_holdings=include_holdings,
+                pref_override=pref_override,
+            )
     except BlockingIOError:
         return {"sent": [], "unknown": [], "blocked": "delivery already running"}
 
 
-async def _deliver(path, person: str, notifier: Notifier, *, include_holdings: bool = True) -> dict:
+async def _deliver(
+    path,
+    person: str,
+    notifier: Notifier,
+    *,
+    include_holdings: bool = True,
+    pref_override: dict[str, Any] | None = None,
+) -> dict:
     import json
 
     with connect(path) as db:
@@ -87,7 +107,9 @@ async def _deliver(path, person: str, notifier: Notifier, *, include_holdings: b
             if current is None:
                 continue
             row = dict(current)
-            if not _eligible(db, person, row, include_holdings=include_holdings):
+            if not _eligible(
+                db, person, row, include_holdings=include_holdings, pref_override=pref_override
+            ):
                 continue
         ready = getattr(notifier, "ready", None)
         if ready is not None:
@@ -104,7 +126,9 @@ async def _deliver(path, person: str, notifier: Notifier, *, include_holdings: b
             if current is None:
                 continue
             row = dict(current)
-            if not _eligible(db, person, row, include_holdings=include_holdings):
+            if not _eligible(
+                db, person, row, include_holdings=include_holdings, pref_override=pref_override
+            ):
                 continue
             claimed = db.execute(
                 "UPDATE deliveries SET state='unknown',attempts=attempts+1 WHERE person=? AND key=? AND state='pending'",
@@ -219,13 +243,24 @@ def _reconcile(path, person: str, key: str, receipt: dict) -> dict:
     return {"outcome": receipt["outcome"]}
 
 
-def _eligible(db, person, row, *, include_holdings: bool = True):
+def _eligible(
+    db,
+    person,
+    row,
+    *,
+    include_holdings: bool = True,
+    pref_override: dict[str, Any] | None = None,
+):
     import json
 
     if row["kind"] in {"results", "brief", "weekly_brief", "urgent"}:
         pref = json.loads(
             db.execute("SELECT settings FROM profiles WHERE person=?", (person,)).fetchone()[0]
         )
+        if pref_override:
+            for k in ("results", "brief", "weekly_brief", "urgent"):
+                if k in pref_override:
+                    pref[k] = bool(pref_override[k])
         holdings_clause = "" if include_holdings else " AND f.origin NOT LIKE 'holdings:%'"
         keys = {
             r[0]
