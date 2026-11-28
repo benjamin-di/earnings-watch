@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.16.0] - 2026-11-28
+
+### Added
+- Add deterministic GLEIF LEI resolution (`providers/gleif.py`) and extended SEC CIK resolution from verified SEC EDGAR URLs and name matching during maintenance sweeps.
+- Add corroborated IR hub site-mapper (`discover_ir_hubs`) with Q4 JSON feed probing, pre-corroboration domain blocklists, and exact main-content URL corroboration.
+- Add ID-keyed internal IR asset download endpoint (`GET /internal/ir-assets/{asset_id}/download`) backed by a bounded disk blob cache (`/data/ir_asset_cache`) and shared SSRF-safe `Transport` fallback.
+- Add `artifact_coverage()` ledger in `engine/coverage.py` and `FinancialReport.svc` harvesting in `discover_q4_ir_assets()`.
+
+### Fixed
+- Raise HKEXnews lookback window to 420 days, widen annual (`Q4`/`FQ4`/`H2`) cadence anchor tolerance to 75 days, prioritize future/current `.ics` links (`_MAX_ICS_LINKS=20`), and separate Fixed Income calls from Analyst earnings calls.
+- Canonicalize event timezones (`GMT` -> `UTC`, `BST` -> `Europe/London`, US/EU abbreviations), deduplicate UTC-equivalent `timing_disputes`, freeze past event dates, clear stale `timing_issue` flags, and deduplicate dividend/CMD/conference events.
+- Persist `ir_seen_urls` only after successful classification in bounded chunks, support empty-anchor IR asset links, include discovered hub hosts in `issuer_hosts` during the same sweep, and exclude streaming embeds (`youtube.com`, `vimeo.com`, `.m3u8`) from direct media URLs.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.15.1.
+
 ## [0.15.1] - 2026-11-28
 
 ### Fixed
