@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.16.1] - 2026-11-29
+
+### Fixed
+- Filter `BRANCH` and `FUND` entities and non-`ISSUED` registrations in `providers/gleif.py` and prefer a unique active exact core-name match after stripping standard corporate legal suffixes.
+- Align `discover_ir_hubs()` prompt fields (`page` and `{url, text, context}` link entries) with prompt sanitizers, include same-apex navigation links in the hub-discovery prompt while preserving strict main-content corroboration for external URLs, and fall back to `browser.read()` on `httpx` transport errors.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.16.0.
+
 ## [0.16.0] - 2026-11-28
 
 ### Added
