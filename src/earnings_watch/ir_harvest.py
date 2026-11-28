@@ -25,10 +25,7 @@ _CHROME_TAGS = frozenset(
     {"header", "nav", "footer", "script", "style", "noscript", "svg", "template"}
 )
 _CONTAINER_TAGS = frozenset({"tr", "li", "article", "section", "div"})
-_DIRECT_MEDIA_EXT_RE = re.compile(r"\.(?:mp3|m4a|wav|ogg|opus|mp4|m3u8)$", re.I)
-_DIRECT_MEDIA_HOSTS = frozenset(
-    {"youtube.com", "www.youtube.com", "youtu.be", "vimeo.com", "player.vimeo.com"}
-)
+_DIRECT_MEDIA_EXT_RE = re.compile(r"\.(?:mp3|m4a|wav|ogg|opus|mp4)$", re.I)
 _ALLOWED_CATEGORIES = frozenset(
     {
         "presentation",
@@ -43,13 +40,11 @@ _ALLOWED_CATEGORIES = frozenset(
     }
 )
 _MAX_SEEN_URLS = 1000
+_DELTA_CHUNK_SIZE = 100
 
 
 def is_direct_media_url(url: str) -> bool:
     parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    if host in _DIRECT_MEDIA_HOSTS:
-        return True
     return bool(_DIRECT_MEDIA_EXT_RE.search(parsed.path))
 
 
@@ -210,7 +205,7 @@ class _DeltaBatch(BaseModel):
     items: list[_DeltaItem] = Field(default_factory=list, max_length=100)
 
 
-async def classify_ir_delta(
+async def _classify_ir_delta_chunk(
     source: Source,
     page_url: str,
     manifest: Sequence[LinkManifestEntry],
@@ -218,10 +213,10 @@ async def classify_ir_delta(
     *,
     event_id: str | None = None,
     model: str | None = None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Classify newly discovered IR links in 1 non-agentic JSON call (0 calls if empty)."""
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Classify one chunk (<= 100 links) in 1 non-agentic JSON call, returning (assets, calls, ok)."""
     if not manifest or not _is_official_page(source, page_url):
-        return [], 0
+        return [], 0, False
 
     by_url = {entry.url: entry for entry in manifest}
     compact_links = [
@@ -234,7 +229,8 @@ async def classify_ir_delta(
             system=(
                 "Classify newly discovered investor-relations links for this issuer. "
                 "Include only official presentation, transcript, results_release, databook, "
-                "audio_replay (direct mp3/m4a/mp4/m3u8/YouTube/Vimeo), or webcast_page links. "
+                "audio_replay (direct downloadable .mp3/.m4a/.wav/.ogg/.opus/.mp4 files only), "
+                "or webcast_page (HTML webcast/YouTube/Vimeo/HLS .m3u8 pages) links. "
                 "Ignore navigation, legal, social, and unrelated links. "
                 "Quote evidence verbatim from text or context. Never invent URLs."
             ),
@@ -251,7 +247,7 @@ async def classify_ir_delta(
     )
     calls = 2 if result.repaired else 1
     if result.parsed is None:
-        return [], calls
+        return [], calls, False
 
     parsed = _DeltaBatch.model_validate(result.parsed)
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -268,6 +264,8 @@ async def classify_ir_delta(
         category = item.category.strip().lower().replace("-", "_").replace(" ", "_")
         if category not in _ALLOWED_CATEGORIES:
             continue
+        if category == "audio_replay" and not is_direct_media_url(norm_url):
+            category = "webcast_page"
         haystack = " ".join(f"{entry.text} {entry.context}".split()).casefold()
         needle = " ".join(item.evidence.split()).casefold()
         if not needle or needle not in haystack:
@@ -289,7 +287,82 @@ async def classify_ir_delta(
                 "first_seen": now_iso,
             }
         )
-    return verified, calls
+    return verified, calls, True
+
+
+async def classify_ir_delta(
+    source: Source,
+    page_url: str,
+    manifest: Sequence[LinkManifestEntry],
+    runner: AgentRunner,
+    *,
+    event_id: str | None = None,
+    model: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Classify newly discovered IR links in non-agentic JSON chunks of <= 100 links."""
+    if not manifest or not _is_official_page(source, page_url):
+        return [], 0
+    verified: list[dict[str, Any]] = []
+    total_calls = 0
+    for start in range(0, len(manifest), _DELTA_CHUNK_SIZE):
+        chunk = manifest[start : start + _DELTA_CHUNK_SIZE]
+        items, calls, _ = await _classify_ir_delta_chunk(
+            source,
+            page_url,
+            chunk,
+            runner,
+            event_id=event_id,
+            model=model,
+        )
+        total_calls += calls
+        verified.extend(items)
+    return verified, total_calls
+
+
+def _classify_q4_doc(title: str, meta: str, url: str) -> str | None:
+    lower_meta = f"{title} {meta}".lower()
+    path_lower = (urlsplit(url).path or "").lower()
+    if "transcript" in lower_meta or "prepared remarks" in lower_meta:
+        return "transcript"
+    if path_lower.endswith((".xlsx", ".xls", ".csv")) or any(
+        k in lower_meta
+        for k in (
+            "databook",
+            "data book",
+            "supplemental",
+            "spreadsheet",
+            "excel",
+            "financial tables",
+            "fact sheet",
+            "factbook",
+        )
+    ):
+        return "databook"
+    if any(k in lower_meta for k in ("annual report", "form 10-k", "10-k", "form 20-f", "20-f")):
+        return "annual_report"
+    if any(k in lower_meta for k in ("interim report", "half-year report", "half year report")):
+        return "interim_report"
+    if any(k in lower_meta for k in ("quarterly report", "form 10-q", "10-q")):
+        return "quarterly_report"
+    if any(
+        k in lower_meta
+        for k in (
+            "press release",
+            "earnings release",
+            "news release",
+            "results release",
+            "financial results",
+            "earnings announcement",
+        )
+    ):
+        return "results_release"
+    if any(k in lower_meta for k in ("presentation", "slide", "deck")):
+        return "presentation"
+    if is_direct_media_url(url) or any(
+        k in lower_meta for k in ("webcast", "replay", "audio", "video", "broadcast")
+    ):
+        return "audio_replay" if is_direct_media_url(url) else "webcast_page"
+    return None
 
 
 async def discover_q4_ir_assets(
@@ -400,12 +473,8 @@ async def discover_q4_ir_assets(
                     continue
                 if att_url in seen_urls:
                     continue
-                lower_meta = f"{att_title} {att.get('Type') or ''}".lower()
-                if "transcript" in lower_meta or "prepared remarks" in lower_meta:
-                    cat = "transcript"
-                elif any(k in lower_meta for k in ("presentation", "slide", "deck")):
-                    cat = "presentation"
-                else:
+                cat = _classify_q4_doc(att_title, str(att.get("Type") or ""), att_url)
+                if cat is None:
                     continue
                 seen_urls.add(att_url)
                 assets.append(
@@ -449,6 +518,84 @@ async def discover_q4_ir_assets(
                             "first_seen": now_iso,
                         }
                     )
+
+        fr_url = f"{base}/feed/FinancialReport.svc/GetFinancialReportList?" + urlencode(
+            {
+                "LanguageId": 1,
+                "pageSize": 50,
+                "pageNumber": 0,
+                "year": year,
+            }
+        )
+        fr_payload = await _get_json(fr_url)
+        for item in (fr_payload or {}).get("GetFinancialReportListResult") or []:
+            if not isinstance(item, dict):
+                continue
+            report_title = " ".join(
+                html.unescape(str(item.get("ReportTitle") or item.get("Title") or "")).split()
+            )
+            report_subtype = str(item.get("ReportSubType") or "")
+            dt_info = _parse_q4_datetime(
+                item.get("ReportDate") or item.get("FilingDate") or item.get("DocumentDate")
+            )
+            if dt_info is not None and dt_info[0] < cutoff:
+                continue
+            fr_pub_date: str | None = dt_info[0].isoformat() if dt_info is not None else None
+            raw_docs = list(item.get("Documents") or [])
+            if not raw_docs and item.get("DocumentPath"):
+                raw_docs = [
+                    {
+                        "DocumentTitle": report_title,
+                        "DocumentCategory": report_subtype,
+                        "DocumentPath": item.get("DocumentPath"),
+                    }
+                ]
+            for doc in raw_docs:
+                if not isinstance(doc, dict):
+                    continue
+                doc_title = " ".join(
+                    html.unescape(
+                        str(doc.get("DocumentTitle") or doc.get("Title") or report_title)
+                    ).split()
+                )
+                raw_doc = str(doc.get("DocumentPath") or doc.get("Url") or "").strip()
+                if not doc_title or not raw_doc:
+                    continue
+                try:
+                    doc_url = public_url(urljoin(base, raw_doc))
+                except ValueError:
+                    continue
+                if doc_url in seen_urls:
+                    continue
+                doc_meta = f"{doc.get('DocumentCategory') or ''} {doc.get('DocumentType') or ''} {report_subtype}"
+                cat = _classify_q4_doc(doc_title, doc_meta, doc_url)
+                if cat is None:
+                    if "annual" in f"{doc_title} {report_title} {report_subtype}".lower():
+                        cat = "annual_report"
+                    elif any(
+                        k in f"{doc_title} {report_title} {report_subtype}".lower()
+                        for k in ("quarter", "results", "financial")
+                    ):
+                        cat = "results_release"
+                    else:
+                        continue
+                seen_urls.add(doc_url)
+                assets.append(
+                    {
+                        "id": digest([source.key, doc_url])[:24],
+                        "source_key": source.key,
+                        "event_id": None,
+                        "url": doc_url,
+                        "category": cat,
+                        "role": cat,
+                        "title": doc_title[:120],
+                        "published_date": fr_pub_date,
+                        "period": None,
+                        "evidence": doc_title[:500],
+                        "evidence_url": fr_url,
+                        "first_seen": now_iso,
+                    }
+                )
     return assets
 
 
@@ -550,22 +697,26 @@ async def harvest_ir_assets(
 
         if not manifest:
             continue
-        for entry in manifest:
-            if entry.url not in seen_set:
-                seen_set.add(entry.url)
-                new_seen.append(entry.url)
 
         if runner is not None:
-            classified, used = await classify_ir_delta(
-                source,
-                final_url,
-                manifest,
-                runner,
-                event_id=event_id,
-                model=model,
-            )
-            calls_used += used
-            found.extend(classified)
+            for start in range(0, len(manifest), _DELTA_CHUNK_SIZE):
+                chunk = manifest[start : start + _DELTA_CHUNK_SIZE]
+                classified, used, ok = await _classify_ir_delta_chunk(
+                    source,
+                    final_url,
+                    chunk,
+                    runner,
+                    event_id=event_id,
+                    model=model,
+                )
+                calls_used += used
+                if not ok:
+                    continue
+                found.extend(classified)
+                for entry in chunk:
+                    if entry.url not in seen_set:
+                        seen_set.add(entry.url)
+                        new_seen.append(entry.url)
 
     if not dry_run:
         for asset in found:

@@ -12,7 +12,7 @@ from earnings_watch.model.events import (
     TimingResolution,
     TimingSelection,
 )
-from earnings_watch.model.sources import event_id, same_day_dedupe_key
+from earnings_watch.model.sources import event_id, is_fixed_income_call, same_day_dedupe_key
 from .timing import (
     CALL_ONLY_RESULTS,
     kind_for,
@@ -228,6 +228,8 @@ def results_from_calls(
             call.type != EventType.EARNINGS_CALL
             or call.date < today
             or call.status != EventStatus.IR_CONFIRMED
+            or call.period.endswith("-fixed-income")
+            or is_fixed_income_call(call.evidence)
         ):
             continue
         key = (call.issuer_key, call.period)
@@ -275,6 +277,7 @@ def _dedupe_same_day_non_earnings(events: list[Event]) -> tuple[list[Event], set
             group,
             key=lambda e: (
                 _STATUS_RANK.get(e.status, -1),
+                1 if e.type == EventType.CMD else 0,
                 e.last_verified,
                 len(e.period),
                 e.id,

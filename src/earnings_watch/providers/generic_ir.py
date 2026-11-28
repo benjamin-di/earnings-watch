@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,7 +15,8 @@ from earnings_watch.transport import Transport
 from .base import Capture
 
 _MAX_TEXT_CHARS = 150000
-_MAX_ICS_LINKS = 5
+_MAX_ICS_LINKS = 20
+_ICS_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 _MAX_JSONLD_DEPTH = 16
 _MAX_JSONLD_OBJECTS = 200
 _WINDOWS_TZIDS: dict[str, str] = {
@@ -221,9 +222,15 @@ def _parse_ics_events(raw_bytes: bytes) -> list[str]:
     return lines
 
 
-def _same_host_ics_urls(page_url: str, links: list[dict[str, str]]) -> list[str]:
+def _same_host_ics_urls(
+    page_url: str,
+    links: list[dict[str, str]],
+    *,
+    today: date | None = None,
+) -> list[str]:
     page_host = (urlsplit(page_url).hostname or "").lower()
-    urls: list[str] = []
+    ref_year = (today or datetime.now(timezone.utc).date()).year
+    candidates: list[tuple[int, str]] = []
     seen: set[str] = set()
     for link in links:
         candidate = link.get("url", "")
@@ -234,10 +241,16 @@ def _same_host_ics_urls(page_url: str, links: list[dict[str, str]]) -> list[str]
             and candidate not in seen
         ):
             seen.add(candidate)
-            urls.append(candidate)
-            if len(urls) >= _MAX_ICS_LINKS:
-                break
-    return urls
+            title = str(link.get("title") or "")
+            years = [int(y) for y in _ICS_YEAR_RE.findall(f"{candidate} {title}")]
+            if years:
+                max_year = max(years)
+                bucket = 0 if max_year > ref_year else 1 if max_year == ref_year else 3
+            else:
+                bucket = 2
+            candidates.append((bucket, candidate))
+    candidates.sort(key=lambda item: item[0])
+    return [url for _, url in candidates[:_MAX_ICS_LINKS]]
 
 
 async def capture(transport: Transport, url: str) -> Capture:

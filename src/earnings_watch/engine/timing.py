@@ -12,7 +12,9 @@ from earnings_watch.model.events import (
     TimingEvidence,
     TimingKind,
     TimingResolution,
+    canonicalize_tz,
 )
+from earnings_watch.model.sources import is_fixed_income_call
 
 _PRESS = re.compile("\\bpress\\s+conference\\b", re.I)
 _PUBLICATION = re.compile(
@@ -81,9 +83,10 @@ def usable_clock(event: Event) -> bool:
 def clock_key(event: Event):
     if not event.release_time or not event.release_tz:
         return None
+    tz_name = canonicalize_tz(event.release_tz) or event.release_tz
     return (
         datetime.fromisoformat(f"{event.date}T{event.release_time}")
-        .replace(tzinfo=ZoneInfo(event.release_tz))
+        .replace(tzinfo=ZoneInfo(tz_name))
         .astimezone(timezone.utc)
     )
 
@@ -91,9 +94,10 @@ def clock_key(event: Event):
 def evidence_clock_key(event_date, evidence: TimingEvidence | TimingResolution):
     if not evidence.release_time or not evidence.release_tz:
         return None
+    tz_name = canonicalize_tz(evidence.release_tz) or evidence.release_tz
     return (
         datetime.fromisoformat(f"{event_date}T{evidence.release_time}")
-        .replace(tzinfo=ZoneInfo(evidence.release_tz))
+        .replace(tzinfo=ZoneInfo(tz_name))
         .astimezone(timezone.utc)
     )
 
@@ -124,25 +128,12 @@ def merge_timing_disputes(
     for evidence in (item for group in groups for item in group if item):
         instant = evidence_clock_key(event_date, evidence)
         key = (
-            (
-                "instant",
-                evidence.kind,
-                instant,
-                evidence.source_url,
-                " ".join(evidence.evidence.split()),
-            )
+            ("instant", evidence.kind, instant)
             if instant is not None
             else ("legacy", evidence.kind, evidence.source_url, " ".join(evidence.evidence.split()))
         )
         unique.setdefault(key, evidence)
-    representatives: list[TimingEvidence] = []
-    corroboration: list[TimingEvidence] = []
-    seen: set[tuple[object, ...]] = set()
-    for evidence in unique.values():
-        group = (evidence.kind, evidence_clock_key(event_date, evidence))
-        (corroboration if group in seen else representatives).append(evidence)
-        seen.add(group)
-    return (representatives + corroboration)[:8]
+    return list(unique.values())[:8]
 
 
 def inferred_kind(event: Event) -> TimingKind:
@@ -241,6 +232,24 @@ def with_legacy_evidence(event: Event) -> Event:
     return event
 
 
+_VERIFIED_FILING_RE = re.compile(
+    r"sec\.gov|hkexnews\.hk|\b(?:8-K|6-K|10-Q|10-K|20-F|40-F)\b",
+    re.I,
+)
+
+
+def has_verified_publication_evidence(event: Event) -> bool:
+    if event.timing_issue:
+        return False
+    if _VERIFIED_FILING_RE.search(f"{event.source_url} {event.evidence}"):
+        return True
+    return (
+        kind_for(event) == TimingKind.PUBLICATION
+        and not call_only(event.evidence)
+        and not board_only(event.evidence)
+    )
+
+
 def merge_observation(old: Event, incoming: Event) -> Event:
     if old.timing_resolution:
         old = old.model_copy(
@@ -250,6 +259,28 @@ def merge_observation(old: Event, incoming: Event) -> Event:
         incoming = incoming.model_copy(
             update={"release_time": None, "release_tz": None, "timing_resolution": None}
         )
+    if old.type == EventType.EARNINGS_CALL and incoming.type == EventType.EARNINGS_CALL:
+        old_fi = is_fixed_income_call(f"{old.period} {old.evidence}")
+        inc_fi = is_fixed_income_call(f"{incoming.period} {incoming.evidence}")
+        if inc_fi and not old_fi:
+            return old.model_copy(update={"last_verified": incoming.last_verified})
+        if old_fi and not inc_fi:
+            return incoming
+    if old.status == EventStatus.PAST and incoming.date == old.date:
+        incoming_checked = with_legacy_evidence(incoming)
+        if (
+            old.timing_issue
+            and old.timing_issue.startswith(UNCONFIRMED_PUBLICATION)
+            and has_verified_publication_evidence(incoming_checked)
+        ):
+            return old.model_copy(
+                update={
+                    "timing_issue": None,
+                    "timing_disputes": [],
+                    "last_verified": incoming.last_verified,
+                }
+            )
+        return old.model_copy(update={"last_verified": incoming.last_verified})
     old = with_legacy_evidence(old)
     incoming = with_legacy_evidence(incoming)
     protected_date = old.status == EventStatus.IR_CONFIRMED and incoming.status not in {
@@ -305,7 +336,7 @@ def merge_observation(old: Event, incoming: Event) -> Event:
                 and all(d.source_url == incoming.source_url for d in old.timing_disputes)
             )
         )
-        and (incoming.status == EventStatus.IR_CONFIRMED)
+        and (incoming.status in {EventStatus.IR_CONFIRMED, EventStatus.PAST})
         and (not incoming.timing_issue)
     ):
         updates.update(timing_issue=None, timing_disputes=[])

@@ -13,7 +13,7 @@ from earnings_watch.model.urls import public_url
 from earnings_watch.providers.pdf import extract_pdf_text
 from earnings_watch.transport import Transport
 
-_HKEX_LOOKBACK_DAYS = 180
+_HKEX_LOOKBACK_DAYS = 420
 _MAX_PDFS_PER_SWEEP = 5
 _HKEX_RESULTS_RE = re.compile(r"\[(?:final|interim|quarterly|annual)\s+results\]", re.I)
 _HKEX_FORWARD_RE = re.compile(

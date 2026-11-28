@@ -188,3 +188,179 @@ def stale_sources(
             )
         )
     return stale
+
+
+ARTIFACT_SLOTS: tuple[str, ...] = (
+    "calendar",
+    "results_release",
+    "presentation",
+    "databook",
+    "transcript_or_webcast",
+)
+
+_DOC_RELEASE_KINDS = frozenset(
+    {
+        "press-release",
+        "filing",
+        "exchange-announcement",
+        "financial-statements",
+        "shareholder-letter",
+    }
+)
+_ASSET_RELEASE_CATEGORIES = frozenset(
+    {"results_release", "annual_report", "interim_report", "quarterly_report"}
+)
+_ASSET_TRANSCRIPT_CATEGORIES = frozenset({"transcript", "audio_replay", "webcast_page"})
+
+
+@dataclass(frozen=True)
+class IssuerArtifactCoverage:
+    key: str
+    ticker: str
+    name: str
+    upcoming_period: str | None
+    upcoming_date: date | None
+    recent_period: str | None
+    recent_date: date | None
+    expected: tuple[str, ...]
+    present: tuple[str, ...]
+    missing: tuple[str, ...]
+    artifacts: dict[str, bool]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "ticker": self.ticker,
+            "name": self.name,
+            "upcoming_period": self.upcoming_period,
+            "upcoming_date": self.upcoming_date.isoformat() if self.upcoming_date else None,
+            "recent_period": self.recent_period,
+            "recent_date": self.recent_date.isoformat() if self.recent_date else None,
+            "expected": list(self.expected),
+            "present": list(self.present),
+            "missing": list(self.missing),
+            "artifacts": dict(self.artifacts),
+        }
+
+
+def _event_fields(ev: Event | dict[str, Any]) -> tuple[str, str, str, str, date | None]:
+    if isinstance(ev, dict):
+        issuer_key = str(ev.get("issuer_key") or ev.get("source_key") or "")
+        ev_type = str(ev.get("type") or "")
+        period = str(ev.get("period") or "")
+        ev_id = str(ev.get("id") or "")
+        ev_date = _parse_event_date(ev.get("date"))
+        return issuer_key, ev_type, period, ev_id, ev_date
+    return ev.issuer_key, str(ev.type), ev.period, ev.id, ev.date
+
+
+def artifact_coverage(
+    sources: Sequence[Source],
+    events: Sequence[Event | dict[str, Any]],
+    documents: Sequence[dict[str, Any]],
+    ir_assets: Sequence[dict[str, Any]],
+    *,
+    today: date,
+    recent_window_days: int = 120,
+) -> list[IssuerArtifactCoverage]:
+    """Return a deterministic per-issuer coverage ledger of expected vs present artifacts."""
+    window_start = today - timedelta(days=recent_window_days)
+    ledger: list[IssuerArtifactCoverage] = []
+
+    for source in sources:
+        upcoming: list[tuple[date, str, str]] = []
+        recent: list[tuple[date, str, str]] = []
+        for ev in events:
+            issuer_key, ev_type, period, ev_id, ev_date = _event_fields(ev)
+            if issuer_key != source.key or ev_type != EventType.EARNINGS or ev_date is None:
+                continue
+            if ev_date >= today:
+                upcoming.append((ev_date, period, ev_id))
+            if window_start <= ev_date <= today:
+                recent.append((ev_date, period, ev_id))
+
+        upcoming_date, upcoming_period = (
+            (min(upcoming)[0], min(upcoming)[1]) if upcoming else (None, None)
+        )
+        if recent:
+            recent_date, recent_period, recent_id = max(recent)
+        else:
+            recent_date, recent_period, recent_id = None, None, None
+
+        found: dict[str, bool] = {slot: False for slot in ARTIFACT_SLOTS}
+        found["calendar"] = upcoming_date is not None
+
+        for doc in documents:
+            if not isinstance(doc, dict):
+                continue
+            doc_event_id = str(doc.get("event_id") or "")
+            doc_source_key = str(doc.get("source_key") or "")
+            if doc_source_key != source.key and not doc_event_id.startswith(
+                f"earnings:{source.key}:"
+            ):
+                continue
+            if recent_id and doc_event_id and doc_event_id != recent_id:
+                continue
+            kind = str(doc.get("kind") or "").lower()
+            meta = f"{doc.get('title') or ''} {doc.get('url') or ''}".lower()
+            if kind in _DOC_RELEASE_KINDS:
+                found["results_release"] = True
+            if kind == "presentation":
+                found["presentation"] = True
+            if kind == "webcast" or "transcript" in meta:
+                found["transcript_or_webcast"] = True
+            if any(
+                token in meta
+                for token in (".xlsx", ".xls", ".csv", "databook", "data book", "supplemental")
+            ):
+                found["databook"] = True
+
+        for asset in ir_assets:
+            if not isinstance(asset, dict):
+                continue
+            if str(asset.get("source_key") or "") != source.key:
+                continue
+            asset_event_id = str(asset.get("event_id") or "")
+            asset_period = str(asset.get("period") or "")
+            asset_date = _parse_event_date(asset.get("published_date"))
+            if recent_date is not None:
+                matches_period = bool(
+                    (recent_id and asset_event_id == recent_id)
+                    or (recent_period and asset_period == recent_period)
+                )
+                matches_date = asset_date is not None and (
+                    recent_date - timedelta(days=7)
+                    <= asset_date
+                    <= recent_date + timedelta(days=45)
+                )
+                if not matches_period and not matches_date and (asset_period or asset_date):
+                    continue
+            category = str(asset.get("category") or asset.get("role") or "").lower()
+            if category in _ASSET_RELEASE_CATEGORIES:
+                found["results_release"] = True
+            elif category == "presentation":
+                found["presentation"] = True
+            elif category == "databook":
+                found["databook"] = True
+            elif category in _ASSET_TRANSCRIPT_CATEGORIES:
+                found["transcript_or_webcast"] = True
+
+        expected: tuple[str, ...] = ARTIFACT_SLOTS if recent_date is not None else ("calendar",)
+        present = tuple(slot for slot in expected if found[slot])
+        missing = tuple(slot for slot in expected if not found[slot])
+        ledger.append(
+            IssuerArtifactCoverage(
+                key=source.key,
+                ticker=source.ticker,
+                name=source.name,
+                upcoming_period=upcoming_period,
+                upcoming_date=upcoming_date,
+                recent_period=recent_period,
+                recent_date=recent_date,
+                expected=expected,
+                present=present,
+                missing=missing,
+                artifacts=found,
+            )
+        )
+    return ledger

@@ -8,6 +8,42 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 _RELEASE_TIME_RE = re.compile("^([01]\\d|2[0-3]):[0-5]\\d$")
 _SHA256_RE = re.compile("^sha256:[0-9a-f]{64}$")
+_TZ_ALIASES: dict[str, str] = {
+    "EST": "America/New_York",
+    "EDT": "America/New_York",
+    "ET": "America/New_York",
+    "CST": "America/Chicago",
+    "CDT": "America/Chicago",
+    "CT": "America/Chicago",
+    "MST": "America/Denver",
+    "MDT": "America/Denver",
+    "MT": "America/Denver",
+    "PST": "America/Los_Angeles",
+    "PDT": "America/Los_Angeles",
+    "PT": "America/Los_Angeles",
+    "GMT": "Europe/London",
+    "BST": "Europe/London",
+    "CET": "Europe/Berlin",
+    "CEST": "Europe/Berlin",
+}
+
+
+def canonicalize_tz(value: str | None, *, calendar_timezone: str | None = None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return cleaned
+    upper = cleaned.upper()
+    if upper in {"CET", "CEST"} and calendar_timezone:
+        try:
+            cal_tz = ZoneInfo(calendar_timezone)
+            names = {datetime(2026, month, 15, 12, tzinfo=cal_tz).tzname() for month in (1, 7)}
+            if names & {"CET", "CEST"}:
+                return calendar_timezone
+        except Exception:
+            pass
+    return _TZ_ALIASES.get(upper, cleaned)
 
 
 class EventType(StrEnum):
@@ -63,11 +99,13 @@ class ReleaseTimeMixin(BaseModel):
     def _valid_release_tz(cls, value: str | None) -> str | None:
         if value is None:
             return value
+        canonical = canonicalize_tz(value)
+        assert canonical is not None
         try:
-            ZoneInfo(value)
+            ZoneInfo(canonical)
         except Exception as exc:
             raise ValueError(f"release_tz is not an IANA zone: {value}") from exc
-        return value
+        return canonical
 
     @model_validator(mode="after")
     def _release_pair(self):

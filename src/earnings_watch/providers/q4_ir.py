@@ -76,6 +76,8 @@ _EXCHANGE_HOSTS = frozenset(
 
 def is_q4_source(source: Source, page_text: str = "") -> bool:
     """Detect Q4 Inc investor relations sites from URL, rendered page text, or Q4 events path."""
+    if source.ir_platform == "q4":
+        return True
     url_lower = source.calendar_url.lower()
     host = (urlsplit(source.calendar_url).hostname or "").lower()
     if not host or host in _EXCHANGE_HOSTS:

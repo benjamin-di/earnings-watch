@@ -17,7 +17,7 @@ from earnings_watch.model.events import (
     TimingCandidate,
     TimingKind,
 )
-from earnings_watch.model.sources import Source, canonical_period, event_id
+from earnings_watch.model.sources import Source, canonical_period, event_id, is_fixed_income_call
 from .timing import (
     CALL_ONLY_RESULTS,
     board_only,
@@ -567,6 +567,11 @@ def check_timing_candidates(
 
 def _calendar_candidates(claim: ExtractClaim, source: Source, documents: dict[str, str]):
     expected = canonical_period(claim.period, source, claim.type, claim.date)
+    claim_is_fi = claim.type == EventType.EARNINGS_CALL and is_fixed_income_call(
+        f"{claim.period} {claim.evidence}"
+    )
+    if claim_is_fi and not expected.endswith("-fixed-income"):
+        expected = f"{expected}-fixed-income"
     for url, text in documents.items():
         for match in re.finditer(
             "^Calendar event: (?P<title>[^\\n]+) on \\d{2} \\w+ 20\\d{2} at (?P<time>\\d{2}:\\d{2}) UTC\\.$",
@@ -583,6 +588,8 @@ def _calendar_candidates(claim: ExtractClaim, source: Source, documents: dict[st
                 actual = canonical_period(period.group(), source, claim.type, claim.date)
             except ValueError:
                 continue
+            if claim.type == EventType.EARNINGS_CALL and is_fixed_income_call(title):
+                actual = f"{actual}-fixed-income"
             is_call = bool(CALL_WORD_RE.search(title))
             if actual != expected or is_call != (claim.type == EventType.EARNINGS_CALL):
                 continue
@@ -662,7 +669,9 @@ def verify_claims(
             continue
         if not evidence_has_full_date(
             claim.date, claim.evidence, us_dates=us_dates
-        ) and not period_date_plausible(period, claim.date, source.fy_end_month):
+        ) and not period_date_plausible(
+            period.removesuffix("-fixed-income"), claim.date, source.fy_end_month
+        ):
             rejected.append(
                 RejectedClaim(
                     claim=claim,
@@ -670,6 +679,12 @@ def verify_claims(
                 )
             )
             continue
+        if (
+            claim.type == EventType.EARNINGS_CALL
+            and is_fixed_income_call(f"{claim.period} {claim.evidence}")
+            and not period.endswith("-fixed-income")
+        ):
+            period = f"{period}-fixed-income"
         identifier = event_id(claim.type, source.key, period)
         if identifier in seen_ids:
             if claim.type not in {EventType.EARNINGS, EventType.EARNINGS_CALL}:

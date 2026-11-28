@@ -269,6 +269,18 @@ def _canonical_non_earnings_period(raw: str, event_type: EventType, event_date) 
                 if qualifier
                 else f"{year}Q{quarter}-dividend"
             )
+        ord_interim = re.search(
+            r"\b(?P<ord>first|second|third|fourth|1st|2nd|3rd|4th)\s+interim\b",
+            value,
+        )
+        if ord_interim:
+            quarter = _QUARTER_WORDS[ord_interim.group("ord")]
+            qualifier = milestone or kind
+            return (
+                f"{year}Q{quarter}-{qualifier}-dividend"
+                if qualifier
+                else f"{year}Q{quarter}-dividend"
+            )
         ym_match = re.search("\\b(20\\d{2})-(0[1-9]|1[0-2])\\b", raw)
         month_match = re.search(f"\\b(?P<month>{_MONTH_NAMES})\\b", raw, re.IGNORECASE)
         month: int | None = None
@@ -475,18 +487,32 @@ def _match_earnings_period(raw: str, source: Source) -> str | None:
     return _period_end_period(raw, source)
 
 
+_FIXED_INCOME_CALL_RE = re.compile(
+    r"\b(?:fixed[\s-]+income|credit\s+(?:investor|analyst|call|webcast|briefing|conference)|bondholder|debt\s+investor)\b",
+    re.I,
+)
+
+
+def is_fixed_income_call(text: str) -> bool:
+    return bool(_FIXED_INCOME_CALL_RE.search(text))
+
+
 def canonical_period(raw: str, source: Source, event_type: EventType, event_date) -> str:
     if event_type not in {EventType.EARNINGS, EventType.EARNINGS_CALL}:
         return _canonical_non_earnings_period(raw, event_type, event_date)
-    period = _match_earnings_period(raw, source)
+    fixed_income = event_type == EventType.EARNINGS_CALL and is_fixed_income_call(raw)
+    base_raw = _FIXED_INCOME_CALL_RE.sub(" ", raw).strip(" -") if fixed_income else raw
+    period = _match_earnings_period(base_raw, source)
     if period is None:
-        stripped = _strip_period_noise(raw)
-        if stripped and stripped != raw:
+        stripped = _strip_period_noise(base_raw)
+        if stripped and stripped != base_raw:
             period = _match_earnings_period(stripped, source)
     if period is None:
-        period = _token_quarter_period(raw, source)
+        period = _token_quarter_period(base_raw, source)
     if period is None:
         raise ValueError(f"period does not match configured scheme: {raw!r}")
+    if fixed_income and not period.endswith("-fixed-income"):
+        return f"{period}-fixed-income"
     return period
 
 
@@ -630,16 +656,10 @@ def same_day_dedupe_key(
         return (kind, day, subtype)
     if kind == "dividend":
         div_class = "special" if "-special-" in lowered else "regular"
-        milestone = (
-            "ex"
-            if "-ex-" in lowered
-            else "record"
-            if "-record-" in lowered
-            else "pay"
-            if "-pay-" in lowered
-            else ""
-        )
+        milestone = "record" if "-record-" in lowered else "pay" if "-pay-" in lowered else "ex"
         return (kind, day, f"{div_class}:{milestone}")
+    if kind in {"cmd", "conference"}:
+        return ("investor-event", day, "")
     return (kind, day, "")
 
 
