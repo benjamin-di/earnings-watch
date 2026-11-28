@@ -484,6 +484,39 @@
         "type": "object"
       },
       "title": "Earnings service status"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Return one-call company context: corporate calendar, latest filings, and regulatory news.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "company": {
+            "description": "Followed issuer source_key or ticker symbol.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "company"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "earnings_company_brief",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Company brief"
     }
   ]
 }

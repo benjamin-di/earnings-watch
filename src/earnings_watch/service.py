@@ -530,3 +530,93 @@ class PersonService:
                 "Some company information has not been checked successfully. Sources and certainty are shown for each event."
             )
         return result
+
+    def company_brief_calendar(
+        self,
+        company: str,
+        *,
+        include_holdings: bool | None = None,
+    ) -> dict[str, Any]:
+        """Return scoped company identity + upcoming/past calendar milestones for one issuer."""
+        query = (company or "").strip()
+        if not query or len(query) > 120:
+            raise EarningsError("invalid_argument", "company must be a non-empty key or ticker")
+        effective_holdings = self._effective_include_holdings(include_holdings)
+        follows = effective_follows(self.person.path, self.person.person)
+        if not effective_holdings:
+            follows = [row for row in follows if not row["origin"].startswith("holdings:")]
+        allowed_keys = {row["source_key"] for row in follows if row.get("source_key")}
+        sources = self.library.sources()
+        q_lower = query.casefold()
+        matched = next((s for s in sources if s.key.casefold() == q_lower), None)
+        if matched is None:
+            matched = next(
+                (s for s in sources if s.key in allowed_keys and s.ticker.casefold() == q_lower),
+                None,
+            )
+        if matched is None or matched.key not in allowed_keys:
+            raise EarningsError("not_found", f"company not found in your watchlist: {query}")
+
+        today = str(datetime.now(timezone.utc).date())
+        from .presentation import present
+
+        sources_by_key = {matched.key: matched}
+        issuer_events = [
+            present(e, self.person, self.library, sources_by_key=sources_by_key)
+            for e in self.library.events()
+            if e.get("issuer_key") == matched.key
+        ]
+        if not effective_holdings:
+            for row in issuer_events:
+                row["why_followed"] = [w for w in row.get("why_followed", []) if w != "holding"]
+
+        def _compact(ev: dict[str, Any]) -> dict[str, Any]:
+            return {
+                k: ev[k]
+                for k in (
+                    "id",
+                    "type",
+                    "period",
+                    "date",
+                    "time",
+                    "timezone",
+                    "timing_bucket",
+                    "status",
+                    "evidence_url",
+                )
+                if k in ev
+            }
+
+        upcoming = [_compact(e) for e in issuer_events if str(e.get("date") or "") >= today][:10]
+        recent_past = sorted(
+            [_compact(e) for e in issuer_events if str(e.get("date") or "") < today],
+            key=lambda e: str(e.get("date") or ""),
+            reverse=True,
+        )[:5]
+        ir_assets = [
+            {
+                "id": str(a.get("id") or ""),
+                "category": str(a.get("category") or "other"),
+                "title": str(a.get("title") or ""),
+                "published_date": a.get("published_date"),
+                "url": str(a.get("url") or ""),
+            }
+            for a in self.library.ir_assets(matched.key)
+        ][:15]
+        return {
+            "company": {
+                "source_key": matched.key,
+                "ticker": matched.ticker,
+                "exchange": matched.exchange or "",
+                "name": matched.name,
+                "isin": matched.isin,
+                "sec_cik": matched.sec_cik,
+                "lei": matched.lei,
+            },
+            "calendar": {
+                "available": True,
+                "upcoming": upcoming,
+                "recent_past": recent_past,
+                "ir_assets": ir_assets,
+            },
+        }

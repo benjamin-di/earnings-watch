@@ -548,6 +548,10 @@ def build_web_routes(
     web_auth_resolver: WebAuthResolver | None = None,
     public_base_url: str | None = None,
     static_dir: Path | None = None,
+    allow_inline_html: bool = True,
+    include_root_route: bool = True,
+    include_connections_routes: bool = True,
+    spa_prefix_route: str | None = None,
 ) -> list[BaseRoute]:
     """Build Starlette routes for the strictly read-only Web Workspace and JSON API."""
     resolved_static = static_dir or WEB_STATIC_DIR
@@ -977,11 +981,17 @@ def build_web_routes(
             "Content-Disposition": f'inline; filename="{filename}"',
         }
         if mime in ("text/html", "application/xhtml+xml"):
-            # Strictly sandbox untrusted issuer HTML: zero JS execution, zero cookies, zero network.
-            headers["Content-Security-Policy"] = (
-                "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'self'"
-            )
-            media_type = "text/html; charset=utf-8"
+            if allow_inline_html:
+                # Strictly sandbox untrusted issuer HTML: zero JS execution, zero cookies, zero network.
+                headers["Content-Security-Policy"] = (
+                    "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'self'"
+                )
+                media_type = "text/html; charset=utf-8"
+            else:
+                # Never inline-render untrusted issuer HTML on an origin that has write endpoints.
+                headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+                headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+                media_type = "application/octet-stream"
         elif mime == "application/pdf":
             headers["Content-Security-Policy"] = (
                 "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
@@ -1088,10 +1098,16 @@ def build_web_routes(
         Route("/api/search", _api_search, methods=["GET"]),
         Route("/assets/{asset_path:path}", _serve_asset, methods=["GET"]),
         Route("/d/{document_id}", _serve_spa, methods=["GET"]),
-        Route("/connections", _connections_home, methods=["GET"]),
-        Route("/connections/", _connections_home, methods=["GET"]),
-        Route("/", _serve_spa, methods=["GET"]),
     ]
-    if browser_auth is not None:
+    if spa_prefix_route:
+        clean_prefix = spa_prefix_route.rstrip("/")
+        routes.append(Route(clean_prefix, _serve_spa, methods=["GET"]))
+        routes.append(Route(f"{clean_prefix}/", _serve_spa, methods=["GET"]))
+    if include_connections_routes:
+        routes.append(Route("/connections", _connections_home, methods=["GET"]))
+        routes.append(Route("/connections/", _connections_home, methods=["GET"]))
+    if include_root_route:
+        routes.append(Route("/", _serve_spa, methods=["GET"]))
+    if browser_auth is not None and include_connections_routes:
         routes.extend(browser_auth.routes("/connections"))
     return routes

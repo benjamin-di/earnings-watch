@@ -271,6 +271,85 @@ def create(settings: Settings) -> FastMCP:
             "settings_url": settings.public_url.rstrip("/") + "/" if settings.public_url else None
         }
 
+    @server.tool(title="Company brief", annotations=read)
+    @envelope
+    def earnings_company_brief(
+        company: Annotated[
+            str,
+            Field(description="Followed issuer source_key or ticker symbol."),
+        ],
+    ) -> dict[str, Any]:
+        """Return one-call company context: corporate calendar, latest filings, and regulatory news."""
+        brief = service().company_brief_calendar(company)
+        source_key = brief["company"]["source_key"]
+        filings_section: dict[str, Any] = {"available": False}
+        news_section: dict[str, Any] = {"available": False}
+        if settings.filings_data_dir is not None:
+            db_path = settings.filings_data_dir / "filings.sqlite3"
+            if db_path.is_file():
+                try:
+                    from filings_library.service import compute_pack_coverage
+                    from filings_library.store import FilingsStore
+
+                    fstore = FilingsStore.open_readonly(db_path)
+                    try:
+                        all_docs = fstore.list_documents([source_key], limit=500)
+                        docs = all_docs[:15]
+                        counts: dict[str, int] = {}
+                        adapters_set: set[str] = set()
+                        webcast_urls: list[str] = []
+                        news_docs: list[Any] = []
+                        for d in all_docs:
+                            fam = str(d.form_family.value)
+                            counts[fam] = counts.get(fam, 0) + 1
+                            adapters_set.add(str(d.adapter.value))
+                            if fam == "webcast" and d.source_url:
+                                webcast_urls.append(d.source_url)
+                            if fam == "current_report" and len(news_docs) < 10:
+                                news_docs.append(d)
+                        adapters = sorted(adapters_set)
+                    finally:
+                        fstore.close()
+                    filings_section = {
+                        "available": True,
+                        "document_count": sum(counts.values()),
+                        "counts_by_form_family": counts,
+                        "pack_coverage": compute_pack_coverage(
+                            counts, adapters=adapters, webcast_urls=webcast_urls
+                        ),
+                        "latest_documents": [
+                            {
+                                "document_id": d.document_id,
+                                "form_type": d.form_type,
+                                "form_family": str(d.form_family.value),
+                                "title": d.title,
+                                "filing_date": d.filing_date,
+                                "period_end": d.period_end,
+                            }
+                            for d in docs
+                        ],
+                    }
+                    news_section = {
+                        "available": True,
+                        "mode": "regulatory_v0",
+                        "digests_url": settings.digests_external_url or None,
+                        "items": [
+                            {
+                                "document_id": d.document_id,
+                                "form_type": d.form_type,
+                                "title": d.title,
+                                "filing_date": d.filing_date,
+                                "source_url": d.source_url,
+                            }
+                            for d in news_docs
+                        ],
+                    }
+                except Exception:
+                    pass
+        brief["filings"] = filings_section
+        brief["news"] = news_section
+        return brief
+
     @server.resource("earnings://upcoming.ics", mime_type="text/calendar")
     def upcoming_ics() -> str:
         return service().calendar_ics()

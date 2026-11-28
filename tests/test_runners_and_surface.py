@@ -75,7 +75,7 @@ async def test_committed_mcp_surface_matches_runtime(settings):
         }
     expected = Path(__file__).with_name("surface.json").read_text()
     assert value == json.loads(expected)
-    assert len(json.dumps(value, indent=2, sort_keys=True).encode()) <= 13503
+    assert len(json.dumps(value, indent=2, sort_keys=True).encode()) <= 14000
 
 
 async def test_real_stdio_wire_uses_the_same_bounded_service(seeded):
@@ -88,7 +88,7 @@ async def test_real_stdio_wire_uses_the_same_bounded_service(seeded):
         env=dict(os.environ, EARNINGS_WATCH_DATA_DIR=str(seeded.data_dir)),
     )
     async with Client(transport) as client:
-        assert len(await client.list_tools()) == 10
+        assert len(await client.list_tools()) == 11
         result = await client.call_tool("earnings_upcoming", {"days": 30})
         assert result.data["ok"] and result.data["events"][0]["ticker"] == "ALPHA"
 

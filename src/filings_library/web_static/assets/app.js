@@ -5,6 +5,9 @@ const state = {
   companies: [],
   view: "companies", // "companies" | "reader" | "xbrl"
   selectedCompany: null,
+  companyTab: "filings", // "calendar" | "filings" | "news"
+  companyCalendar: null,
+  companyNews: null,
   familyFilter: "",
   companyDocs: [],
   // Reader state
@@ -362,13 +365,21 @@ function renderSuiteSwitcher(suite) {
 async function selectCompany(sourceKey, { replaceUrl = true } = {}) {
   const reqId = ++state.companySeq;
   state.selectedCompany = sourceKey;
+  state.companyCalendar = null;
+  state.companyNews = null;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
   if (state.familyFilter) qs.set("form_family", state.familyFilter);
   const data = await apiGet(`/api/documents?${qs}`);
   if (reqId !== state.companySeq) return;
   state.companyDocs = data.documents || [];
-  renderCompaniesView();
+  if (state.companyTab === "calendar") {
+    loadCompanyCalendar(sourceKey);
+  } else if (state.companyTab === "news") {
+    loadCompanyNews(sourceKey);
+  } else {
+    renderCompaniesView();
+  }
 }
 
 function renderCompanyListItems(filterVal) {
@@ -464,6 +475,17 @@ function renderCompaniesView() {
                 : ""
             }
           </div>
+          <div class="filter-pills" role="tablist" aria-label="Company sections">
+            <button type="button" class="pill ${state.companyTab === "calendar" ? "active" : ""}" data-company-tab="calendar">Corporate Calendar</button>
+            <button type="button" class="pill ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
+            <button type="button" class="pill ${state.companyTab === "news" ? "active" : ""}" data-company-tab="news">Corporate News</button>
+          </div>
+          ${
+            state.companyTab === "calendar"
+              ? renderCompanyCalendarPane()
+              : state.companyTab === "news"
+                ? renderCompanyNewsPane()
+                : `
           <div class="filter-pills">
             ${families
               .map(
@@ -500,6 +522,8 @@ function renderCompaniesView() {
           `
               : `<div class="empty-state">No filings stored for this filter yet.</div>`
           }
+          `
+          }
         `
             : `<div class="empty-state">Select a company to inspect its filing matrix.</div>`
         }
@@ -521,6 +545,18 @@ function renderCompaniesView() {
     });
   }
   bindCompanyRowClicks();
+  main.querySelectorAll("[data-company-tab]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.companyTab = el.dataset.companyTab;
+      if (state.selectedCompany && state.companyTab === "calendar" && !state.companyCalendar) {
+        loadCompanyCalendar(state.selectedCompany);
+      } else if (state.selectedCompany && state.companyTab === "news" && !state.companyNews) {
+        loadCompanyNews(state.selectedCompany);
+      } else {
+        renderCompaniesView();
+      }
+    });
+  });
   main.querySelectorAll("[data-family]").forEach((el) => {
     el.addEventListener("click", () => {
       state.familyFilter = el.dataset.family;
@@ -534,6 +570,113 @@ function renderCompaniesView() {
     state.view = "xbrl";
     loadXbrlView();
   });
+}
+
+function renderCompanyCalendarPane() {
+  if (!state.companyCalendar) {
+    return `<div class="empty-state">Loading corporate calendar…</div>`;
+  }
+  if (state.companyCalendar.unavailable) {
+    return `<div class="empty-state">Corporate calendar is available on the unified Earnings Watch origin.</div>`;
+  }
+  const cal = state.companyCalendar.calendar || {};
+  const upcoming = cal.upcoming || [];
+  const past = cal.recent_past || [];
+  const rows = [...upcoming, ...past];
+  if (!rows.length) {
+    return `<div class="empty-state">No verified calendar milestones recorded for this company yet.</div>`;
+  }
+  return `
+    <div class="filing-table-wrap">
+      <table class="filing-table">
+        <thead>
+          <tr><th>Date</th><th>Type</th><th>Period</th><th>Timing</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map(
+              (ev) => `
+            <tr>
+              <td class="mono">${esc(ev.date || "—")}</td>
+              <td><span class="badge badge-blue">${esc(ev.type || "event")}</span></td>
+              <td class="mono">${esc(ev.period || "—")}</td>
+              <td>${esc(ev.time ? `${ev.time} ${ev.timezone || ""}`.trim() : ev.timing_bucket || "All-day")}</td>
+              <td><span class="badge badge-muted">${esc(ev.status || "")}</span></td>
+            </tr>
+          `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderCompanyNewsPane() {
+  if (!state.companyNews) {
+    return `<div class="empty-state">Loading corporate news…</div>`;
+  }
+  if (state.companyNews.unavailable) {
+    return `<div class="empty-state">Corporate news is available on the unified Earnings Watch origin.</div>`;
+  }
+  const items = state.companyNews.items || [];
+  const digestsUrl = state.companyNews.digests_url;
+  const header = digestsUrl
+    ? `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX) · <a href="${esc(digestsUrl)}" target="_blank" rel="noopener">Open Signal Briefs digests ↗</a></div>`
+    : `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX)</div>`;
+  if (!items.length) {
+    return `${header}<div class="empty-state">No regulatory announcements stored for this company yet.</div>`;
+  }
+  return `
+    ${header}
+    <div class="filing-table-wrap">
+      <table class="filing-table">
+        <thead>
+          <tr><th>Date</th><th>Form</th><th>Title</th><th>Source</th></tr>
+        </thead>
+        <tbody>
+          ${items
+            .map(
+              (d) => `
+            <tr data-open-doc="${esc(d.document_id)}">
+              <td class="mono">${esc(d.filing_date || "—")}</td>
+              <td><span class="badge badge-blue">${esc(d.form_type || "")}</span></td>
+              <td>${esc(d.title || d.form_type)}</td>
+              <td><span class="badge badge-muted">${esc(d.adapter || "")}</span></td>
+            </tr>
+          `
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function loadCompanyCalendar(sourceKey) {
+  const reqId = ++state.companySeq;
+  try {
+    const data = await apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`);
+    if (reqId !== state.companySeq) return;
+    state.companyCalendar = data;
+  } catch {
+    if (reqId !== state.companySeq) return;
+    state.companyCalendar = { unavailable: true };
+  }
+  renderCompaniesView();
+}
+
+async function loadCompanyNews(sourceKey) {
+  const reqId = ++state.companySeq;
+  try {
+    const data = await apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/news`);
+    if (reqId !== state.companySeq) return;
+    state.companyNews = data;
+  } catch {
+    if (reqId !== state.companySeq) return;
+    state.companyNews = { unavailable: true };
+  }
+  renderCompaniesView();
 }
 
 /* ==================== 3-PANE READER VIEW ==================== */

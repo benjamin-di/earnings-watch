@@ -45,12 +45,29 @@ class AuthenticatedApp:
         monitoring = monitor.http_app(path="/mcp", stateless_http=True, json_response=True)
         self.main, self.monitoring = main, monitoring
 
+        from .filings_bridge import open_optional_filings_service
+
+        self._filings_service = open_optional_filings_service(settings, directory=directory)
+        self.filings_mcp = None
+        if self._filings_service is not None:
+            from filings_library.mcp_server import create_mcp_server as create_filings_mcp
+
+            self.filings_mcp = create_filings_mcp(
+                self._filings_service,
+                public_base_url=settings.public_url or None,
+            ).http_app(path="/mcp", stateless_http=True, json_response=True)
+
         @asynccontextmanager
         async def lifespan(app):
-            async with (
-                main.router.lifespan_context(main),
-                monitoring.router.lifespan_context(monitoring),
-            ):
+            from contextlib import AsyncExitStack
+
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(main.router.lifespan_context(main))
+                await stack.enter_async_context(monitoring.router.lifespan_context(monitoring))
+                if self.filings_mcp is not None:
+                    await stack.enter_async_context(
+                        self.filings_mcp.router.lifespan_context(self.filings_mcp)
+                    )
                 yield
 
         self.app = Starlette(routes=[Mount("/", app=main)], lifespan=lifespan)
@@ -83,6 +100,9 @@ class AuthenticatedApp:
         person = None
         portfolio_admitted = True
         monitor_path = False
+        filings_path = False
+        filings_subject = None
+        clean_path = path.rstrip("/")
         if self.mode == "standalone":
             match = re.fullmatch(r"/users/([a-z0-9][a-z0-9_-]{0,63})/mcp/?", path)
             if match and len(token) >= 32:
@@ -92,15 +112,35 @@ class AuthenticatedApp:
                     expected, hashlib.sha256(token.encode()).hexdigest()
                 ):
                     person = candidate
+        elif clean_path == "/filings/mcp":
+            filings_tokens = [
+                os.environ.get(name, "") for name in self.settings.filings_backend_tokens_env
+            ]
+            valid_filings = len(token) >= 32 and any(
+                len(t) >= 32 and hmac.compare_digest(token.encode(), t.encode())
+                for t in filings_tokens
+            )
+            if not valid_filings:
+                return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+            subject = headers.get(b"x-fleet-subject", b"").decode("latin-1").strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}", subject):
+                return await JSONResponse({"error": "forbidden"}, 403)(scope, receive, send)
+            if self.filings_mcp is None:
+                return await JSONResponse(
+                    {"error": "filings_unavailable", "detail": "Filings store is not available"},
+                    503,
+                )(scope, receive, send)
+            filings_path = True
+            filings_subject = subject
         else:
             tokens = [os.environ.get(name, "") for name in self.settings.backend_tokens_env]
             valid = len(token) >= 32 and any(
                 len(t) >= 32 and hmac.compare_digest(token.encode(), t.encode()) for t in tokens
             )
-            if valid and path.rstrip("/") == "/monitor/mcp":
+            if valid and clean_path == "/monitor/mcp":
                 monitor_path = True
             candidate = headers.get(b"x-fleet-person", b"").decode("latin-1")
-            if valid and self.directory is not None and path.rstrip("/") == "/mcp":
+            if valid and self.directory is not None and clean_path == "/mcp":
                 subject = headers.get(b"x-fleet-subject", b"").decode("latin-1")
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}", subject):
                     return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
@@ -125,11 +165,11 @@ class AuthenticatedApp:
                     return await JSONResponse({"error": "identity directory unavailable"}, 503)(
                         scope, receive, send
                     )
-            elif valid and not self.settings.directory_required and path.rstrip("/") == "/mcp":
+            elif valid and not self.settings.directory_required and clean_path == "/mcp":
                 known = await asyncio.to_thread(people, self.settings.db)
                 if candidate in {p["id"] for p in known}:
                     person = candidate
-        if person is None and not monitor_path:
+        if person is None and not monitor_path and not filings_path:
             return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
         received = 0
         messages = []
@@ -150,6 +190,46 @@ class AuthenticatedApp:
         rewritten = dict(scope, path="/mcp", raw_path=b"/mcp")
         if monitor_path:
             return await self.monitoring(rewritten, bounded_receive, send)
+        if filings_path:
+            assert self.filings_mcp is not None and filings_subject is not None
+            from filings_library.mcp_server import (
+                _current_subject_var,
+                _hub_errors_var,
+                _inject_no_store,
+            )
+            from filings_library.targets_client import HubUnavailableError
+
+            subject_tok = _current_subject_var.set(filings_subject)
+            hub_errors: list[HubUnavailableError] = []
+            hub_tok = _hub_errors_var.set(hub_errors)
+            captured: list[dict] = []
+
+            async def _capture_send(msg):
+                captured.append(msg)
+
+            try:
+                await self.filings_mcp(rewritten, bounded_receive, _capture_send)
+            except HubUnavailableError as exc:
+                return await JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    503,
+                    headers={"Cache-Control": "no-store"},
+                )(scope, receive, send)
+            finally:
+                _current_subject_var.reset(subject_tok)
+                _hub_errors_var.reset(hub_tok)
+            if hub_errors:
+                return await JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(hub_errors[0])},
+                    503,
+                    headers={"Cache-Control": "no-store"},
+                )(scope, receive, send)
+            for msg in captured:
+                if msg["type"] == "http.response.start":
+                    msg = dict(msg)
+                    msg["headers"] = _inject_no_store(list(msg.get("headers", [])))
+                await send(msg)
+            return
         assert person is not None
         identity = person_context.set(person)
         admitted_token = portfolio_admitted_context.set(portfolio_admitted)

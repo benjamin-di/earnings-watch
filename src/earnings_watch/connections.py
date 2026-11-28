@@ -1407,6 +1407,7 @@ def create_app(
                     active_view=nav_view,
                     account_label=account_label,
                     show_digests_tab=settings.digests_tab,
+                    show_filings_tab=bool(native._filings_service is not None),
                     coverage_warnings=coverage_warnings,
                     suite=_suite_for(request),
                 )
@@ -1992,6 +1993,141 @@ def create_app(
     ]
     if auth:
         routes += auth.routes()
+    filings_svc = native._filings_service
+    if filings_svc is not None:
+        from filings_library.web_api import API_SECURITY_HEADERS, build_web_routes
+
+        async def _resolve_web_subject(request):
+            who = auth.identity(request) if auth is not None else None
+            if not who or not who.get("sub"):
+                return (
+                    None,
+                    False,
+                    JSONResponse(
+                        {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                    ),
+                )
+            subject = str(who["sub"])
+            include_holdings = True
+            if directory is not None:
+                try:
+                    info = await directory.resolve(subject)
+                except EarningsError as exc:
+                    if exc.code == "unauthorized":
+                        return (
+                            None,
+                            False,
+                            JSONResponse(
+                                {"error": "unauthorized"},
+                                status_code=401,
+                                headers=API_SECURITY_HEADERS,
+                            ),
+                        )
+                    return (
+                        None,
+                        False,
+                        JSONResponse(
+                            {"error": "identity directory unavailable"},
+                            status_code=503,
+                            headers=API_SECURITY_HEADERS,
+                        ),
+                    )
+                except Exception:
+                    return (
+                        None,
+                        False,
+                        JSONResponse(
+                            {"error": "identity directory unavailable"},
+                            status_code=503,
+                            headers=API_SECURITY_HEADERS,
+                        ),
+                    )
+                if not info.get("admitted") or info.get("disabled"):
+                    return (
+                        None,
+                        False,
+                        JSONResponse(
+                            {"error": "forbidden"}, status_code=403, headers=API_SECURITY_HEADERS
+                        ),
+                    )
+                include_holdings = bool(info.get("portfolio_admitted") is True)
+            elif settings.directory_required:
+                return (
+                    None,
+                    False,
+                    JSONResponse(
+                        {"error": "identity directory unavailable"},
+                        status_code=503,
+                        headers=API_SECURITY_HEADERS,
+                    ),
+                )
+            return subject, include_holdings, None
+
+        async def api_company_calendar(request):
+            subject, include_holdings, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            source_key = str(request.path_params["source_key"]).strip()
+            try:
+                brief = await asyncio.to_thread(
+                    lambda: open_service(
+                        settings, subject, include_holdings=include_holdings
+                    ).company_brief_calendar(source_key)
+                )
+            except EarningsError as exc:
+                status = 404 if exc.code == "not_found" else 400
+                return JSONResponse(
+                    {"error": exc.code, "detail": exc.message},
+                    status_code=status,
+                    headers=API_SECURITY_HEADERS,
+                )
+            return JSONResponse(brief, status_code=200, headers=API_SECURITY_HEADERS)
+
+        async def api_company_news(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            source_key = str(request.path_params["source_key"]).strip()
+            from filings_library.targets_client import HubUnavailableError
+
+            try:
+                docs = await filings_svc.list_documents(
+                    subject, source_key=source_key, form_family="current_report", limit=25
+                )
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+            return JSONResponse(
+                {
+                    "source_key": source_key,
+                    "mode": "regulatory_v0",
+                    "digests_url": settings.digests_external_url or None,
+                    "items": docs,
+                },
+                status_code=200,
+                headers=API_SECURITY_HEADERS,
+            )
+
+        routes += [
+            Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
+            Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
+            *build_web_routes(
+                filings_svc,
+                browser_auth=auth,
+                public_base_url=settings.public_url or None,
+                allow_inline_html=False,
+                include_root_route=False,
+                include_connections_routes=False,
+                spa_prefix_route="/filings",
+            ),
+        ]
     routes += [Route("/connections/{action}", change, methods=["POST"]), Mount("/", app=native)]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.earnings_auth = auth

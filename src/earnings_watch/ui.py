@@ -208,6 +208,7 @@ def hub_page(
     account_label: str = "",
     show_nav: bool = True,
     show_digests_tab: bool = True,
+    show_filings_tab: bool = False,
     coverage_warnings: Sequence[dict[str, Any]] | None = None,
     suite: Suite | None = None,
 ) -> str:
@@ -226,6 +227,8 @@ def hub_page(
         + f">{html.escape(label)}</a>"
         for key, label in tabs
     )
+    if show_filings_tab:
+        nav_links += '<a href="/filings">Filings</a>'
     nav_html = (
         f'<nav class="app-nav" aria-label="Page sections">{nav_links}</nav>' if show_nav else ""
     )

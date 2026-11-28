@@ -1,0 +1,374 @@
+"""Verification tests for dual-DB unified server, per-path MCP auth, privacy scoping, and company brief."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import httpx
+import pytest
+from fastmcp import Client
+
+from earnings_watch.connections import create_app
+from earnings_watch.filings_bridge import InProcessScopeResolver, open_optional_filings_service
+from earnings_watch.http_server import AuthenticatedApp
+from earnings_watch.mcp_server import create as create_earnings_mcp
+from earnings_watch.mcp_server import person_context, portfolio_admitted_context
+from earnings_watch.model.sources import Source
+from earnings_watch.settings import Settings
+from earnings_watch.store.database import Catalogue, PersonalStore, add_person, initialize
+from filings_library.cas import ContentAddressedStore
+from filings_library.models import (
+    CompanyTarget,
+    DocumentRecord,
+    ExtractedSection,
+    FormFamily,
+    SourceAdapter,
+)
+from filings_library.store import SCHEMA_VERSION, FilingsStore
+
+
+def _seed_dual_dbs(tmp_path: Path) -> tuple[Settings, Path, Path]:
+    ew_dir = tmp_path / "earnings"
+    fl_dir = tmp_path / "filings"
+    ew_dir.mkdir()
+    fl_dir.mkdir()
+    settings = Settings(
+        data_dir=ew_dir,
+        filings_data_dir=fl_dir,
+        allowed_hosts=["testserver", "localhost", "127.0.0.1"],
+        backend_tokens_env=["TEST_EW_MCP_TOKEN"],
+        filings_backend_tokens_env=["TEST_FL_MCP_TOKEN"],
+        directory_required=True,
+    )
+    initialize(settings.db)
+    add_person(settings.db, "alice")
+    add_person(settings.db, "bob")
+
+    cat = Catalogue(settings.db)
+    cat.put_source(
+        Source(
+            key="acme",
+            issuer="Acme Corp",
+            ticker="ACME",
+            exchange="XNAS",
+            name="Acme Corp",
+            fetch="plain",
+            period_scheme="calendar-q",
+            fy_end_month=12,
+            calendar_url="https://ir.example.com/calendar",
+        )
+    )
+    cat.put_source(
+        Source(
+            key="beta",
+            issuer="Beta Inc",
+            ticker="BETA",
+            exchange="XNYS",
+            name="Beta Inc",
+            fetch="plain",
+            period_scheme="calendar-q",
+            fy_end_month=12,
+            calendar_url="https://ir.example.org/calendar",
+        )
+    )
+    PersonalStore(settings.db, "alice").watch("ACME", "XNAS", origin="manual")
+    PersonalStore(settings.db, "alice").watch("BETA", "XNYS", origin="holdings:ibkr")
+
+    fstore = FilingsStore(fl_dir / "filings.sqlite3")
+    cas = ContentAddressedStore(fl_dir)
+    for key, ticker, name in (("acme", "ACME", "Acme Corp"), ("beta", "BETA", "Beta Inc")):
+        fstore.upsert_company(
+            CompanyTarget(source_key=key, ticker=ticker, exchange="XNAS", name=name)
+        )
+        raw_html = f"<html><body><script>alert(1)</script><p>{name} 10-K</p></body></html>".encode()
+        raw_sha = cas.put_bytes(raw_html)
+        md_sha = cas.put_bytes(f"# {name}\n\nRevenue grew 15%.".encode())
+        fstore.upsert_document(
+            DocumentRecord(
+                document_id=f"doc-{key}-10k",
+                source_key=key,
+                adapter=SourceAdapter.SEC_EDGAR,
+                external_id=f"ext-{key}-10k",
+                form_type="10-K",
+                form_family=FormFamily.ANNUAL_REPORT,
+                title=f"{name} Annual Report",
+                filing_date="2026-02-15",
+                period_end="2025-12-31",
+                language="en",
+                source_url=f"https://www.sec.gov/Archives/{key}/10k.htm",
+                source_sha256=raw_sha,
+                source_mime="text/html",
+                source_bytes=len(raw_html),
+                converter_id="html",
+                converter_version="1.0",
+                markdown_sha256=md_sha,
+            )
+        )
+        fstore.replace_sections(
+            f"doc-{key}-10k",
+            [
+                ExtractedSection(
+                    locator="section:1",
+                    title="Overview",
+                    ordinal=0,
+                    markdown=f"# {name}\n\nRevenue grew 15%.",
+                    ocr_used=False,
+                )
+            ],
+        )
+        news_sha = cas.put_bytes(b"news body")
+        fstore.upsert_document(
+            DocumentRecord(
+                document_id=f"doc-{key}-8k",
+                source_key=key,
+                adapter=SourceAdapter.SEC_EDGAR,
+                external_id=f"ext-{key}-8k",
+                form_type="8-K",
+                form_family=FormFamily.CURRENT_REPORT,
+                title=f"{name} Material Event",
+                filing_date="2026-03-01",
+                period_end=None,
+                language="en",
+                source_url=f"https://www.sec.gov/Archives/{key}/8k.htm",
+                source_sha256=news_sha,
+                source_mime="text/html",
+                source_bytes=9,
+                converter_id="html",
+                converter_version="1.0",
+                markdown_sha256=news_sha,
+            )
+        )
+    fstore.close()
+    return settings, ew_dir, fl_dir
+
+
+def test_filings_store_open_readonly_sidecars_absent_and_schema_guard(tmp_path: Path):
+    settings, _, fl_dir = _seed_dual_dbs(tmp_path)
+    db_path = fl_dir / "filings.sqlite3"
+    # Ensure WAL/SHM sidecars are absent after clean close.
+    for suffix in ("-wal", "-shm"):
+        Path(str(db_path) + suffix).unlink(missing_ok=True)
+
+    ro = FilingsStore.open_readonly(db_path)
+    try:
+        docs = ro.list_documents(["acme"], limit=10)
+        assert len(docs) == 2
+        with pytest.raises(sqlite3.OperationalError):
+            ro.conn.execute("DELETE FROM documents")
+    finally:
+        ro.close()
+
+    # Concurrent rebuild_fts on rw store while earnings.db writes succeed with zero lock clash.
+    rw = FilingsStore(db_path)
+    try:
+        rw.rebuild_fts()
+        PersonalStore(settings.db, "bob").watch("ACME", "XNAS", origin="manual")
+        assert len(PersonalStore(settings.db, "bob").follows()) == 1
+    finally:
+        rw.close()
+
+    # Fail closed when filings DB has a newer user_version.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1};")
+    conn.close()
+    with pytest.raises(RuntimeError, match="Unsupported filings schema version"):
+        FilingsStore.open_readonly(db_path)
+
+
+def test_open_optional_filings_service_tolerates_missing_db(tmp_path: Path):
+    settings = Settings(data_dir=tmp_path / "ew", filings_data_dir=tmp_path / "empty-filings")
+    assert open_optional_filings_service(settings) is None
+
+
+async def test_inprocess_scope_resolver_enforces_directory_and_portfolio_admission(tmp_path: Path):
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+
+    class FakeDirectory:
+        def __init__(self, profiles: dict[str, dict]):
+            self.profiles = profiles
+
+        async def resolve(self, subject: str) -> dict:
+            return self.profiles[subject]
+
+    # Non-portfolio-admitted user must not see holdings-derived company `beta`.
+    resolver = InProcessScopeResolver(
+        settings,
+        directory=FakeDirectory(
+            {
+                "alice": {"admitted": True, "disabled": False, "portfolio_admitted": False},
+                "bob": {"admitted": True, "disabled": True, "portfolio_admitted": True},
+            }
+        ),
+    )
+    assert await resolver.allowed_source_keys("alice") == {"acme"}
+    assert await resolver.allowed_source_keys("bob") == set()
+
+    # Portfolio-admitted user sees both manual and holdings follows.
+    resolver_full = InProcessScopeResolver(
+        settings,
+        directory=FakeDirectory(
+            {"alice": {"admitted": True, "disabled": False, "portfolio_admitted": True}}
+        ),
+    )
+    assert await resolver_full.allowed_source_keys("alice") == {"acme", "beta"}
+
+
+async def test_per_path_mcp_auth_rejects_cross_token_use(tmp_path: Path, monkeypatch):
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+    ew_tok = "e" * 40
+    fl_tok = "f" * 40
+    monkeypatch.setenv("TEST_EW_MCP_TOKEN", ew_tok)
+    monkeypatch.setenv("TEST_FL_MCP_TOKEN", fl_tok)
+
+    class FakeDirectory:
+        async def resolve(self, subject: str) -> dict:
+            return {"admitted": True, "disabled": False, "portfolio_admitted": True}
+
+    app = AuthenticatedApp(settings, "gateway", directory=FakeDirectory())
+    init_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"},
+        },
+    }
+    headers_base = {"Accept": "application/json, text/event-stream"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        # Filings token MUST be rejected on /mcp and /monitor/mcp.
+        r1 = await client.post(
+            "/mcp",
+            json=init_body,
+            headers={
+                **headers_base,
+                "Authorization": f"Bearer {fl_tok}",
+                "X-Fleet-Subject": "alice",
+            },
+        )
+        assert r1.status_code == 401
+        r2 = await client.post(
+            "/monitor/mcp",
+            json=init_body,
+            headers={**headers_base, "Authorization": f"Bearer {fl_tok}"},
+        )
+        assert r2.status_code == 401
+
+        # Earnings token MUST be rejected on /filings/mcp.
+        r3 = await client.post(
+            "/filings/mcp",
+            json=init_body,
+            headers={
+                **headers_base,
+                "Authorization": f"Bearer {ew_tok}",
+                "X-Fleet-Subject": "alice",
+            },
+        )
+        assert r3.status_code == 401
+
+        # Filings token without X-Fleet-Subject returns 403.
+        r4 = await client.post(
+            "/filings/mcp",
+            json=init_body,
+            headers={**headers_base, "Authorization": f"Bearer {fl_tok}"},
+        )
+        assert r4.status_code == 403
+
+        # Valid filings token + subject reaches filings MCP cleanly.
+        async with app.app.router.lifespan_context(app.app):
+            r5 = await client.post(
+                "/filings/mcp",
+                json=init_body,
+                headers={
+                    **headers_base,
+                    "Authorization": f"Bearer {fl_tok}",
+                    "X-Fleet-Subject": "alice",
+                },
+            )
+            assert r5.status_code == 200
+            assert r5.headers.get("cache-control") == "no-store"
+
+
+async def test_company_brief_mcp_full_and_degraded_modes(tmp_path: Path):
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+    p_tok = person_context.set("alice")
+    a_tok = portfolio_admitted_context.set(False)
+    try:
+        async with Client(create_earnings_mcp(settings)) as client:
+            res = await client.call_tool("earnings_company_brief", {"company": "ACME"})
+            payload = json.loads(res.content[0].text)
+            assert payload["ok"] is True
+            assert payload["company"]["source_key"] == "acme"
+            assert payload["calendar"]["available"] is True
+            assert payload["filings"]["available"] is True
+            assert payload["filings"]["document_count"] == 2
+            assert payload["filings"]["pack_coverage"]["slots"]["filing"] is True
+            assert payload["news"]["available"] is True
+            assert payload["news"]["mode"] == "regulatory_v0"
+            assert len(payload["news"]["items"]) == 1
+
+            # Non-portfolio-admitted user cannot brief holdings-only `BETA`.
+            with pytest.raises(Exception, match="not_found"):
+                await client.call_tool("earnings_company_brief", {"company": "BETA"})
+
+        # Standalone mode (no filings DB) degrades cleanly to available: False.
+        standalone = settings.model_copy(update={"filings_data_dir": None})
+        async with Client(create_earnings_mcp(standalone)) as client:
+            res2 = await client.call_tool("earnings_company_brief", {"company": "acme"})
+            payload2 = json.loads(res2.content[0].text)
+            assert payload2["calendar"]["available"] is True
+            assert payload2["filings"] == {"available": False}
+            assert payload2["news"] == {"available": False}
+    finally:
+        portfolio_admitted_context.reset(a_tok)
+        person_context.reset(p_tok)
+
+
+async def test_unified_web_raw_html_is_attachment_only_and_calendar_news_work(tmp_path: Path):
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+    settings = settings.model_copy(update={"directory_required": False})
+
+    class FakeAuth:
+        def identity(self, request):
+            return {"sub": "alice", "name": "Alice"}
+
+        def suite(self, request):
+            return None
+
+        def routes(self, prefix: str = "/connections"):
+            return []
+
+        def middleware(self, app):
+            return app
+
+        def origin_ok(self, request):
+            return True
+
+    app = create_app(settings, "gateway", auth=FakeAuth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        # Raw HTML MUST be served as attachment (never inline text/html) on the write origin.
+        raw_resp = await client.get("/api/documents/doc-acme-10k/raw")
+        assert raw_resp.status_code == 200
+        assert raw_resp.headers["content-disposition"].startswith("attachment;")
+        assert raw_resp.headers["content-type"].startswith("application/octet-stream")
+        assert "sandbox" in raw_resp.headers["content-security-policy"]
+
+        # Unified per-company Calendar + News v0 endpoints work behind the same auth.
+        cal_resp = await client.get("/api/companies/acme/calendar")
+        assert cal_resp.status_code == 200
+        assert cal_resp.json()["company"]["source_key"] == "acme"
+        assert cal_resp.json()["calendar"]["available"] is True
+
+        news_resp = await client.get("/api/companies/acme/news")
+        assert news_resp.status_code == 200
+        news_data = news_resp.json()
+        assert news_data["mode"] == "regulatory_v0"
+        assert len(news_data["items"]) == 1

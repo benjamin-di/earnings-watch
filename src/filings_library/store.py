@@ -215,18 +215,50 @@ CREATE TABLE IF NOT EXISTS sec_index_cache (
 class FilingsStore:
     """SQLite WAL store for filings metadata, sections, FTS5 chunks, artifacts, and jobs."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, readonly: bool = False) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(
-            str(self._db_path),
-            timeout=5.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._configure_pragmas()
-        self._init_schema()
+        self._readonly = readonly
+        if readonly:
+            resolved = self._db_path.resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(f"Filings database does not exist: {resolved}")
+            uri = f"file:{resolved}?mode=ro"
+            self._conn = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=5.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            self._conn.row_factory = sqlite3.Row
+            try:
+                self._conn.execute("PRAGMA busy_timeout = 5000;")
+                self._conn.execute("PRAGMA query_only = ON;")
+                row = self._conn.execute("PRAGMA user_version;").fetchone()
+                version = int(row[0]) if row is not None else 0
+                if version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Unsupported filings schema version {version} > {SCHEMA_VERSION}"
+                    )
+            except Exception:
+                self._conn.close()
+                raise
+        else:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                str(self._db_path),
+                timeout=5.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._configure_pragmas()
+            self._init_schema()
+
+    @classmethod
+    def open_readonly(cls, db_path: Path | str) -> FilingsStore:
+        """Open an existing filings SQLite database strictly read-only without writes or migrations."""
+        return cls(db_path, readonly=True)
 
     @property
     def db_path(self) -> Path:
