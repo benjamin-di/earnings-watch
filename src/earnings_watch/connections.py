@@ -10,7 +10,7 @@ import html
 from importlib import resources
 import json
 import os
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from signin_window.oidc import BrowserAuth, OIDCConfig
@@ -23,11 +23,12 @@ from . import interests, notify
 from .composition import open_service
 from .errors import EarningsError
 from .http_server import AuthenticatedApp
+from .model.urls import public_url
 from .presentation import format_event_summary, format_utc_slot, group_upcoming
 from .render import _safe_url, render_email
 from .store import accounts
 from .store.database import Catalogue, LibraryReader, PersonalStore, integrity, people
-from .transport import IdentityDirectory
+from .transport import IdentityDirectory, Transport
 from .ui import HUB_CSP, hub_page, renderer_options
 
 MAX_BODY = 65536
@@ -402,7 +403,9 @@ def _merge_companies(follows: list[dict], *, show_holdings: bool) -> list[dict]:
     )
 
 
-def create_app(settings, mode="gateway", *, auth=None, directory=None):
+def create_app(
+    settings, mode="gateway", *, auth=None, directory=None, transport=None, browser=None
+):
     if directory is None and settings.directory_url:
         directory = IdentityDirectory(
             settings.directory_url, os.environ.get(settings.directory_key_env, "")
@@ -1716,6 +1719,95 @@ def create_app(settings, mode="gateway", *, auth=None, directory=None):
             )
         return JSONResponse(payload, status_code=200, headers={"Cache-Control": "no-store"})
 
+    async def internal_ir_asset_download(request):
+        if not _valid_bearer(dict(request.headers), settings.library_targets_tokens_env):
+            return JSONResponse(
+                {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
+            )
+        asset_id = str(request.path_params.get("asset_id") or "").strip()
+        asset = await asyncio.to_thread(LibraryReader(settings.db).ir_asset, asset_id)
+        if asset is None:
+            return JSONResponse(
+                {"error": "not found"}, status_code=404, headers={"Cache-Control": "no-store"}
+            )
+        try:
+            asset_url = public_url(str(asset.get("url") or ""))
+        except ValueError:
+            return JSONResponse(
+                {"error": "invalid asset url"},
+                status_code=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        asset_host = (urlsplit(asset_url).hostname or "").lower()
+        if not asset_host:
+            return JSONResponse(
+                {"error": "invalid asset url"},
+                status_code=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        max_asset_bytes = 50 * 1024 * 1024
+        asset_transport = transport or Transport(
+            {asset_host},
+            sec_contact=settings.sec_contact,
+            max_bytes=max_asset_bytes,
+        )
+        data: bytes
+        content_type: str
+        try:
+            resp = await asset_transport.get(asset_url)
+            data = resp.body
+            content_type = resp.content_type or "application/octet-stream"
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", 0)
+            if status == 403 and browser is not None:
+                try:
+                    if hasattr(browser, "download"):
+                        dl = await browser.download(asset_url)
+                    elif hasattr(browser, "fetch"):
+                        dl = await browser.fetch(asset_url)
+                    else:
+                        cap = await browser.read(asset_url)
+                        dl = (cap.text.encode("utf-8"), "text/plain; charset=utf-8")
+                    if isinstance(dl, tuple) and len(dl) == 2:
+                        data, content_type = dl[0], str(dl[1] or "application/octet-stream")
+                    elif hasattr(dl, "body"):
+                        data = dl.body
+                        content_type = str(
+                            getattr(dl, "content_type", "") or "application/octet-stream"
+                        )
+                    elif isinstance(dl, (bytes, bytearray)):
+                        data = bytes(dl)
+                        content_type = "application/octet-stream"
+                    else:
+                        raise ValueError("unsupported browser download result")
+                except Exception:
+                    return JSONResponse(
+                        {"error": "asset fetch failed"},
+                        status_code=502,
+                        headers={"Cache-Control": "no-store"},
+                    )
+            else:
+                return JSONResponse(
+                    {"error": "asset fetch failed"},
+                    status_code=502,
+                    headers={"Cache-Control": "no-store"},
+                )
+        if len(data) > max_asset_bytes:
+            return JSONResponse(
+                {"error": "asset exceeds size limit"},
+                status_code=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        return Response(
+            content=data,
+            status_code=200,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     async def calendar_feed(request):
         person = await asyncio.to_thread(
             accounts.feed_person, settings.db, request.path_params["token"]
@@ -1770,6 +1862,11 @@ def create_app(settings, mode="gateway", *, auth=None, directory=None):
         Route("/health", health),
         Route("/internal/targets", internal_targets, methods=["GET"]),
         Route("/internal/library-targets", internal_library_targets, methods=["GET"]),
+        Route(
+            "/internal/ir-assets/{asset_id}/download",
+            internal_ir_asset_download,
+            methods=["GET"],
+        ),
         Route("/connections/assets/{filename}", static_asset, methods=["GET"]),
         Route("/connections", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/", legacy_connections_redirect, methods=["GET"]),

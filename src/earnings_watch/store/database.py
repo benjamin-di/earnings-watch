@@ -218,6 +218,17 @@ class LibraryReader:
                 rows = db.execute("SELECT doc FROM ir_assets ORDER BY first_seen DESC, id ASC")
             return [json.loads(row[0]) for row in rows]
 
+    def ir_asset(self, asset_id: str) -> Row | None:
+        if not asset_id or len(asset_id) > 64:
+            return None
+        with connect(self.path) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ir_assets'"
+            ).fetchone():
+                return None
+            row = db.execute("SELECT doc FROM ir_assets WHERE id=?", (asset_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
     def changes(self, seq: int, limit: int) -> list[Row]:
         with connect(self.path) as db:
             return [

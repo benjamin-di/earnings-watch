@@ -56,6 +56,10 @@ _NAME_STOPWORDS = frozenset(
 )
 _IPO_FORMS = frozenset({"424B4", "EFFECT", "S-1", "S-1/A", "F-1", "F-1/A"})
 _REPORTING_FORMS = frozenset({"10-Q", "10-K", "20-F"})
+_EDGAR_DATA_CIK_RE = re.compile(
+    r"https://(?:www\.)?sec\.gov/archives/edgar/data/(\d{1,10})/",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -136,29 +140,88 @@ def _detect_recent_ipo(recent: dict, *, today: date) -> date | None:
     return best_424b4 or best_effect or best_reg
 
 
+def _high_confidence_name_match(source: Source, sec_title: str) -> bool:
+    source_tokens = _name_tokens(f"{source.issuer} {source.name}")
+    sec_tokens = _name_tokens(sec_title)
+    if not source_tokens or not sec_tokens:
+        return False
+    if source_tokens == sec_tokens:
+        return len(source_tokens) >= 2 or len(next(iter(source_tokens))) >= 4
+    if len(source_tokens) >= 2 and source_tokens <= sec_tokens:
+        return len(sec_tokens - source_tokens) <= 1
+    if len(sec_tokens) >= 2 and sec_tokens <= source_tokens:
+        return len(source_tokens - sec_tokens) <= 1
+    return False
+
+
+def _catalogue_sec_ciks(catalogue: object, source_key: str) -> list[int]:
+    ciks: list[int] = []
+    seen: set[int] = set()
+    event_ids: set[str] = set()
+
+    def _collect(url: object) -> None:
+        if not isinstance(url, str) or not url:
+            return
+        match = _EDGAR_DATA_CIK_RE.search(url)
+        if not match:
+            return
+        candidate = int(match.group(1))
+        if 1 <= candidate <= 9_999_999_999 and candidate not in seen:
+            seen.add(candidate)
+            ciks.append(candidate)
+
+    events_fn = getattr(catalogue, "events", None)
+    if callable(events_fn):
+        for row in events_fn():
+            if not isinstance(row, dict) or row.get("issuer_key") != source_key:
+                continue
+            eid = row.get("id")
+            if isinstance(eid, str) and eid:
+                event_ids.add(eid)
+            if row.get("status") != "expected":
+                _collect(row.get("source_url"))
+
+    docs_fn = getattr(catalogue, "documents", None)
+    if callable(docs_fn):
+        for doc in docs_fn():
+            if not isinstance(doc, dict) or doc.get("verified") is not True:
+                continue
+            eid = str(doc.get("event_id") or "")
+            if eid in event_ids or f":{source_key}:" in eid:
+                _collect(doc.get("url"))
+
+    return ciks
+
+
 async def resolve_sec_identity(
-    transport: Transport, source: Source, contact: str, *, today: date
+    transport: Transport,
+    source: Source,
+    contact: str,
+    *,
+    today: date,
+    catalogue: object | None = None,
 ) -> SecIdentityResult:
     """Deterministically resolve SEC CIK, fiscal year-end month, and recent IPO status."""
     if not contact or "@" not in contact:
         return SecIdentityResult(source.sec_cik, None, None)
     ua = "earnings-watch " + contact
     cik = source.sec_cik
+    tickers_payload: dict | None = None
 
-    if cik is None:
-        if not _is_us_sec_eligible(source):
-            return SecIdentityResult(None, None, None)
+    if cik is None and _is_us_sec_eligible(source):
         try:
             tickers_page = await transport.get(
                 "https://www.sec.gov/files/company_tickers.json",
                 user_agent=ua,
             )
-            payload = json.loads(tickers_page.body)
+            loaded = json.loads(tickers_page.body)
+            if isinstance(loaded, dict):
+                tickers_payload = loaded
         except Exception:
-            return SecIdentityResult(None, None, None)
-        if isinstance(payload, dict):
+            tickers_payload = None
+        if tickers_payload is not None:
             target_ticker = source.ticker.upper()
-            for entry in payload.values():
+            for entry in tickers_payload.values():
                 if not isinstance(entry, dict):
                     continue
                 if str(entry.get("ticker") or "").upper() != target_ticker:
@@ -172,6 +235,41 @@ async def resolve_sec_identity(
                 if 1 <= candidate <= 9_999_999_999:
                     cik = candidate
                     break
+
+    if cik is None and catalogue is not None:
+        for candidate in _catalogue_sec_ciks(catalogue, source.key):
+            try:
+                sub_page = await transport.get(
+                    f"https://data.sec.gov/submissions/CIK{candidate:010d}.json",
+                    user_agent=ua,
+                )
+                sub_data = json.loads(sub_page.body)
+            except Exception:
+                continue
+            if not isinstance(sub_data, dict):
+                continue
+            if not _company_names_match(source, str(sub_data.get("name") or "")):
+                continue
+            fy_end_month = _parse_fy_end_month(sub_data.get("fiscalYearEnd"))
+            recent = sub_data.get("filings", {}).get("recent", {})
+            ipo_date = _detect_recent_ipo(recent, today=today) if isinstance(recent, dict) else None
+            return SecIdentityResult(candidate, fy_end_month, ipo_date)
+
+    if cik is None and tickers_payload is not None:
+        matched_ciks: set[int] = set()
+        for entry in tickers_payload.values():
+            if not isinstance(entry, dict):
+                continue
+            if not _high_confidence_name_match(source, str(entry.get("title") or "")):
+                continue
+            try:
+                candidate = int(entry["cik_str"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 1 <= candidate <= 9_999_999_999:
+                matched_ciks.add(candidate)
+        if len(matched_ciks) == 1:
+            cik = next(iter(matched_ciks))
 
     if cik is None:
         return SecIdentityResult(None, None, None)

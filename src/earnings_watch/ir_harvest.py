@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import unquote, urlencode, urljoin, urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,35 @@ _ALLOWED_CATEGORIES = frozenset(
 )
 _MAX_SEEN_URLS = 1000
 _DELTA_CHUNK_SIZE = 100
+_EXCHANGE_PORTAL_DOMAINS = frozenset({"hkexnews.hk", "sec.gov", "asx.com.au", "markitdigital.com"})
+
+
+def _is_exchange_portal(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _EXCHANGE_PORTAL_DOMAINS)
+
+
+def _url_filename_label(url: str) -> str:
+    path = unquote(urlsplit(url).path or "").rstrip("/")
+    if not path or "/" not in path:
+        return ""
+    return path.rsplit("/", 1)[-1].strip()[:120]
+
+
+def _build_manifest_entry(
+    url: str, link_text: str, ctx: str, *, max_context_chars: int
+) -> LinkManifestEntry:
+    if link_text:
+        return LinkManifestEntry(url=url, text=link_text, context=ctx or link_text)
+    filename = _url_filename_label(url)
+    effective_text = filename or ctx[:120]
+    if ctx and filename and filename.casefold() not in ctx.casefold():
+        effective_ctx = f"{ctx} {filename}"[:max_context_chars]
+    else:
+        effective_ctx = (ctx or filename)[:max_context_chars]
+    return LinkManifestEntry(url=url, text=effective_text, context=effective_ctx)
 
 
 def is_direct_media_url(url: str) -> bool:
@@ -115,7 +144,11 @@ class _ManifestParser(HTMLParser):
             if self._containers:
                 self._containers[-1][2].append((resolved, text))
             else:
-                self.entries.append(LinkManifestEntry(url=resolved, text=text, context=text))
+                self.entries.append(
+                    _build_manifest_entry(
+                        resolved, text, text, max_context_chars=self._max_context_chars
+                    )
+                )
         elif lower in _CONTAINER_TAGS and self._containers:
             # Pop matching container (tolerant of unclosed tags)
             idx = len(self._containers) - 1
@@ -125,9 +158,15 @@ class _ManifestParser(HTMLParser):
                 return
             _, text_buf, pending_links = self._containers.pop(idx)
             ctx = " ".join("".join(text_buf).split())[: self._max_context_chars]
+            if not ctx and pending_links and self._containers:
+                # Propagate icon-only/empty-wrapper links to enclosing container for surrounding context.
+                self._containers[-1][2].extend(pending_links)
+                return
             for resolved, link_text in pending_links:
                 self.entries.append(
-                    LinkManifestEntry(url=resolved, text=link_text, context=ctx or link_text)
+                    _build_manifest_entry(
+                        resolved, link_text, ctx, max_context_chars=self._max_context_chars
+                    )
                 )
 
     def finalize(self) -> None:
@@ -136,7 +175,9 @@ class _ManifestParser(HTMLParser):
             ctx = " ".join("".join(text_buf).split())[: self._max_context_chars]
             for resolved, link_text in pending_links:
                 self.entries.append(
-                    LinkManifestEntry(url=resolved, text=link_text, context=ctx or link_text)
+                    _build_manifest_entry(
+                        resolved, link_text, ctx, max_context_chars=self._max_context_chars
+                    )
                 )
 
 
@@ -635,7 +676,7 @@ async def harvest_ir_assets(
     ):
         if raw and raw not in page_urls:
             page_urls.append(raw)
-    if not page_urls and source.calendar_url:
+    if not page_urls and source.calendar_url and not _is_exchange_portal(source.calendar_url):
         page_urls.append(source.calendar_url)
 
     new_seen: list[str] = []

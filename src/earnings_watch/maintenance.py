@@ -403,6 +403,7 @@ class Maintenance:
             overrides = self.catalogue.overrides()
             weekly_audit_cap = math.ceil(len(sources) / 7) if sources else 0
             weekly_audits_used = 0
+            ir_maps_used = 0
 
             async def research_documents(source, event):
                 if not extraction_enabled or not runner.remaining:
@@ -417,7 +418,7 @@ class Maintenance:
 
             consecutive_transport_errors = 0
             aborted = False
-            for source in sources:
+            for idx, source in enumerate(sources):
                 try:
                     old = [
                         Event.model_validate({k: v for k, v in row.items() if k != "revision"})
@@ -426,6 +427,7 @@ class Maintenance:
                     ]
                     historical_dates: list[date] = []
                     waf_blocked = False
+                    lei_checked_at: str | None = None
                     try:
                         if not docs_only and extraction_enabled and "generic_ir" in providers:
                             from .research import (
@@ -450,13 +452,23 @@ class Maintenance:
                                 and prev_state.get("ipo_checked_at")
                                 else None
                             )
+                            lei_checked_at = (
+                                str(prev_state["lei_checked_at"])
+                                if isinstance(prev_state.get("lei_checked_at"), str)
+                                and prev_state.get("lei_checked_at")
+                                else None
+                            )
                             if settings.sec_contact and (
                                 source.sec_cik is None or (not old and not ipo_checked_at)
                             ):
                                 from .providers.sec_edgar import resolve_sec_identity
 
                                 sec_id = await resolve_sec_identity(
-                                    transport, source, settings.sec_contact, today=today
+                                    transport,
+                                    source,
+                                    settings.sec_contact,
+                                    today=today,
+                                    catalogue=self.catalogue,
                                 )
                                 ipo_checked_at = now.isoformat()
                                 src_updates: dict[str, Any] = {}
@@ -473,6 +485,38 @@ class Maintenance:
                                     if sec_id.ipo_date is not None
                                     else None
                                 )
+                            if source.lei is None:
+                                lei_due = True
+                                if lei_checked_at:
+                                    try:
+                                        lei_due = (
+                                            now - datetime.fromisoformat(lei_checked_at)
+                                        ) >= timedelta(days=7)
+                                    except ValueError:
+                                        lei_due = True
+                                if lei_due:
+                                    from .providers.gleif import resolve_lei
+
+                                    gleif_transport = (
+                                        self.transport
+                                        if self.transport is not None
+                                        else Transport(
+                                            {"api.gleif.org"},
+                                            state=None if dry_run else self.catalogue,
+                                            cache_max_bytes=settings.cache_max_mb * 1024 * 1024,
+                                        )
+                                    )
+                                    lei_checked_at = now.isoformat()
+                                    try:
+                                        resolved_lei = await resolve_lei(
+                                            source, transport=gleif_transport
+                                        )
+                                    except Exception:
+                                        resolved_lei = None
+                                    if resolved_lei:
+                                        source = source.model_copy(update={"lei": resolved_lei})
+                                        if not dry_run:
+                                            self.catalogue.put_source(source)
                             researched = source.fetch == "websearch" or source.key in (
                                 search or set()
                             )
@@ -547,6 +591,10 @@ class Maintenance:
                                             skip_doc["ipo_date"] = ipo_date_str
                                         if ipo_checked_at:
                                             skip_doc["ipo_checked_at"] = ipo_checked_at
+                                        if lei_checked_at:
+                                            skip_doc["lei_checked_at"] = lei_checked_at
+                                        if prev_state.get("ir_seen_urls"):
+                                            skip_doc["ir_seen_urls"] = prev_state["ir_seen_urls"]
                                         self.catalogue.set_state(
                                             "fetch_state", source.key, skip_doc
                                         )
@@ -838,6 +886,8 @@ class Maintenance:
                                         fetch_doc["ipo_date"] = ipo_date_str
                                     if ipo_checked_at:
                                         fetch_doc["ipo_checked_at"] = ipo_checked_at
+                                    if lei_checked_at:
+                                        fetch_doc["lei_checked_at"] = lei_checked_at
                                     if prev_state.get("ir_seen_urls"):
                                         fetch_doc["ir_seen_urls"] = prev_state["ir_seen_urls"]
                                     self.catalogue.set_state("fetch_state", source.key, fetch_doc)
@@ -908,10 +958,13 @@ class Maintenance:
                                 "layer1_hash",
                                 "ipo_date",
                                 "ipo_checked_at",
+                                "lei_checked_at",
                                 "ir_seen_urls",
                             ):
                                 if prev_err_state.get(keep_key):
                                     err_doc[keep_key] = prev_err_state[keep_key]
+                            if lei_checked_at:
+                                err_doc["lei_checked_at"] = lei_checked_at
                             self.catalogue.set_state("fetch_state", source.key, err_doc)
                         if consecutive_transport_errors >= 3:
                             aborted = True
@@ -943,6 +996,55 @@ class Maintenance:
                         providers=providers,
                     )
                     if not docs_only and extraction_enabled and "generic_ir" in providers:
+                        remaining_sources = len(sources) - idx - 1
+                        if (
+                            ir_maps_used < 5
+                            and runner.remaining > remaining_sources + 2
+                            and (
+                                source.results_url is None
+                                or source.presentations_url is None
+                                or source.calendar_timezone is None
+                            )
+                        ):
+                            map_now = datetime.now(timezone.utc)
+                            map_state = self.catalogue.state("heal_state", "ir_map:" + source.key)
+                            map_due = True
+                            if map_state.get("next_attempt"):
+                                try:
+                                    map_due = (
+                                        datetime.fromisoformat(str(map_state["next_attempt"]))
+                                        <= map_now
+                                    )
+                                except ValueError:
+                                    map_due = True
+                            if map_due:
+                                from .heal import discover_ir_hubs
+
+                                ir_maps_used += 1
+                                try:
+                                    mapped = await discover_ir_hubs(
+                                        source,
+                                        self.catalogue,
+                                        runner,
+                                        model=settings.model,
+                                        dry_run=dry_run,
+                                        transport=transport,
+                                        browser=self.browser,
+                                        sec_contact=settings.sec_contact,
+                                    )
+                                    if mapped and not dry_run:
+                                        refreshed = next(
+                                            (
+                                                s
+                                                for s in self.catalogue.sources()
+                                                if s.key == source.key
+                                            ),
+                                            None,
+                                        )
+                                        if refreshed is not None:
+                                            source = refreshed
+                                except Exception:
+                                    pass
                         try:
                             ir_found, _ = await harvest_ir_assets(
                                 self.catalogue,

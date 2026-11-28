@@ -43,6 +43,7 @@ class Transport:
         policies: dict[str, dict] | None = None,
         cache_max_bytes: int = 512 * 1024 * 1024,
         apex_domains: set[str] | None = None,
+        max_bytes: int = MAX_BYTES,
     ):
         self.hosts = {h.lower() for h in hosts}
         self.apex_domains = (
@@ -53,6 +54,7 @@ class Transport:
         self.sec_contact = sec_contact
         self.policies = policies or {}
         self.cache_max_bytes = cache_max_bytes
+        self.max_bytes = max_bytes
         self.cache: dict[str, dict[str, Any]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         self.last: dict[str, float] = {}
@@ -197,8 +199,9 @@ class Transport:
                             body = bytearray()
                             async for chunk in response.aiter_bytes():
                                 body.extend(chunk)
-                                if len(body) > MAX_BYTES:
-                                    raise ValueError("response exceeds the 12 MiB limit")
+                                if len(body) > self.max_bytes:
+                                    limit_mib = max(1, self.max_bytes // (1024 * 1024))
+                                    raise ValueError(f"response exceeds the {limit_mib} MiB limit")
                             saved.update(breaker_until=0, backoff=0)
                             self._put(host, saved)
                             # Only small validator-bearing text pages are retained in
