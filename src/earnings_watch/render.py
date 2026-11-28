@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .model.events import canonicalize_tz
+
 
 @dataclass(frozen=True)
 class RenderedEmail:
@@ -75,9 +77,10 @@ def _format_event_time(event: dict[str, Any], timezone_name: str) -> str:
         tz = ZoneInfo("UTC")
     if event.get("release_time") and event.get("release_tz") and not event.get("timing_issue"):
         try:
+            tz_name = canonicalize_tz(str(event["release_tz"])) or str(event["release_tz"])
             dt = (
                 datetime.fromisoformat(f"{date_str}T{event['release_time']}")
-                .replace(tzinfo=ZoneInfo(str(event["release_tz"])))
+                .replace(tzinfo=ZoneInfo(tz_name))
                 .astimezone(tz)
             )
             return dt.strftime("%a %d %b %Y, %H:%M %Z")

@@ -13,9 +13,10 @@ import smtplib
 import ssl
 import stat
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import EarningsError
+from .model.events import canonicalize_tz
 from .render import render_email
 from .store.database import people, connect, digest, legacy_blocked
 from .store.accounts import profile, effective_follows, remembered_email
@@ -159,9 +160,24 @@ def _utc(value: datetime | None = None) -> datetime:
 
 
 def timing_signature(event):
-    return tuple(
-        event.get(k) for k in ("date", "release_time", "release_tz", "timing_issue", "status")
-    )
+    date_str = event.get("date")
+    release_time = event.get("release_time")
+    raw_tz = event.get("release_tz")
+    tz_name = canonicalize_tz(str(raw_tz)) if raw_tz else raw_tz
+    timing_issue = event.get("timing_issue")
+    status = event.get("status")
+    if date_str and release_time and tz_name and not timing_issue:
+        try:
+            instant = (
+                datetime.fromisoformat(f"{date_str}T{release_time}")
+                .replace(tzinfo=ZoneInfo(str(tz_name)))
+                .astimezone(timezone.utc)
+                .isoformat()
+            )
+            return ("instant", instant, timing_issue, status)
+        except (ValueError, ZoneInfoNotFoundError):
+            pass
+    return ("raw", date_str, release_time, tz_name, timing_issue, status)
 
 
 def urgent_transition(db, identifier):
@@ -360,9 +376,13 @@ def notices(
                 continue
             instant = datetime.fromisoformat(old["date"]).replace(tzinfo=zone)
             if old.get("release_time") and old.get("release_tz"):
-                instant = datetime.fromisoformat(old["date"] + "T" + old["release_time"]).replace(
-                    tzinfo=ZoneInfo(old["release_tz"])
-                )
+                old_tz = canonicalize_tz(str(old["release_tz"])) or str(old["release_tz"])
+                try:
+                    instant = datetime.fromisoformat(old["date"] + "T" + old["release_time"]).replace(
+                        tzinfo=ZoneInfo(old_tz)
+                    )
+                except (ValueError, ZoneInfoNotFoundError):
+                    pass
             if not at - timedelta(hours=24) <= instant <= at + timedelta(hours=48):
                 continue
             result.append(

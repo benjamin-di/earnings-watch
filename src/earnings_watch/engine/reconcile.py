@@ -15,6 +15,7 @@ from earnings_watch.model.events import (
 from earnings_watch.model.sources import event_id, is_fixed_income_call, same_day_dedupe_key
 from .timing import (
     CALL_ONLY_RESULTS,
+    clock_key,
     kind_for,
     merge_observation,
     timing_candidate_fingerprint,
@@ -398,9 +399,11 @@ def reconcile(
             "history": list(incoming.history or old.history),
         }
         promoted = _STATUS_RANK[incoming.status] > _STATUS_RANK[old.status]
+        clock_changed = (
+            incoming.release_time != old.release_time or incoming.release_tz != old.release_tz
+        ) and (changed_date or clock_key(incoming) != clock_key(old))
         retimed = incoming.date >= today and (
-            incoming.release_time != old.release_time
-            or incoming.release_tz != old.release_tz
+            clock_changed
             or usable_clock(incoming) != usable_clock(old)
             or (
                 kind_for(incoming) != kind_for(old)

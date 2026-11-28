@@ -319,3 +319,72 @@ async def test_archive_effects_suppresses_legacy_emailed_results_without_claimin
     sender = Recorder()
     assert (await deliver(settings.db, "alice", sender)) == {"sent": [], "unknown": []}
     assert sender.calls == []
+
+
+def test_timezone_alias_or_equivalent_instant_does_not_trigger_urgent_notice(seeded):
+    from earnings_watch.render import render_email
+
+    subscribe(seeded, results=False, brief=False, urgent=True, hour=0)
+    ev_id = "agm:alpha:2026"
+    base_doc = event(
+        id=ev_id,
+        type="agm",
+        period="2026",
+        date="2026-11-30",
+        release_time="14:00",
+        release_tz="America/New_York",
+        status="ir-confirmed",
+    ).model_dump(mode="json")
+    old_est_doc = dict(base_doc, release_tz="EST")
+    at = datetime(2026, 11, 28, 22, 30, tzinfo=timezone.utc)
+    rev1_at = "2026-11-25T22:00:00+00:00"
+    rev2_at = "2026-11-26T02:43:58+00:00"
+    with connect(seeded.db, write=True) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
+            ("baseline:alice", "2026-11-20T00:00:00+00:00"),
+        )
+        db.execute("UPDATE people SET timezone='Asia/Hong_Kong' WHERE id='alice'")
+        db.execute(
+            "INSERT INTO event_revisions(event_id,rev,change,doc,at,run_id) VALUES(?,?,?,?,?,?)",
+            (ev_id, 1, "added", json.dumps(old_est_doc), rev1_at, "r1"),
+        )
+        db.execute(
+            "INSERT INTO event_revisions(event_id,rev,change,doc,at,run_id) VALUES(?,?,?,?,?,?)",
+            (ev_id, 2, "updated", json.dumps(base_doc), rev2_at, "r2"),
+        )
+
+    assert [n for n in notices(seeded, "alice", at) if n[1] == "urgent"] == []
+
+    # Same UTC instant expressed in another IANA zone (19:00 UTC == 14:00 EST) is also not urgent.
+    utc_equiv_doc = dict(base_doc, release_time="19:00", release_tz="UTC")
+    with connect(seeded.db, write=True) as db:
+        db.execute(
+            "INSERT INTO event_revisions(event_id,rev,change,doc,at,run_id) VALUES(?,?,?,?,?,?)",
+            (ev_id, 3, "updated", json.dumps(utc_equiv_doc), "2026-11-27T02:00:00+00:00", "r3"),
+        )
+    assert [n for n in notices(seeded, "alice", at) if n[1] == "urgent"] == []
+
+    # A real clock shift from a legacy abbreviation ("ET") must still fire and render cleanly.
+    shifted_doc = dict(base_doc, release_time="15:00", release_tz="America/New_York")
+    with connect(seeded.db, write=True) as db:
+        db.execute(
+            "INSERT INTO event_revisions(event_id,rev,change,doc,at,run_id) VALUES(?,?,?,?,?,?)",
+            (
+                ev_id,
+                4,
+                "updated",
+                json.dumps(dict(base_doc, release_tz="ET")),
+                "2026-11-27T03:00:00+00:00",
+                "r4",
+            ),
+        )
+        db.execute(
+            "INSERT INTO event_revisions(event_id,rev,change,doc,at,run_id) VALUES(?,?,?,?,?,?)",
+            (ev_id, 5, "updated", json.dumps(shifted_doc), "2026-11-28T10:00:00+00:00", "r5"),
+        )
+    urgent = [n for n in notices(seeded, "alice", at) if n[1] == "urgent"]
+    assert len(urgent) == 1
+    rendered = render_email("urgent", urgent[0][2], timezone_name="Asia/Hong_Kong")
+    assert "Previous: Tue 01 Dec 2026, 03:00 HKT" in rendered.text
+    assert "Current: Tue 01 Dec 2026, 04:00 HKT" in rendered.text

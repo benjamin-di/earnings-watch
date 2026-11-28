@@ -130,3 +130,15 @@ def test_city_time_label_supports_its_iana_zone():
     assert timezone_supported(matching, matching.evidence)
     mismatched = matching.model_copy(update={"evidence": "October 28, 2026 9:00 a.m. (Oslo Time)"})
     assert not timezone_supported(mismatched, mismatched.evidence)
+
+
+def test_reconcile_same_instant_different_timezone_is_not_retimed():
+    old = event(date=date(2026, 11, 30), release_time="14:00", release_tz="America/New_York")
+    same_instant = event(date=date(2026, 11, 30), release_time="19:00", release_tz="UTC")
+    _, diff = reconcile(old, same_instant)
+    assert not diff.retimed
+    assert not diff.moved
+
+    shifted = event(date=date(2026, 11, 30), release_time="20:00", release_tz="UTC")
+    _, shifted_diff = reconcile(old, shifted)
+    assert len(shifted_diff.retimed) == 1
