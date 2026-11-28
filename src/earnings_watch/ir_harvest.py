@@ -44,6 +44,18 @@ _ALLOWED_CATEGORIES = frozenset(
 )
 _MAX_SEEN_URLS = 1000
 _DELTA_CHUNK_SIZE = 100
+_MAX_EVENT_DETAIL_HOPS = 6
+_MAX_PRECACHE_PER_ISSUER = 6
+_EVENT_DETAIL_RECHECK_DAYS = 14
+_EVENT_DETAIL_PATH_RE = re.compile(r"/(?:event-details|events)(?:/|$)", re.I)
+_NON_HTML_EXT_RE = re.compile(
+    r"\.(?:pdf|pptx?|xlsx?|csv|docx?|zip|mp3|m4a|wav|ogg|opus|mp4|m3u8|png|jpe?g|gif|svg)$",
+    re.I,
+)
+_INLINE_TRANSCRIPT_RE = re.compile(
+    r'(?:class=["\'][^"\']*transcript[^"\']*["\']|<h[1-4][^>]*>\s*transcript\s*</h[1-4]>)',
+    re.I,
+)
 _EXCHANGE_PORTAL_DOMAINS = frozenset({"hkexnews.hk", "sec.gov", "asx.com.au", "markitdigital.com"})
 MAX_IR_ASSET_BYTES = 25 * 1024 * 1024
 MAX_IR_ASSET_CACHE_TOTAL_BYTES = 256 * 1024 * 1024
@@ -740,6 +752,98 @@ async def discover_q4_ir_assets(
     return assets
 
 
+def _is_event_detail_url(source: Source, url: str) -> bool:
+    """Return True for official same-apex HTML event-detail pages suitable for 2-hop harvest."""
+    if not _is_official_page(source, url) or _is_exchange_portal(url):
+        return False
+    parsed = urlsplit(url)
+    path = parsed.path or ""
+    if _NON_HTML_EXT_RE.search(path):
+        return False
+    return bool(_EVENT_DETAIL_PATH_RE.search(path))
+
+
+def _within_recheck_window(raw_date: str | None, ref_date: date) -> bool:
+    if not isinstance(raw_date, str) or len(raw_date) < 10:
+        return False
+    try:
+        dt = date.fromisoformat(raw_date[:10])
+    except ValueError:
+        return False
+    delta = (ref_date - dt).days
+    return -1 <= delta <= _EVENT_DETAIL_RECHECK_DAYS
+
+
+def _extract_event_detail_assets(
+    source: Source,
+    detail_url: str,
+    html_body: str,
+    *,
+    event_id: str | None = None,
+    published_date: str | None = None,
+    period: str | None = None,
+    fallback_title: str = "",
+) -> list[dict[str, Any]]:
+    """Deterministically extract official transcripts, decks, and media from an event-detail page."""
+    manifest = extract_link_manifest(detail_url, html_body, max_links=120)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    assets: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    has_transcript_link = False
+
+    for entry in manifest:
+        if entry.url == detail_url or entry.url in seen_urls:
+            continue
+        meta = f"{entry.text} {entry.context}"
+        cat = _classify_q4_doc(meta, "", entry.url)
+        if cat not in {"transcript", "presentation", "audio_replay", "webcast_page", "databook"}:
+            continue
+        # Avoid re-emitting sibling event-detail links as recursive webcasts.
+        if cat == "webcast_page" and _is_event_detail_url(source, entry.url):
+            continue
+        seen_urls.add(entry.url)
+        if cat == "transcript":
+            has_transcript_link = True
+        title = (entry.text.strip() or fallback_title or cat.replace("_", " ").title())[:120]
+        if title.lower() in {"here", "pdf", "download", "view", "click here"} and fallback_title:
+            title = f"{fallback_title} ({cat.replace('_', ' ').title()})"[:120]
+        assets.append(
+            {
+                "id": digest([source.key, entry.url])[:24],
+                "source_key": source.key,
+                "event_id": event_id,
+                "url": entry.url,
+                "category": cat,
+                "role": cat,
+                "title": title,
+                "published_date": published_date,
+                "period": period,
+                "evidence": (entry.context or entry.text or title)[:500],
+                "evidence_url": detail_url,
+                "first_seen": now_iso,
+            }
+        )
+
+    if not has_transcript_link and _INLINE_TRANSCRIPT_RE.search(html_body):
+        assets.append(
+            {
+                "id": digest([source.key, detail_url])[:24],
+                "source_key": source.key,
+                "event_id": event_id,
+                "url": detail_url,
+                "category": "transcript",
+                "role": "transcript",
+                "title": (fallback_title or "Official Event Transcript")[:120],
+                "published_date": published_date,
+                "period": period,
+                "evidence": (fallback_title or "Event page transcript")[:500],
+                "evidence_url": detail_url,
+                "first_seen": now_iso,
+            }
+        )
+    return assets
+
+
 async def harvest_ir_assets(
     catalogue: Catalogue,
     source: Source,
@@ -751,13 +855,15 @@ async def harvest_ir_assets(
     dry_run: bool = False,
     model: str | None = None,
     today: date | None = None,
+    data_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Run deterministic Q4 + delta-manifest 1-shot LLM IR asset harvest for one issuer."""
     found: list[dict[str, Any]] = []
     calls_used = 0
+    ref_date = today or datetime.now(timezone.utc).date()
 
     if source.ir_platform == "q4" or is_q4_source(source):
-        q4_assets = await discover_q4_ir_assets(transport, source, today=today)
+        q4_assets = await discover_q4_ir_assets(transport, source, today=ref_date)
         if event_id:
             for a in q4_assets:
                 a["event_id"] = a.get("event_id") or event_id
@@ -773,16 +879,15 @@ async def harvest_ir_assets(
         source.transcripts_url,
         source.results_url,
         source.archive_url,
+        source.calendar_url,
     ):
-        if raw and raw not in page_urls:
+        if raw and raw not in page_urls and not _is_exchange_portal(raw):
             page_urls.append(raw)
-    if not page_urls and source.calendar_url and not _is_exchange_portal(source.calendar_url):
-        page_urls.append(source.calendar_url)
 
     new_seen: list[str] = []
     hosts = _source_hosts(source)
     apex_domains = {apex for h in hosts if (apex := apex_domain(h))}
-    for page_url in page_urls[:4]:
+    for page_url in page_urls[:5]:
         html_body = ""
         final_url = page_url
         if source.render_mode == "browser" and browser is not None:
@@ -859,9 +964,100 @@ async def harvest_ir_assets(
                         seen_set.add(entry.url)
                         new_seen.append(entry.url)
 
+    # Bounded 2-hop crawl on official same-apex event-detail pages (newly found or within T-1..T+14).
+    detail_candidates: list[dict[str, Any]] = []
+    detail_urls_seen: set[str] = set()
+    for asset in found:
+        aurl = str(asset.get("url") or "")
+        if (
+            aurl
+            and aurl not in detail_urls_seen
+            and asset.get("category") in {"webcast_page", "transcript"}
+            and _is_event_detail_url(source, aurl)
+        ):
+            detail_urls_seen.add(aurl)
+            detail_candidates.append(asset)
+    for existing in catalogue.ir_assets(source.key):
+        aurl = str(existing.get("url") or "")
+        if (
+            aurl
+            and aurl not in detail_urls_seen
+            and existing.get("category") in {"webcast_page", "transcript"}
+            and _is_event_detail_url(source, aurl)
+            and _within_recheck_window(
+                existing.get("published_date") or existing.get("first_seen"), ref_date
+            )
+        ):
+            detail_urls_seen.add(aurl)
+            detail_candidates.append(existing)
+
+    fetched_bodies: dict[str, tuple[bytes, str]] = {}
+    for cand in detail_candidates[:_MAX_EVENT_DETAIL_HOPS]:
+        cand_url = str(cand.get("url") or "")
+        detail_html = ""
+        detail_final = cand_url
+        try:
+            resp = await transport.get(cand_url)
+            if resp.status == 200 and resp.body and "html" in resp.content_type.lower():
+                detail_final = resp.url
+                detail_html = resp.body.decode("utf-8", errors="replace")
+                fetched_bodies[cand_url] = (resp.body, resp.content_type)
+                fetched_bodies[detail_final] = (resp.body, resp.content_type)
+        except Exception:
+            if browser is not None:
+                try:
+                    cap = await browser.read(cand_url, allow_apex=apex_domains, allow_hosts=hosts)
+                    detail_final = cap.url
+                    detail_html = cap.text or ""
+                except Exception:
+                    continue
+            else:
+                continue
+        if not detail_html:
+            continue
+        sub_assets = _extract_event_detail_assets(
+            source,
+            detail_final,
+            detail_html,
+            event_id=cand.get("event_id") or event_id,
+            published_date=cand.get("published_date"),
+            period=cand.get("period"),
+            fallback_title=str(cand.get("title") or ""),
+        )
+        found.extend(sub_assets)
+
     if not dry_run:
         for asset in found:
             catalogue.put_ir_asset(asset)
+        if data_dir is not None:
+            precached = 0
+            for asset in found:
+                aid = str(asset.get("id") or "")
+                aurl = str(asset.get("url") or "")
+                if not aid or not aurl:
+                    continue
+                if aurl in fetched_bodies and read_cached_ir_asset(data_dir, aid) is None:
+                    body_bytes, ctype = fetched_bodies[aurl]
+                    write_cached_ir_asset(data_dir, aid, body_bytes, ctype)
+                    continue
+                if (
+                    asset.get("category") == "transcript"
+                    and precached < _MAX_PRECACHE_PER_ISSUER
+                    and read_cached_ir_asset(data_dir, aid) is None
+                ):
+                    precached += 1
+                    try:
+                        resp = await transport.get(aurl)
+                        if resp.status == 200 and resp.body:
+                            write_cached_ir_asset(data_dir, aid, resp.body, resp.content_type)
+                    except Exception:
+                        if browser is not None and hasattr(browser, "download"):
+                            try:
+                                dl = await browser.download(aurl, max_bytes=MAX_IR_ASSET_BYTES)
+                                if isinstance(dl, tuple) and len(dl) == 2:
+                                    write_cached_ir_asset(data_dir, aid, dl[0], str(dl[1] or ""))
+                            except Exception:
+                                pass
         if new_seen:
             merged_seen = (seen_list + new_seen)[-_MAX_SEEN_URLS:]
             updated_state = dict(prev_state)

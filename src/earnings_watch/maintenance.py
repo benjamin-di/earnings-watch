@@ -995,6 +995,7 @@ class Maintenance:
                             event_id=str(ev_row.get("id") or "") or None,
                             dry_run=dry_run,
                             model=settings.model,
+                            data_dir=settings.data_dir,
                         )
                         return assets
 
@@ -1071,6 +1072,7 @@ class Maintenance:
                                 browser=self.browser,
                                 dry_run=dry_run,
                                 model=settings.model,
+                                data_dir=settings.data_dir,
                             )
                             counts["documents"] += len(ir_found)
                         except Exception:
@@ -1259,6 +1261,7 @@ class Maintenance:
                         browser=self.browser,
                         dry_run=dry_run,
                         model=settings.model,
+                        data_dir=settings.data_dir,
                     )
                     total_assets += len(found)
                 except Exception as exc:

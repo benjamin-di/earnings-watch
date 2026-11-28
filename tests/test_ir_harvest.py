@@ -395,3 +395,166 @@ async def test_maintenance_harvest_ir_backfill_and_missing_table_tolerance(tmp_p
     assert res["assets"] == 1
     assert res["calls"] == 1
     assert len(LibraryReader(db).ir_assets()) == 1
+
+
+@pytest.mark.asyncio
+async def test_harvest_includes_calendar_url_alongside_results_url(tmp_path: Path) -> None:
+    db = tmp_path / "earnings.db"
+    initialize(db)
+    cat = Catalogue(db)
+    src = Source(
+        key="cal-webcast",
+        issuer="Calendar Webcast Corp",
+        ticker="CALW",
+        name="Calendar Webcast Corp",
+        calendar_url="https://investors.example.com/events",
+        results_url="https://investors.example.com/results",
+        fetch="plain",
+        period_scheme="calendar-q",
+        fy_end_month=12,
+    )
+    cat.put_source(src)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/results":
+            return httpx.Response(
+                200,
+                text="<html><body><main><p>No links yet</p></main></body></html>",
+                headers={"content-type": "text/html"},
+            )
+        if request.url.path == "/events":
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><main>"
+                    '<div>Q3 2026 Call <a href="https://events.example.net/attendee/123">Webcast</a></div>'
+                    "</main></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"investors.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    runner = _StubRunner(
+        {
+            "items": [
+                {
+                    "url": "https://events.example.net/attendee/123",
+                    "category": "webcast_page",
+                    "title": "Q3 2026 Earnings Call Webcast",
+                    "published_date": "2026-11-05",
+                    "period": "2026Q3",
+                    "evidence": "Q3 2026 Call",
+                }
+            ]
+        }
+    )
+    found, _ = await harvest_ir_assets(cat, src, transport, runner=runner, today=date(2026, 11, 10))
+    assert any(a["url"] == "https://events.example.net/attendee/123" for a in found)
+
+
+@pytest.mark.asyncio
+async def test_harvest_2hop_event_detail_transcript_recheck_and_precache(tmp_path: Path) -> None:
+    from earnings_watch.ir_harvest import read_cached_ir_asset
+
+    db = tmp_path / "earnings.db"
+    initialize(db)
+    cat = Catalogue(db)
+    src = Source(
+        key="twohop",
+        issuer="TwoHop Corp",
+        ticker="TWOH",
+        name="TwoHop Corp",
+        calendar_url="https://investors.example.com/events",
+        fetch="plain",
+        period_scheme="calendar-q",
+        fy_end_month=12,
+    )
+    cat.put_source(src)
+
+    detail_state = {"has_pdf": False}
+    pdf_bytes = b"%PDF-1.4 transcript content"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/events":
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><main>"
+                    '<div>Q3 2026 Call <a href="/events/event-details/2026/q3-call">Webcast & Transcript</a></div>'
+                    "</main></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if request.url.path == "/events/event-details/2026/q3-call":
+            if not detail_state["has_pdf"]:
+                return httpx.Response(
+                    200,
+                    text="<html><body><main><p>Call scheduled soon</p></main></body></html>",
+                    headers={"content-type": "text/html"},
+                )
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><main>"
+                    '<div class="EventPage-transcript">Transcript: '
+                    '<a href="//cdn.example.com/files/q3-transcript.pdf">PDF</a></div>'
+                    "</main></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if request.url.path == "/files/q3-transcript.pdf":
+            return httpx.Response(
+                200,
+                content=pdf_bytes,
+                headers={"content-type": "application/pdf"},
+            )
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"investors.example.com", "cdn.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    runner = _StubRunner(
+        {
+            "items": [
+                {
+                    "url": "https://investors.example.com/events/event-details/2026/q3-call",
+                    "category": "webcast_page",
+                    "title": "Q3 2026 Earnings Call",
+                    "published_date": "2026-11-05",
+                    "period": "2026Q3",
+                    "evidence": "Q3 2026 Call",
+                }
+            ]
+        }
+    )
+
+    # Pass 1 (pre-call): event-detail page saved, no transcript yet.
+    found1, _ = await harvest_ir_assets(
+        cat, src, transport, runner=runner, today=date(2026, 11, 5), data_dir=tmp_path
+    )
+    assert any(a["category"] == "webcast_page" for a in found1)
+    assert not any(a["category"] == "transcript" for a in found1)
+
+    # Pass 2 (T+2 post-call): even though URL is in ir_seen_urls, 2-hop recheck finds the PDF
+    # and pre-caches it in data_dir/ir_asset_cache!
+    detail_state["has_pdf"] = True
+    found2, _ = await harvest_ir_assets(
+        cat, src, transport, runner=runner, today=date(2026, 11, 7), data_dir=tmp_path
+    )
+    tx = [a for a in found2 if a["category"] == "transcript"]
+    assert len(tx) == 1
+    assert tx[0]["url"] == "https://cdn.example.com/files/q3-transcript.pdf"
+    cached = read_cached_ir_asset(tmp_path, tx[0]["id"])
+    assert cached is not None
+    bin_path, media_type = cached
+    assert media_type == "application/pdf"
+    assert bin_path.read_bytes() == pdf_bytes

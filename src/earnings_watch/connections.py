@@ -713,6 +713,40 @@ def create_app(
             for item in service.status().get("coverage_info", [])
             if item.get("source_key")
         }
+        _asset_rank = {
+            "transcript": 0,
+            "presentation": 1,
+            "webcast_page": 2,
+            "audio_replay": 2,
+            "databook": 3,
+        }
+        _asset_label = {
+            "transcript": "Transcript",
+            "presentation": "Deck",
+            "webcast_page": "Webcast",
+            "audio_replay": "Audio",
+            "databook": "Databook",
+        }
+        ir_assets_by_source: dict[str, list[dict]] = {}
+        for asset in LibraryReader(settings.db).ir_assets():
+            skey = str(asset.get("source_key") or "")
+            cat = str(asset.get("category") or "")
+            if skey and cat in _asset_rank:
+                ir_assets_by_source.setdefault(skey, []).append(asset)
+        for skey, items in ir_assets_by_source.items():
+            items.sort(
+                key=lambda a: (
+                    _asset_rank.get(str(a.get("category") or ""), 9),
+                    str(a.get("published_date") or a.get("first_seen") or ""),
+                ),
+                reverse=False,
+            )
+            # Keep newest within each category rank: sort date desc, then rank asc.
+            items.sort(
+                key=lambda a: str(a.get("published_date") or a.get("first_seen") or ""),
+                reverse=True,
+            )
+            items.sort(key=lambda a: _asset_rank.get(str(a.get("category") or ""), 9))
 
         options = "".join(
             '<option value="'
@@ -913,6 +947,28 @@ def create_app(
             else:
                 sub_text = "No upcoming events in the next 90 days"
 
+            asset_links_html = ""
+            if item.get("source_key"):
+                source_assets = ir_assets_by_source.get(str(item["source_key"]), [])
+                rendered_assets: list[str] = []
+                for asset in source_assets[:4]:
+                    safe_asset_url = _safe_url(str(asset.get("url") or ""))
+                    if not safe_asset_url:
+                        continue
+                    cat = str(asset.get("category") or "")
+                    badge_txt = _asset_label.get(cat, cat.title())
+                    title_txt = str(asset.get("title") or badge_txt)[:60]
+                    rendered_assets.append(
+                        f'<a class="pill" href="{html.escape(safe_asset_url, quote=True)}" '
+                        f'rel="noreferrer" title="{html.escape(title_txt, quote=True)}">'
+                        f"{html.escape(badge_txt)}: {html.escape(title_txt[:36])}</a>"
+                    )
+                if rendered_assets:
+                    asset_links_html = (
+                        '<div class="company-assets" data-ir-assets>'
+                        f"{''.join(rendered_assets)}</div>"
+                    )
+
             ticker_mic = f"{ticker} · {exchange}" if exchange else ticker
             search_blob = f"{name} {ticker} {exchange}".strip()
             muted_news_attr = (
@@ -932,6 +988,7 @@ def create_app(
                 f"{''.join(badges)}"
                 "</div>"
                 f'<p class="company-sub">{html.escape(sub_text)}</p>'
+                f"{asset_links_html}"
                 "</div>"
                 f'<div class="company-controls">{cal_form}{news_form}{remove_form}</div>'
                 "</div>"
