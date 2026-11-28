@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.15.1] - 2026-11-28
+
+### Fixed
+- Accept optional `pref_override` on `outbox.deliver()` so external preference control planes (such as Signal Briefs) are honored during outbox dispatch instead of being suppressed by legacy `profiles.settings` defaults.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.15.0.
+
 ## [0.15.0] - 2026-11-28
 
 ### Added
