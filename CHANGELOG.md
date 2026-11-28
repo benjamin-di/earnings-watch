@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.18.0] - 2026-11-29
+
+### Added
+- Curate daily and weekly brief calendar changes: coalesce duplicate revisions per event, filter out past events and non-material metadata refreshes (preserving `notify_seq` advancement), attach previous timing for `old → new` diffs, prioritize holdings, and skip quiet days with only routine refreshes.
+- Extract pure-stdlib event-label humanization into `earnings_watch.labels` (shared by `render.py` and `presentation.py`) to format `cmd`, `egm`, dividend date qualifiers, underscore document roles, and status labels cleanly.
+- Redesign standalone brief and alert emails in `render.py` with inline Outlook-safe table layout, light/dark theme support, hidden inbox preheader, summary bar, semantic pills, company names, and HTTPS-only footer links.
+
+### Fixed
+- Strip revoked `holding` tags, `suppressed_updates_count`/`omitted_changes_count`, and holding-priority sort order in `outbox._eligible()` when portfolio entitlement is removed before delivery.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.17.0.
+
 ## [0.17.0] - 2026-11-29
 
 ### Added
