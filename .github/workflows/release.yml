@@ -45,7 +45,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        target: [serve, worker]
+        target: [serve, worker, filings]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -63,6 +63,7 @@ jobs:
         run: |
           name=earnings-watch
           if [ '${{ matrix.target }}' = worker ]; then name=earnings-watch-worker; fi
+          if [ '${{ matrix.target }}' = filings ]; then name=earnings-watch-filings; fi
           echo name="$name" >> "$GITHUB_OUTPUT"
           echo version="${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - id: build
@@ -95,7 +96,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: [earnings-watch, earnings-watch-worker]
+        image: [earnings-watch, earnings-watch-worker, earnings-watch-filings]
         arch: [amd64, arm64]
     steps:
       - uses: docker/setup-qemu-action@v3
@@ -111,7 +112,11 @@ jobs:
         run: |
           digest="$(cat 'digests/${{ matrix.image }}')"
           version="${GITHUB_REF_NAME#v}"
-          docker run --rm --platform "linux/$ARCH" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /data:uid=1000,gid=1000,mode=0700 --tmpfs /tmp --entrypoint sh "$IMAGE@$digest" -c 'earnings-watch init && earnings-watch doctor && earnings-watch upcoming --format json && python -I /usr/local/bin/check-build-identity.py --revision "$1" --version "$2"' sh "$EXPECTED_SHA" "$version"
+          if [ '${{ matrix.image }}' = earnings-watch-filings ]; then
+            docker run --rm --platform "linux/$ARCH" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /data:uid=1000,gid=1000,mode=0700 --tmpfs /tmp --entrypoint sh "$IMAGE@$digest" -c 'filings-library --help >/dev/null && command -v pdftotext >/dev/null && command -v tesseract >/dev/null && command -v ffmpeg >/dev/null && python -I /usr/local/bin/check-build-identity.py --revision "$1" --version "$2"' sh "$EXPECTED_SHA" "$version"
+          else
+            docker run --rm --platform "linux/$ARCH" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /data:uid=1000,gid=1000,mode=0700 --tmpfs /tmp --entrypoint sh "$IMAGE@$digest" -c 'earnings-watch init && earnings-watch doctor && earnings-watch upcoming --format json && python -I /usr/local/bin/check-build-identity.py --revision "$1" --version "$2"' sh "$EXPECTED_SHA" "$version"
+          fi
           docker image inspect --platform "linux/$ARCH" --format '{{json .Config.Labels}}' "$IMAGE@$digest" > labels.json
           python3 - <<'PY'
           import json, os
@@ -148,14 +153,14 @@ jobs:
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
-          for name in earnings-watch earnings-watch-worker; do
+          for name in earnings-watch earnings-watch-worker earnings-watch-filings; do
             image="ghcr.io/$OWNER/$name"
             if docker buildx imagetools inspect "$image:$version" >/dev/null 2>&1; then
               echo "Release version already exists; use a new version."
               exit 1
             fi
           done
-          for name in earnings-watch earnings-watch-worker; do
+          for name in earnings-watch earnings-watch-worker earnings-watch-filings; do
             image="ghcr.io/$OWNER/$name"
             digest="$(cat "digests/$name")"
             docker buildx imagetools create --prefer-index=false --tag "$image:$version" --tag "$image:latest" "$image@$digest"

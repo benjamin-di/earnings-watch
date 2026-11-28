@@ -8,14 +8,14 @@ WORKDIR /app
 FROM base AS dependencies
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --extra filings --no-install-project
 COPY src ./src
 COPY scripts/stamp-build-identity.py scripts/check-build-identity.py /tmp/
 ARG SOURCE_REVISION
 ARG PRODUCT_VERSION
 RUN test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
     python /tmp/stamp-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION" --root /app && \
-    uv sync --locked --no-dev --no-editable && \
+    uv sync --locked --no-dev --extra filings --no-editable && \
     /app/.venv/bin/python -I /tmp/check-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION"
 FROM base AS serve
 COPY --from=dependencies /app/.venv /app/.venv
@@ -33,3 +33,25 @@ COPY --from=clis /opt/clis /opt/clis
 ENV PATH=/opt/clis/node_modules/.bin:$PATH
 USER 1000:1000
 CMD ["worker"]
+FROM base AS filings-deps
+COPY --from=uv /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
+RUN uv sync --locked --no-dev --extra filings --extra extractor --no-install-project
+COPY src ./src
+COPY scripts/stamp-build-identity.py scripts/check-build-identity.py /tmp/
+ARG SOURCE_REVISION
+ARG PRODUCT_VERSION
+RUN test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
+    python /tmp/stamp-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION" --root /app && \
+    uv sync --locked --no-dev --extra filings --extra extractor --no-editable && \
+    /app/.venv/bin/python -I /tmp/check-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION"
+FROM base AS filings
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr qpdf ffmpeg openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=filings-deps /app/.venv /app/.venv
+COPY scripts/check-build-identity.py /usr/local/bin/check-build-identity.py
+ENV FILINGS_DATA_DIR=/data
+USER 1000:1000
+VOLUME /data
+ENTRYPOINT ["filings-library"]
+CMD ["serve"]

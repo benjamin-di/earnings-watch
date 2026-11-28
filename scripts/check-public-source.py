@@ -14,7 +14,7 @@ def check(root: Path) -> None:
     expected = {
         "schema": 1,
         "repository": REPOSITORY,
-        "images": ["earnings-watch", "earnings-watch-worker"],
+        "images": ["earnings-watch", "earnings-watch-worker", "earnings-watch-filings"],
     }
     if tomllib.loads((root / MARKER).read_text()) != expected:
         raise ValueError("unexpected public source contract")

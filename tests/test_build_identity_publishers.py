@@ -369,12 +369,12 @@ def test_native_images_pass_selected_inputs_and_enforce_matching_provenance(sour
         else:
             qualification.run()
             builds = [command for command in calls if command[:3] == ["docker", "buildx", "build"]]
-            assert len(builds) == 2
+            assert len(builds) == 3
             for build in builds:
                 assert f"SOURCE_REVISION={REVISION}" in build
                 assert f"PRODUCT_VERSION={VERSION}" in build
             smokes = [command for command in calls if command[:2] == ["docker", "run"]]
-            assert len(smokes) == 5
+            assert len(smokes) == 7
             for smoke in (smokes[0], smokes[2]):
                 assert f"--revision {REVISION} --version {VERSION}" in smoke[-1]
                 assert "/usr/local/bin/check-build-identity.py" in smoke[-1]

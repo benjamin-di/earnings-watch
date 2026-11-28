@@ -197,16 +197,18 @@ class RunnerTests(unittest.TestCase):
                 commands = [row["args"] for row in calls]
                 builds = [row for row in commands if row[:2] == ["buildx", "build"]]
                 self.assertEqual(
-                    [row[row.index("--target") + 1] for row in builds], ["serve", "worker"]
+                    [row[row.index("--target") + 1] for row in builds],
+                    ["serve", "worker", "filings"],
                 )
                 self.assertEqual(len({row[row.index("--builder") + 1] for row in builds}), 1)
                 smokes = [row for row in commands if row[0] == "run"]
-                self.assertEqual(len(smokes), 5)
+                self.assertEqual(len(smokes), 7)
                 self.assertEqual(
                     [row[row.index("--entrypoint") + 1] for row in smokes],
-                    ["sh", "sh", "sh", "claude", "codex"],
+                    ["sh", "sh", "sh", "claude", "codex", "sh", "sh"],
                 )
                 self.assertIn("! command -v claude && ! command -v codex", smokes[1])
+                self.assertIn("! command -v claude && ! command -v codex", smokes[6])
                 for smoke in smokes:
                     for flag in ("--read-only", "--cap-drop", "--security-opt", "--tmpfs"):
                         self.assertIn(flag, smoke)
@@ -217,7 +219,8 @@ class RunnerTests(unittest.TestCase):
                 receipt = self.report(arch)
                 self.assertEqual(receipt["result"], "passed")
                 self.assertEqual(
-                    [cell["result"] for cell in receipt["cells"].values()], ["passed", "passed"]
+                    [cell["result"] for cell in receipt["cells"].values()],
+                    ["passed", "passed", "passed"],
                 )
                 self.assertEqual(receipt["cells"]["worker"]["cached_vertices"], 1)
                 self.assertEqual(receipt["cells"]["serve"]["export_vertices"][0]["seconds"], 2)
@@ -379,7 +382,9 @@ finally:
             timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls(), [["sync", "--locked"]])
+        self.assertEqual(
+            self.calls(), [["sync", "--locked", "--extra", "filings", "--extra", "extractor"]]
+        )
 
     def test_package_tag_mismatch_fails_before_build(self):
         for tag in ("0.0.2", "malformed"):

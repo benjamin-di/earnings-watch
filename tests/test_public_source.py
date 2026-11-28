@@ -18,7 +18,7 @@ SPEC.loader.exec_module(MODULE)
 def source(tmp_path):
     (tmp_path / ".public-source.toml").write_text(
         'schema = 1\nrepository = "benjamin-di/earnings-watch"\n'
-        'images = ["earnings-watch", "earnings-watch-worker"]\n'
+        'images = ["earnings-watch", "earnings-watch-worker", "earnings-watch-filings"]\n'
     )
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nversion = "1.2.3"\n[project.urls]\n'

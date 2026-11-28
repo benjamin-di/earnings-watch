@@ -1,7 +1,7 @@
 .PHONY: bootstrap check test live conformance ci-check ci-package ci-images
 JUNIT_XML ?=
 bootstrap:
-	uv sync --locked
+	uv sync --locked --extra filings --extra extractor
 check:
 	@if test -f .public-source.toml; then uv run --locked python scripts/check-public-source.py; fi
 	uv lock --check

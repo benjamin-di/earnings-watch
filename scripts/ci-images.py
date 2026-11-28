@@ -236,7 +236,7 @@ class Qualification:
                     ["docker", "buildx", "inspect", "--bootstrap", builder],
                     300,
                 )
-                for target in ("serve", "worker"):
+                for target in ("serve", "worker", "filings"):
                     image = f"earnings-qualification:{self.sha}-{target}-{self.arch}-{token}"
                     images.append(image)
                     archive = scratch / f"{target}.tar"
@@ -306,10 +306,26 @@ class Qualification:
                         "python -I /usr/local/bin/check-build-identity.py "
                         f"--revision {self.sha} --version {self.version}"
                     )
-                    probes = [("state", "sh", ["-c", f"{SMOKE} && {identity}"])]
-                    if target == "worker":
+                    if target == "filings":
+                        filings_smoke = (
+                            "filings-library --help >/dev/null && "
+                            "command -v pdftotext >/dev/null && "
+                            "command -v tesseract >/dev/null && "
+                            "command -v ffmpeg >/dev/null"
+                        )
+                        probes = [
+                            ("state", "sh", ["-c", f"{filings_smoke} && {identity}"]),
+                            (
+                                "exclusions",
+                                "sh",
+                                ["-c", "! command -v claude && ! command -v codex"],
+                            ),
+                        ]
+                    elif target == "worker":
+                        probes = [("state", "sh", ["-c", f"{SMOKE} && {identity}"])]
                         probes += [(cli, cli, ["--version"]) for cli in ("claude", "codex")]
                     else:
+                        probes = [("state", "sh", ["-c", f"{SMOKE} && {identity}"])]
                         probes += [
                             (
                                 "exclusions",
