@@ -87,7 +87,17 @@ class Transport:
         user_agent: str = "earnings-watch/0.1",
         headers: dict[str, str] | None = None,
         content: bytes | None = None,
+        allow_hosts: set[str] | None = None,
+        allow_apex: set[str] | None = None,
+        use_cache: bool = True,
     ) -> Response:
+        allowed_hosts = (
+            self.hosts
+            if allow_hosts is None
+            else (self.hosts | {h.lower() for h in allow_hosts if h})
+        )
+        extra_apex = {a for d in allow_apex if d and (a := apex_domain(d))} if allow_apex else set()
+        allowed_apex = self.apex_domains | extra_apex
         async with self.parallel:
             async with httpx.AsyncClient(
                 timeout=30,
@@ -100,8 +110,8 @@ class Transport:
                     url = public_url(url)
                     host = (urlsplit(url).hostname or "").lower()
                     host_apex = apex_domain(host)
-                    if host not in self.hosts and not (
-                        self.apex_domains and bool(host_apex) and host_apex in self.apex_domains
+                    if host not in allowed_hosts and not (
+                        allowed_apex and bool(host_apex) and host_apex in allowed_apex
                     ):
                         raise ValueError("host is outside the configured issuer/provider allowlist")
                     hop_user_agent = user_agent
@@ -147,9 +157,13 @@ class Transport:
                         }
                         cache_key = "cache:" + hashlib.sha256(url.encode()).hexdigest()
                         cached = (
-                            self.state.state("fetch_state", cache_key)
-                            if self.state
-                            else self.cache.get(cache_key, {})
+                            (
+                                self.state.state("fetch_state", cache_key)
+                                if self.state
+                                else self.cache.get(cache_key, {})
+                            )
+                            if use_cache
+                            else {}
                         )
                         if content is not None:
                             request_headers["Content-Type"] = "application/json"
@@ -207,7 +221,8 @@ class Transport:
                             # Only small validator-bearing text pages are retained in
                             # SQLite; large documents use content-addressed downloads.
                             if (
-                                method == "GET"
+                                use_cache
+                                and method == "GET"
                                 and len(body) <= 256 * 1024
                                 and (
                                     response.headers.get("etag")

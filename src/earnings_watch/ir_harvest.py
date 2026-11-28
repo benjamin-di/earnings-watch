@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import tempfile
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlencode, urljoin, urlsplit
 
@@ -42,6 +45,103 @@ _ALLOWED_CATEGORIES = frozenset(
 _MAX_SEEN_URLS = 1000
 _DELTA_CHUNK_SIZE = 100
 _EXCHANGE_PORTAL_DOMAINS = frozenset({"hkexnews.hk", "sec.gov", "asx.com.au", "markitdigital.com"})
+MAX_IR_ASSET_BYTES = 25 * 1024 * 1024
+MAX_IR_ASSET_CACHE_TOTAL_BYTES = 256 * 1024 * 1024
+_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def is_valid_asset_id(asset_id: str) -> bool:
+    return bool(_ASSET_ID_RE.fullmatch(asset_id)) and asset_id not in {".", ".."}
+
+
+def normalize_media_type(content_type: str | None) -> str:
+    return (content_type or "").split(";", 1)[0].strip().lower() or "application/octet-stream"
+
+
+def ir_asset_cache_paths(data_dir: Path, asset_id: str) -> tuple[Path, Path]:
+    if not is_valid_asset_id(asset_id):
+        raise ValueError("invalid asset_id")
+    cache_dir = data_dir / "ir_asset_cache"
+    return cache_dir / f"{asset_id}.bin", cache_dir / f"{asset_id}.meta.json"
+
+
+def read_cached_ir_asset(
+    data_dir: Path,
+    asset_id: str,
+    *,
+    max_bytes: int = MAX_IR_ASSET_BYTES,
+) -> tuple[Path, str] | None:
+    if not is_valid_asset_id(asset_id):
+        return None
+    bin_path, meta_path = ir_asset_cache_paths(data_dir, asset_id)
+    try:
+        if bin_path.is_symlink() or meta_path.is_symlink():
+            return None
+        if not bin_path.is_file() or not meta_path.is_file():
+            return None
+        size = bin_path.stat().st_size
+        if size > max_bytes:
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return None
+        raw_ct = meta.get("content_type")
+        if not isinstance(raw_ct, str):
+            return None
+        return bin_path, normalize_media_type(raw_ct)
+    except (OSError, ValueError):
+        return None
+
+
+def write_cached_ir_asset(
+    data_dir: Path,
+    asset_id: str,
+    data: bytes,
+    content_type: str | None,
+    *,
+    max_bytes: int = MAX_IR_ASSET_BYTES,
+    max_total_bytes: int = MAX_IR_ASSET_CACHE_TOTAL_BYTES,
+) -> bool:
+    if not is_valid_asset_id(asset_id) or len(data) > max_bytes:
+        return False
+    bin_path, meta_path = ir_asset_cache_paths(data_dir, asset_id)
+    cache_dir = bin_path.parent
+    media_type = normalize_media_type(content_type)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(dir=cache_dir, prefix=f".{asset_id}.", delete=False) as tf:
+            tf.write(data)
+            tmp_bin = Path(tf.name)
+        os.replace(tmp_bin, bin_path)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cache_dir, prefix=f".{asset_id}.meta.", delete=False
+        ) as mf:
+            json.dump({"content_type": media_type}, mf)
+            tmp_meta = Path(mf.name)
+        os.replace(tmp_meta, meta_path)
+        # Enforce bounded total cache size by evicting oldest .bin entries.
+        entries: list[tuple[float, int, Path]] = []
+        total_size = 0
+        for candidate in cache_dir.glob("*.bin"):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            st = candidate.stat()
+            entries.append((st.st_mtime, st.st_size, candidate))
+            total_size += st.st_size
+        if total_size > max_total_bytes:
+            entries.sort(key=lambda item: item[0])
+            for _, sz, old_bin in entries:
+                if total_size <= max_total_bytes:
+                    break
+                if old_bin == bin_path:
+                    continue
+                old_meta = old_bin.with_suffix(".meta.json")
+                old_bin.unlink(missing_ok=True)
+                old_meta.unlink(missing_ok=True)
+                total_size -= sz
+        return True
+    except OSError:
+        return False
 
 
 def _is_exchange_portal(url: str) -> bool:

@@ -10,8 +10,10 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import html2text
 from pydantic import BaseModel
 
+from .ir_harvest import _is_exchange_portal, _source_hosts, extract_link_manifest
 from .llm.runner import AgentTask
 from .model.sources import Source
 from .model.urls import apex_domain, public_url, same_apex
@@ -19,6 +21,23 @@ from .providers.generic_ir import capture
 from .transport import Transport
 
 _CONSUMER_NEWSROOM_SUBDOMAINS = frozenset({"news", "newsroom", "press", "media", "blog", "stories"})
+_BLOCKED_HUB_DOMAINS = frozenset(
+    {
+        "linkedin.com",
+        "youtube.com",
+        "youtu.be",
+        "vimeo.com",
+        "twitter.com",
+        "x.com",
+        "facebook.com",
+        "instagram.com",
+        "tiktok.com",
+        "github.io",
+        "hkexnews.hk",
+        "sec.gov",
+        "asx.com.au",
+    }
+)
 _EXCHANGE_HOSTS = frozenset(
     {
         "www.sec.gov",
@@ -29,6 +48,10 @@ _EXCHANGE_HOSTS = frozenset(
         "asx.api.markitdigital.com",
     }
 )
+
+
+def _is_blocked_hub_host(host: str) -> bool:
+    return any(host == dom or host.endswith("." + dom) for dom in _BLOCKED_HUB_DOMAINS)
 
 
 class SourceUrls(BaseModel):
@@ -131,45 +154,35 @@ def _is_corroborated_hub_url(
     if not cand_host:
         return None
 
+    cal_host = (urlsplit(source.calendar_url).hostname or "").lower()
+
+    # Reject social/shared/exchange hosts and consumer newsroom subdomains BEFORE any corroboration.
+    if _is_blocked_hub_host(cand_host):
+        return None
+    first_label = cand_host.split(".", 1)[0]
+    if cand_host != cal_host and first_label in _CONSUMER_NEWSROOM_SUBDOMAINS:
+        return None
+
+    # Condition (a): shares the apex domain of source.calendar_url.
+    if cal_host and same_apex(cand_host, cal_host):
+        return norm
+
+    trusted_hosts = _source_hosts(source)
+    if cand_host in trusted_hosts:
+        return norm
+
+    # Condition (b): non-same-apex URLs require an EXACT URL match from main-content links.
     captured_urls: set[str] = set()
-    captured_hosts: set[str] = set()
     for link in captured_links:
         raw_link = link.get("url") if isinstance(link, dict) else None
         if not raw_link:
             continue
         try:
-            norm_link = public_url(raw_link)
+            captured_urls.add(public_url(raw_link))
         except ValueError:
             continue
-        captured_urls.add(norm_link)
-        link_host = (urlsplit(norm_link).hostname or "").lower()
-        if link_host:
-            captured_hosts.add(link_host)
 
-    trusted_hosts = {
-        (urlsplit(u).hostname or "").lower()
-        for u in (
-            source.calendar_url,
-            source.results_url,
-            source.announcements_url,
-            source.presentations_url,
-            source.transcripts_url,
-            source.archive_url,
-        )
-        if u
-    }
-    trusted_hosts.discard("")
-
-    # Condition (b): exact URL / hostname appeared in captured outbound links or already-trusted URLs.
-    if norm in captured_urls or cand_host in captured_hosts or cand_host in trusted_hosts:
-        return norm
-
-    # Condition (a): shares the apex domain of source.calendar_url, excluding unlinked consumer newsroom subdomains.
-    cal_host = (urlsplit(source.calendar_url).hostname or "").lower()
-    if cal_host and same_apex(cand_host, cal_host):
-        first_label = cand_host.split(".", 1)[0]
-        if cand_host != cal_host and first_label in _CONSUMER_NEWSROOM_SUBDOMAINS:
-            return None
+    if norm in captured_urls:
         return norm
 
     return None
@@ -212,6 +225,8 @@ async def discover_ir_hubs(
     sec_contact: str = "",
 ) -> bool:
     """Discover missing IR hub URLs, calendar timezone, and Q4 platform with strict host corroboration."""
+    if _is_exchange_portal(source.calendar_url):
+        return False
     key = "ir_map:" + source.key
     state = catalogue.state("heal_state", key)
     now = datetime.now(timezone.utc)
@@ -230,12 +245,12 @@ async def discover_ir_hubs(
             {"checked_at": now.isoformat(), "next_attempt": next_attempt},
         )
 
-    cal_host = (urlsplit(source.calendar_url).hostname or "").lower()
-    cal_apex = apex_domain(cal_host)
+    hosts = _source_hosts(source)
+    apex_domains = {a for h in hosts if (a := apex_domain(h))}
     active_transport = transport or Transport(
-        {cal_host} if cal_host else set(),
+        hosts,
         sec_contact=sec_contact,
-        apex_domains={cal_apex} if cal_apex else None,
+        apex_domains=apex_domains or None,
     )
 
     updates: dict[str, Any] = {}
@@ -244,24 +259,48 @@ async def discover_ir_hubs(
         if await _probe_q4_feed(active_transport, source):
             updates["ir_platform"] = "q4"
 
-    page = None
+    async def _browser_read(url: str):
+        assert browser is not None
+        try:
+            return await browser.read(url, allow_apex=apex_domains, allow_hosts=hosts)
+        except TypeError:
+            return await browser.read(url)
+
+    page_url: str | None = None
+    page_text = ""
+    captured_links: tuple[dict[str, str], ...] = ()
     try:
-        page = await capture(active_transport, source.calendar_url)
-        if browser is not None and (len(page.text.strip()) < 100 or not page.links):
+        resp = await active_transport.get(source.calendar_url)
+        if resp.status != 304 and resp.body and "html" in resp.content_type.lower():
+            html_body = resp.body.decode("utf-8", errors="replace")
+            manifest = extract_link_manifest(resp.url, html_body, max_links=200)
+            captured_links = tuple({"url": entry.url, "title": entry.text} for entry in manifest)
+            converter = html2text.HTML2Text()
+            converter.ignore_images, converter.body_width = True, 0
+            page_text = converter.handle(html_body)
+            page_url = resp.url
+        if browser is not None and (
+            page_url is None or len(page_text.strip()) < 100 or not captured_links
+        ):
             try:
-                page = await browser.read(source.calendar_url)
+                cap = await _browser_read(source.calendar_url)
+                page_url = cap.url
+                page_text = cap.text
+                captured_links = tuple(cap.links[:200])
             except Exception:
                 pass
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", 0)
         if browser is not None and (status == 403 or 500 <= status < 600):
             try:
-                page = await browser.read(source.calendar_url)
+                cap = await _browser_read(source.calendar_url)
+                page_url = cap.url
+                page_text = cap.text
+                captured_links = tuple(cap.links[:200])
             except Exception:
-                page = None
+                page_url = None
 
-    if page is not None:
-        captured_links = tuple(page.links[:200])
+    if page_url is not None:
         prompt_payload = {
             "issuer": {
                 "key": source.key,
@@ -269,8 +308,8 @@ async def discover_ir_hubs(
                 "name": source.name,
                 "calendar_url": source.calendar_url,
             },
-            "page_url": page.url,
-            "page_text": page.text[:30000],
+            "page_url": page_url,
+            "page_text": page_text[:30000],
             "links": list(captured_links),
         }
         result = await runner.run(

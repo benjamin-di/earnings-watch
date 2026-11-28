@@ -21,7 +21,7 @@ _TZ_ALIASES: dict[str, str] = {
     "PST": "America/Los_Angeles",
     "PDT": "America/Los_Angeles",
     "PT": "America/Los_Angeles",
-    "GMT": "Europe/London",
+    "GMT": "UTC",
     "BST": "Europe/London",
     "CET": "Europe/Berlin",
     "CEST": "Europe/Berlin",

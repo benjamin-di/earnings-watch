@@ -371,7 +371,14 @@ class Maintenance:
             issuer_hosts = {
                 h.lower()
                 for s in sources
-                for u in [s.calendar_url, s.results_url, s.announcements_url]
+                for u in (
+                    s.calendar_url,
+                    s.results_url,
+                    s.announcements_url,
+                    s.presentations_url,
+                    s.transcripts_url,
+                    s.archive_url,
+                )
                 if u
                 for h in (urlsplit(u).hostname,)
                 if h
@@ -500,9 +507,14 @@ class Maintenance:
                                     gleif_transport = (
                                         self.transport
                                         if self.transport is not None
+                                        and (
+                                            not hasattr(self.transport, "hosts")
+                                            or "api.gleif.org" in self.transport.hosts
+                                        )
                                         else Transport(
                                             {"api.gleif.org"},
                                             state=None if dry_run else self.catalogue,
+                                            sec_contact=settings.sec_contact,
                                             cache_max_bytes=settings.cache_max_mb * 1024 * 1024,
                                         )
                                     )
@@ -970,7 +982,7 @@ class Maintenance:
                             aborted = True
                             counts["sources"] += 1
                             break
-                    from .ir_harvest import harvest_ir_assets
+                    from .ir_harvest import _is_exchange_portal, _source_hosts, harvest_ir_assets
                     from .polling import poll
 
                     async def _ir_harvest_cb(src, ev_row):
@@ -1000,6 +1012,7 @@ class Maintenance:
                         if (
                             ir_maps_used < 5
                             and runner.remaining > remaining_sources + 2
+                            and not _is_exchange_portal(source.calendar_url)
                             and (
                                 source.results_url is None
                                 or source.presentations_url is None
@@ -1043,6 +1056,10 @@ class Maintenance:
                                         )
                                         if refreshed is not None:
                                             source = refreshed
+                                            for discovered_host in _source_hosts(source):
+                                                transport.hosts.add(discovered_host)
+                                                if discovered_apex := apex_domain(discovered_host):
+                                                    transport.apex_domains.add(discovered_apex)
                                 except Exception:
                                     pass
                         try:

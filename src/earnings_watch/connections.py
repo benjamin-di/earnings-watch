@@ -16,14 +16,28 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 from signin_window.oidc import BrowserAuth, OIDCConfig
 from starlette.applications import Starlette
 from starlette.datastructures import UploadFile
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.routing import BaseRoute, Mount, Route
 
 from . import interests, notify
 from .composition import open_service
 from .errors import EarningsError
 from .http_server import AuthenticatedApp
-from .model.urls import public_url
+from .ir_harvest import (
+    MAX_IR_ASSET_BYTES,
+    _source_hosts,
+    is_valid_asset_id,
+    normalize_media_type,
+    read_cached_ir_asset,
+    write_cached_ir_asset,
+)
+from .model.urls import apex_domain, public_url
 from .presentation import format_event_summary, format_utc_slot, group_upcoming
 from .render import _safe_url, render_email
 from .store import accounts
@@ -427,6 +441,11 @@ def create_app(
             **renderer_options(BrowserAuth),
         )
     native = AuthenticatedApp(settings, mode, directory=directory)
+    shared_asset_transport = transport or Transport(
+        set(),
+        sec_contact=settings.sec_contact,
+        max_bytes=MAX_IR_ASSET_BYTES,
+    )
 
     async def identity(request):
         who = auth.identity(request) if auth else None
@@ -1725,10 +1744,32 @@ def create_app(
                 {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
             )
         asset_id = str(request.path_params.get("asset_id") or "").strip()
-        asset = await asyncio.to_thread(LibraryReader(settings.db).ir_asset, asset_id)
+        if not is_valid_asset_id(asset_id):
+            return JSONResponse(
+                {"error": "not found"}, status_code=404, headers={"Cache-Control": "no-store"}
+            )
+        library = LibraryReader(settings.db)
+        asset = await asyncio.to_thread(library.ir_asset, asset_id)
         if asset is None:
             return JSONResponse(
                 {"error": "not found"}, status_code=404, headers={"Cache-Control": "no-store"}
+            )
+        cached_hit = await asyncio.to_thread(
+            read_cached_ir_asset,
+            settings.data_dir,
+            asset_id,
+            max_bytes=MAX_IR_ASSET_BYTES,
+        )
+        if cached_hit is not None:
+            bin_path, media_type = cached_hit
+            return FileResponse(
+                bin_path,
+                status_code=200,
+                media_type=media_type,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
         try:
             asset_url = public_url(str(asset.get("url") or ""))
@@ -1745,39 +1786,50 @@ def create_app(
                 status_code=502,
                 headers={"Cache-Control": "no-store"},
             )
-        max_asset_bytes = 50 * 1024 * 1024
-        asset_transport = transport or Transport(
-            {asset_host},
-            sec_contact=settings.sec_contact,
-            max_bytes=max_asset_bytes,
-        )
+        allowed_hosts: set[str] = {asset_host}
+        source_key = str(asset.get("source_key") or "")
+        if source_key:
+            sources = await asyncio.to_thread(library.sources)
+            issuer_source = next((s for s in sources if s.key == source_key), None)
+            if issuer_source is not None:
+                allowed_hosts |= _source_hosts(issuer_source)
+        allowed_apex = {a for h in allowed_hosts if (a := apex_domain(h))}
         data: bytes
-        content_type: str
+        raw_content_type: str
         try:
-            resp = await asset_transport.get(asset_url)
+            if isinstance(shared_asset_transport, Transport):
+                resp = await shared_asset_transport.get(
+                    asset_url,
+                    allow_hosts=allowed_hosts,
+                    allow_apex=allowed_apex,
+                    use_cache=False,
+                )
+            else:
+                resp = await shared_asset_transport.get(asset_url)
+            if resp.status != 200:
+                return JSONResponse(
+                    {"error": "asset fetch failed"},
+                    status_code=502,
+                    headers={"Cache-Control": "no-store"},
+                )
             data = resp.body
-            content_type = resp.content_type or "application/octet-stream"
+            raw_content_type = resp.content_type
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", 0)
-            if status == 403 and browser is not None:
+            if status == 403 and browser is not None and hasattr(browser, "download"):
                 try:
-                    if hasattr(browser, "download"):
+                    try:
+                        dl = await browser.download(asset_url, max_bytes=MAX_IR_ASSET_BYTES)
+                    except TypeError:
                         dl = await browser.download(asset_url)
-                    elif hasattr(browser, "fetch"):
-                        dl = await browser.fetch(asset_url)
-                    else:
-                        cap = await browser.read(asset_url)
-                        dl = (cap.text.encode("utf-8"), "text/plain; charset=utf-8")
                     if isinstance(dl, tuple) and len(dl) == 2:
-                        data, content_type = dl[0], str(dl[1] or "application/octet-stream")
+                        data, raw_content_type = dl[0], str(dl[1] or "")
                     elif hasattr(dl, "body"):
                         data = dl.body
-                        content_type = str(
-                            getattr(dl, "content_type", "") or "application/octet-stream"
-                        )
+                        raw_content_type = str(getattr(dl, "content_type", "") or "")
                     elif isinstance(dl, (bytes, bytearray)):
                         data = bytes(dl)
-                        content_type = "application/octet-stream"
+                        raw_content_type = ""
                     else:
                         raise ValueError("unsupported browser download result")
                 except Exception:
@@ -1792,16 +1844,25 @@ def create_app(
                     status_code=502,
                     headers={"Cache-Control": "no-store"},
                 )
-        if len(data) > max_asset_bytes:
+        if len(data) > MAX_IR_ASSET_BYTES:
             return JSONResponse(
                 {"error": "asset exceeds size limit"},
                 status_code=502,
                 headers={"Cache-Control": "no-store"},
             )
+        media_type = normalize_media_type(raw_content_type)
+        await asyncio.to_thread(
+            write_cached_ir_asset,
+            settings.data_dir,
+            asset_id,
+            data,
+            media_type,
+            max_bytes=MAX_IR_ASSET_BYTES,
+        )
         return Response(
             content=data,
             status_code=200,
-            media_type=content_type,
+            media_type=media_type,
             headers={
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
@@ -1878,6 +1939,7 @@ def create_app(
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.earnings_auth = auth
     app.state.earnings_native = native
+    app.state.asset_transport = shared_asset_transport
     wrapped = auth.middleware(app) if auth else app
 
     # Deduplicate headers appended by BrowserAuth.middleware so app-owned Referrer-Policy,

@@ -200,7 +200,8 @@ async def test_resolve_sec_identity_unique_name_fallback_in_company_tickers():
     assert res.fy_end_month == 9
 
 
-async def test_resolve_lei_by_isin_and_name_and_sweep_cooldown(settings):
+async def test_resolve_lei_by_isin_and_name_and_sweep_cooldown(settings, monkeypatch):
+    from earnings_watch import maintenance as maint_mod
     from earnings_watch.providers.gleif import resolve_lei
 
     valid_lei = "5493001KJTIIGC8Y1R12"
@@ -262,7 +263,8 @@ async def test_resolve_lei_by_isin_and_name_and_sweep_cooldown(settings):
     assert await resolve_lei(src_no_isin, transport=transport) == valid_lei
     assert len(seen_queries) == 2
 
-    # Wire into Maintenance.sweep() and verify 7-day cooldown in fetch_state["lei_checked_at"]
+    # Wire into Maintenance.sweep() with an injected sweep_transport that does NOT include api.gleif.org,
+    # proving Maintenance constructs a dedicated GLEIF Transport and respects the 7-day cooldown.
     cat = Catalogue(settings.db)
     cat.put_source(
         src_isin.model_copy(
@@ -277,19 +279,38 @@ async def test_resolve_lei_by_isin_and_name_and_sweep_cooldown(settings):
     PersonalStore(settings.db, "local").watch("ALPHA", "XNAS")
 
     gleif_hits = 0
+    dedicated_gleif_hosts: list[set[str]] = []
+
+    def gleif_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gleif_hits
+        assert request.url.host == "api.gleif.org"
+        gleif_hits += 1
+        return httpx.Response(200, json={"data": []})
 
     def sweep_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal gleif_hits
-        if request.url.host == "api.gleif.org":
-            gleif_hits += 1
-            return httpx.Response(200, json={"data": []})
+        assert request.url.host != "api.gleif.org"
         return httpx.Response(
             200,
             headers={"content-type": "text/html"},
             text="<html><body><h1>Investor Calendar</h1><p>Q4 2026 results on 2026-12-15.</p></body></html>",
         )
 
-    sweep_transport = _make_transport({"api.gleif.org", "issuer.example"}, sweep_handler)
+    real_transport_cls = Transport
+
+    def _mock_transport_factory(hosts: set[str], **kwargs: Any) -> Transport:
+        if "api.gleif.org" in hosts:
+            dedicated_gleif_hosts.append(set(hosts))
+            kwargs.setdefault("pace", 0)
+            kwargs["mock"] = httpx.MockTransport(gleif_handler)
+            kwargs["resolver"] = _public_resolver
+        return real_transport_cls(hosts, **kwargs)
+
+    monkeypatch.setattr(maint_mod, "Transport", _mock_transport_factory)
+
+    # Deliberately omit api.gleif.org from the injected sweep_transport!
+    sweep_transport = _make_transport({"issuer.example"}, sweep_handler)
+    assert "api.gleif.org" not in sweep_transport.hosts
+
     runner = _StubRunner(
         [
             {"events": [], "complete": True, "page_relevant": True},
@@ -300,6 +321,7 @@ async def test_resolve_lei_by_isin_and_name_and_sweep_cooldown(settings):
     await maint.sweep(force=True)
     first_sweep_hits = gleif_hits
     assert first_sweep_hits >= 1
+    assert dedicated_gleif_hosts == [{"api.gleif.org"}]
     state1 = cat.state("fetch_state", "alpha")
     assert state1.get("lei_checked_at")
 
@@ -619,3 +641,406 @@ async def test_internal_ir_asset_download_auth_not_found_and_browser_fallback(se
             headers=auth_headers,
         )
         assert r_unconf.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# 5. Review P1/P2 regressions: hub corroboration, browser allowlists,
+#    issuer_hosts refresh, blob cache + 304 + no browser.read, and GMT -> UTC
+# ---------------------------------------------------------------------------
+
+
+async def test_discover_ir_hubs_blocks_newsroom_social_nav_and_host_smuggling(settings):
+    from earnings_watch.heal import discover_ir_hubs
+
+    cat = Catalogue(settings.db)
+    src = source(key="acme2", ticker="ACM2", exchange="XNAS").model_copy(
+        update={
+            "issuer": "Acme Photonics",
+            "name": "Acme Photonics Inc.",
+            "calendar_url": "https://ir.acmephotonics.example/events",
+            "results_url": None,
+            "presentations_url": None,
+            "transcripts_url": None,
+            "announcements_url": None,
+            "archive_url": None,
+            "ir_platform": "generic",
+            "calendar_timezone": "America/New_York",
+            "calendar_timezone_basis": "Test",
+        }
+    )
+    cat.put_source(src)
+
+    calendar_html = """
+    <html><body>
+      <header>
+        <nav>
+          <a href="https://newsroom.acmephotonics.example/press-releases">Newsroom Nav</a>
+          <a href="https://nav-only.external.example/ir">Nav Only External</a>
+        </nav>
+      </header>
+      <main>
+        <h1>Acme Photonics Investor Events</h1>
+        <p>Official investor relations hub with quarterly presentations and financial reports.</p>
+        <a href="https://slides.external-cdn.example/acme/decks">Presentations</a>
+        <a href="https://newsroom.acmephotonics.example/press-releases">Newsroom Main</a>
+        <a href="https://www.linkedin.com/company/acmephotonics">LinkedIn</a>
+        <a href="https://www.sec.gov/edgar/browse/?CIK=0001234567">SEC Filings</a>
+      </main>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/events":
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=calendar_html)
+        return httpx.Response(404)
+
+    transport = _make_transport(
+        {"ir.acmephotonics.example"},
+        handler,
+        apex_domains={"acmephotonics.example"},
+    )
+    runner = _StubRunner(
+        [
+            {
+                # Same host as captured main-content link, DIFFERENT path -> MUST BE REJECTED
+                "results_url": "https://slides.external-cdn.example/other-tenant/smuggled",
+                # Exact URL match in main content -> ACCEPTED
+                "presentations_url": "https://slides.external-cdn.example/acme/decks",
+                # Consumer newsroom subdomain even when linked in nav AND main -> REJECTED
+                "announcements_url": "https://newsroom.acmephotonics.example/press-releases",
+                # Social/shared blocklist host even when exact URL in main -> REJECTED
+                "transcripts_url": "https://www.linkedin.com/company/acmephotonics",
+                # External link appearing ONLY in <nav> (stripped by extract_link_manifest) -> REJECTED
+                "archive_url": "https://nav-only.external.example/ir",
+            }
+        ]
+    )
+
+    changed = await discover_ir_hubs(src, cat, runner, transport=transport)
+    assert changed is True
+    updated = {s.key: s for s in cat.sources()}["acme2"]
+    assert updated.presentations_url == "https://slides.external-cdn.example/acme/decks"
+    assert updated.results_url is None
+    assert updated.announcements_url is None
+    assert updated.transcripts_url is None
+    assert updated.archive_url is None
+
+
+async def test_discover_ir_hubs_passes_allow_hosts_and_apex_to_browser_read(settings):
+    from earnings_watch.heal import discover_ir_hubs
+
+    cat = Catalogue(settings.db)
+    src = source(key="wafco", ticker="WAFC", exchange="XNAS").model_copy(
+        update={
+            "calendar_url": "https://ir.wafco.example/events",
+            "results_url": None,
+            "presentations_url": None,
+            "ir_platform": "generic",
+        }
+    )
+    cat.put_source(src)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="WAF blocked")
+
+    transport = _make_transport({"ir.wafco.example"}, handler, apex_domains={"wafco.example"})
+
+    recorded_kwargs: list[dict[str, Any]] = []
+
+    class _AllowlistBrowser:
+        async def read(self, url: str, **kwargs: Any) -> Capture:
+            recorded_kwargs.append({"url": url, **kwargs})
+            return Capture(
+                url=url,
+                text="WAFCo Investor Events page with full details for shareholders.",
+                links=({"url": "https://ir.wafco.example/results", "title": "Results"},),
+            )
+
+    runner = _StubRunner([{"results_url": "https://ir.wafco.example/results"}])
+    changed = await discover_ir_hubs(
+        src, cat, runner, transport=transport, browser=_AllowlistBrowser()
+    )
+    assert changed is True
+    assert len(recorded_kwargs) == 1
+    assert recorded_kwargs[0]["allow_hosts"] == {"ir.wafco.example"}
+    assert recorded_kwargs[0]["allow_apex"] == {"wafco.example"}
+
+
+async def test_maintenance_sweep_skips_discover_ir_hubs_for_exchange_portals(settings):
+    cat = Catalogue(settings.db)
+    hk_src = source(key="hkportal", ticker="0700", exchange="XHKG").model_copy(
+        update={
+            "calendar_url": "https://www1.hkexnews.hk/search/titlesearch.xhtml",
+            "results_url": None,
+            "presentations_url": None,
+            "calendar_timezone": None,
+            "lei": "5493001KJTIIGC8Y1R12",
+        }
+    )
+    cat.put_source(hk_src)
+    PersonalStore(settings.db, "local").watch("0700", "XHKG")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text="<html><body><h1>HKEX Portal</h1></body></html>",
+        )
+
+    sweep_transport = _make_transport({"www1.hkexnews.hk"}, handler)
+    runner = _StubRunner(
+        [
+            {"events": [], "complete": True, "page_relevant": True},
+        ]
+    )
+    maint = Maintenance(settings, runner=runner, transport=sweep_transport)
+    await maint.sweep(force=True)
+    # Only the calendar extraction task should have run; discover_ir_hubs must NOT run.
+    assert all(task.schema.__name__ != "IrHubProposal" for task in runner.tasks)
+
+
+async def test_maintenance_sweep_includes_hub_urls_in_issuer_hosts_and_refreshes_discovered(
+    settings, monkeypatch
+):
+    from earnings_watch import maintenance as maint_mod
+
+    cat = Catalogue(settings.db)
+    src = source(key="hubco", ticker="HUBC", exchange="XNAS").model_copy(
+        update={
+            "calendar_url": "https://ir.hubco.example/events",
+            "results_url": None,
+            "presentations_url": None,
+            "transcripts_url": "https://transcripts.hubpartner.example/t",
+            "archive_url": "https://archive.hubpartner.example/a",
+            "ir_platform": "generic",
+            "calendar_timezone": "America/New_York",
+            "calendar_timezone_basis": "Test",
+            "lei": "5493001KJTIIGC8Y1R12",
+        }
+    )
+    cat.put_source(src)
+    cat.commit_issuer(
+        "hubco",
+        [
+            event(
+                key="hubco",
+                ticker="HUBC",
+                source_url="https://ir.hubco.example/events",
+            )
+        ],
+        run_id="seed-hubco",
+    )
+    PersonalStore(settings.db, "local").watch("HUBC", "XNAS")
+
+    fetched_urls: list[str] = []
+    created_transports: list[Transport] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fetched_urls.append(str(request.url))
+        if request.url.host == "ir.hubco.example":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=(
+                    "<html><body><main><h1>HubCo Investor Calendar</h1>"
+                    "<p>Official investor relations events and presentations page.</p>"
+                    '<a href="https://slides.new-cdn.example/hubco/decks">Presentations</a>'
+                    "</main></body></html>"
+                ),
+            )
+        if request.url.host == "slides.new-cdn.example":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text=(
+                    "<html><body><div>Q4 2026 Presentation "
+                    '<a href="https://slides.new-cdn.example/hubco/q4-2026.pdf">PDF</a>'
+                    "</div></body></html>"
+                ),
+            )
+        return httpx.Response(200, headers={"content-type": "text/html"}, text="<html></html>")
+
+    real_transport_cls = Transport
+
+    def _mock_transport_factory(hosts: set[str], **kwargs: Any) -> Transport:
+        kwargs["pace"] = 0
+        kwargs["mock"] = httpx.MockTransport(handler)
+        kwargs["resolver"] = _public_resolver
+        t = real_transport_cls(hosts, **kwargs)
+        created_transports.append(t)
+        return t
+
+    monkeypatch.setattr(maint_mod, "Transport", _mock_transport_factory)
+
+    runner = _StubRunner(
+        [
+            # 1) Calendar extraction
+            {"events": [], "complete": True, "page_relevant": True},
+            # 2) discover_ir_hubs proposal
+            {"presentations_url": "https://slides.new-cdn.example/hubco/decks"},
+            # 3) harvest_ir_assets delta classification for newly discovered presentations_url
+            {
+                "items": [
+                    {
+                        "url": "https://slides.new-cdn.example/hubco/q4-2026.pdf",
+                        "category": "presentation",
+                        "title": "Q4 2026 Presentation",
+                        "evidence": "Q4 2026 Presentation",
+                    }
+                ]
+            },
+        ]
+    )
+    maint = Maintenance(settings, runner=runner)
+    await maint.sweep(force=True)
+
+    assert created_transports
+    sweep_t = created_transports[0]
+    # Initial transcripts_url & archive_url hosts were included in issuer_hosts
+    assert "transcripts.hubpartner.example" in sweep_t.hosts
+    assert "archive.hubpartner.example" in sweep_t.hosts
+    # Newly discovered presentations_url host was added before harvest_ir_assets ran in the same sweep
+    assert "slides.new-cdn.example" in sweep_t.hosts
+    assert "https://slides.new-cdn.example/hubco/decks" in fetched_urls
+
+
+async def test_internal_ir_asset_download_cache_redirects_304_media_type_and_no_browser_read(
+    seeded, monkeypatch
+):
+    from earnings_watch.ir_harvest import MAX_IR_ASSET_BYTES, write_cached_ir_asset
+
+    lib_tok = "c" * 40
+    monkeypatch.setenv("TEST_LIBRARY_TARGETS_TOKEN", lib_tok)
+    seeded.library_targets_tokens_env = ["TEST_LIBRARY_TARGETS_TOKEN"]
+
+    cat = Catalogue(seeded.db)
+    for aid, url in (
+        ("asset_cached_001", "https://issuer.example/files/cached.pdf"),
+        ("asset_redir_002", "https://issuer.example/files/redirect.pdf"),
+        ("asset_304_003", "https://issuer.example/files/not-modified.pdf"),
+        ("asset_403_004", "https://issuer.example/files/waf-only.pdf"),
+    ):
+        cat.put_ir_asset(
+            {
+                "id": aid,
+                "source_key": "alpha",
+                "event_id": None,
+                "url": url,
+                "category": "presentation",
+                "title": aid,
+                "evidence": aid,
+                "evidence_url": "https://issuer.example/calendar",
+            }
+        )
+
+    # Pre-populate disk cache for asset_cached_001 (simulating worker-cached blob)
+    cached_bytes = b"%PDF-1.7\ncached-on-disk\n"
+    assert write_cached_ir_asset(
+        seeded.data_dir,
+        "asset_cached_001",
+        cached_bytes,
+        "application/pdf; charset=binary",
+    )
+
+    outbound_urls: list[str] = []
+    redir_bytes = b"%PDF-1.7\nsame-apex-cdn-pdf\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        outbound_urls.append(str(request.url))
+        if request.url.host == "issuer.example" and request.url.path == "/files/redirect.pdf":
+            return httpx.Response(
+                302,
+                headers={"location": "https://cdn.issuer.example/files/final.pdf"},
+            )
+        if request.url.host == "cdn.issuer.example" and request.url.path == "/files/final.pdf":
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/pdf; charset=binary"},
+                content=redir_bytes,
+            )
+        if request.url.path == "/files/not-modified.pdf":
+            return httpx.Response(304)
+        if request.url.path == "/files/waf-only.pdf":
+            return httpx.Response(403, text="WAF blocked")
+        return httpx.Response(404)
+
+    # Shared transport with empty initial hosts (relies on per-request allow_hosts + allow_apex!)
+    shared_transport = _make_transport(set(), handler, max_bytes=MAX_IR_ASSET_BYTES)
+
+    class _ReadOnlyBrowser:
+        def __init__(self) -> None:
+            self.read_calls: list[str] = []
+
+        async def read(self, url: str) -> Capture:
+            self.read_calls.append(url)
+            return Capture(url=url, text="DOM text is not a PDF")
+
+    ro_browser = _ReadOnlyBrowser()
+    app = create_app(seeded, transport=shared_transport, browser=ro_browser)
+    assert app.earnings_app.state.asset_transport is shared_transport
+    assert shared_transport.max_bytes == 25 * 1024 * 1024
+
+    auth_headers = {"Authorization": f"Bearer {lib_tok}"}
+    async with (
+        app.earnings_app.router.lifespan_context(app.earnings_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as client,
+    ):
+        # 1. Cached blob is served directly with zero outbound HTTP calls and stripped media_type
+        r_cached = await client.get(
+            "/internal/ir-assets/asset_cached_001/download", headers=auth_headers
+        )
+        assert r_cached.status_code == 200
+        assert r_cached.content == cached_bytes
+        assert r_cached.headers["content-type"] == "application/pdf"
+        assert outbound_urls == []
+
+        # 2. Same-apex redirect succeeds on shared transport, strips media_type params, and populates cache
+        r_redir = await client.get(
+            "/internal/ir-assets/asset_redir_002/download", headers=auth_headers
+        )
+        assert r_redir.status_code == 200
+        assert r_redir.content == redir_bytes
+        assert r_redir.headers["content-type"] == "application/pdf"
+        assert outbound_urls == [
+            "https://issuer.example/files/redirect.pdf",
+            "https://cdn.issuer.example/files/final.pdf",
+        ]
+        # Second request hits disk cache (no additional outbound fetch!)
+        r_redir_again = await client.get(
+            "/internal/ir-assets/asset_redir_002/download", headers=auth_headers
+        )
+        assert r_redir_again.status_code == 200
+        assert r_redir_again.content == redir_bytes
+        assert len(outbound_urls) == 2
+
+        # 3. HTTP 304 returns 502 (never 200 OK with empty bytes)
+        r_304 = await client.get("/internal/ir-assets/asset_304_003/download", headers=auth_headers)
+        assert r_304.status_code == 502
+
+        # 4. Browser without .download() must NEVER fall back to browser.read()
+        r_403 = await client.get("/internal/ir-assets/asset_403_004/download", headers=auth_headers)
+        assert r_403.status_code == 502
+        assert ro_browser.read_calls == []
+
+        # 5. Invalid asset_id rejected with 404
+        r_bad = await client.get("/internal/ir-assets/bad$id!/download", headers=auth_headers)
+        assert r_bad.status_code == 404
+
+
+def test_canonicalize_tz_maps_gmt_to_utc_and_bst_to_london():
+    from earnings_watch.model.events import EventType, ExtractClaim, canonicalize_tz
+
+    assert canonicalize_tz("GMT") == "UTC"
+    assert canonicalize_tz("gmt") == "UTC"
+    assert canonicalize_tz("BST") == "Europe/London"
+    claim = ExtractClaim(
+        type=EventType.EARNINGS,
+        period="2026Q2",
+        date=date(2026, 7, 20),
+        release_time="07:00",
+        release_tz="GMT",
+        evidence="Results at 07:00 GMT",
+    )
+    assert claim.release_tz == "UTC"
