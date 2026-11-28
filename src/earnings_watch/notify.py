@@ -202,6 +202,90 @@ def urgent_transition(db, identifier):
     return None
 
 
+def _curate_brief_changes(
+    db,
+    raw_changes: list[dict],
+    *,
+    today_iso: str,
+    enrich,
+    max_items: int = 20,
+) -> tuple[list[dict], int, int]:
+    """Coalesce revisions by event_id, drop past/non-material noise, and sort by priority."""
+    grouped: dict[str, list[dict]] = {}
+    for row in raw_changes:
+        grouped.setdefault(row["event_id"], []).append(row)
+
+    curated: list[dict] = []
+    suppressed = 0
+    for event_id, rows in grouped.items():
+        first_seq = rows[0]["seq"]
+        latest = rows[-1]
+        latest_doc = latest["doc"]
+        latest_change = str(latest["change"])
+        prev_row = db.execute(
+            "SELECT change, doc FROM event_revisions WHERE event_id=? AND seq<? ORDER BY seq DESC LIMIT 1",
+            (event_id, first_seq),
+        ).fetchone()
+        prior_doc = (
+            json.loads(prev_row["doc"])
+            if prev_row is not None and prev_row["change"] != "removed"
+            else None
+        )
+
+        latest_date = str(latest_doc.get("date") or "")
+        prior_date = str(prior_doc.get("date") or "") if prior_doc else ""
+        if latest_change == "removed":
+            if latest_date and latest_date < today_iso:
+                continue
+            if prior_doc is None:
+                suppressed += 1
+                continue
+            net_change = "removed"
+            previous = None
+        else:
+            if (
+                latest_date
+                and latest_date < today_iso
+                and (not prior_date or prior_date < today_iso)
+            ):
+                continue
+            if prior_doc is None:
+                net_change = "added"
+                previous = None
+            else:
+                if timing_signature(prior_doc) == timing_signature(latest_doc):
+                    suppressed += 1
+                    continue
+                net_change = "redated" if prior_date != latest_date else "updated"
+                previous = prior_doc
+
+        entry = dict(latest) | {"change": net_change, "doc": enrich(latest_doc)}
+        if previous is not None:
+            entry["previous"] = previous
+        curated.append(entry)
+
+    change_rank = {"redated": 0, "removed": 1, "added": 2, "updated": 3}
+    curated.sort(
+        key=lambda item: (
+            0 if "holding" in (item["doc"].get("why_followed") or []) else 1,
+            change_rank.get(str(item["change"]), 9),
+            str(item["doc"].get("date") or "9999-99-99"),
+            str(item["doc"].get("ticker") or ""),
+        )
+    )
+    omitted = max(0, len(curated) - max_items)
+    return curated[:max_items], suppressed, omitted
+
+
+def _upcoming_sort_key(ev: dict) -> tuple:
+    return (
+        str(ev.get("date") or "9999-99-99"),
+        str(ev.get("release_time") or "99:99"),
+        0 if "holding" in (ev.get("why_followed") or []) else 1,
+        str(ev.get("ticker") or ""),
+    )
+
+
 def notices(
     settings,
     person: str,
@@ -251,11 +335,39 @@ def notices(
         return enriched
 
     events = [_enrich(e) for e in service.library.events() if e["issuer_key"] in keys]
-    common_meta = {"timezone": pref["timezone"], "has_holdings": has_holdings}
+    events_by_id = {e["id"]: e for e in events}
+
+    def _enrich_doc(doc: dict) -> dict:
+        enriched = dict(doc)
+        ev = events_by_id.get(doc.get("event_id", ""))
+        if ev:
+            if ev.get("ticker"):
+                enriched["ticker"] = ev["ticker"]
+            if ev.get("issuer_name"):
+                enriched["issuer_name"] = ev["issuer_name"]
+            if ev.get("period"):
+                enriched["period"] = ev["period"]
+            if ev.get("type"):
+                enriched["event_type"] = ev["type"]
+            if ev.get("why_followed"):
+                enriched["why_followed"] = list(ev["why_followed"])
+        return enriched
+
+    common_meta: dict = {"timezone": pref["timezone"], "has_holdings": has_holdings}
+    app_url = settings.public_url.rstrip("/") if settings.public_url else ""
+    manage_url = (
+        settings.digests_external_url.rstrip("/")
+        if settings.digests_external_url
+        else (f"{app_url}/?view=digests" if app_url else "")
+    )
+    if app_url:
+        common_meta["app_url"] = app_url
+    if manage_url:
+        common_meta["manage_url"] = manage_url
     documents = [
-        d
+        _enrich_doc(d)
         for d in service.library.documents()
-        if d["verified"] and d["event_id"] in {e["id"] for e in events}
+        if d["verified"] and d["event_id"] in events_by_id
     ]
     with connect(settings.db) as db:
         metadata = dict(
@@ -403,24 +515,29 @@ def notices(
         and local.hour >= pref["settings"]["hour"]
         and not any(r["kind"] == "brief" and r["state"] == "unknown" for r in deliveries.values())
     ):
-        upcoming = [e for e in events if str(today) <= e["date"] <= str(today + timedelta(days=1))]
+        upcoming = sorted(
+            (e for e in events if str(today) <= e["date"] <= str(today + timedelta(days=1))),
+            key=_upcoming_sort_key,
+        )
         brief_docs = [d for d in documents if _parse_timestamp(d["first_seen"]) > brief_cutoff_at]
-        if upcoming or changes or brief_docs:
-            result.append(
-                (
-                    "brief:" + str(today),
-                    "brief",
-                    {
-                        "day": str(today),
-                        "events": upcoming,
-                        "changes": changes[-100:],
-                        "documents": brief_docs,
-                        "sequence": all_changes[-1]["seq"] if all_changes else cursor,
-                        "cutoff": at.isoformat(),
-                    }
-                    | common_meta,
-                )
+        with connect(settings.db) as db:
+            curated_changes, suppressed_updates, omitted_changes = _curate_brief_changes(
+                db, changes, today_iso=str(today), enrich=_enrich
             )
+        if upcoming or curated_changes or brief_docs:
+            brief_payload: dict = {
+                "day": str(today),
+                "events": upcoming,
+                "changes": curated_changes,
+                "documents": brief_docs,
+                "sequence": all_changes[-1]["seq"] if all_changes else cursor,
+                "cutoff": at.isoformat(),
+            }
+            if suppressed_updates:
+                brief_payload["suppressed_updates_count"] = suppressed_updates
+            if omitted_changes:
+                brief_payload["omitted_changes_count"] = omitted_changes
+            result.append(("brief:" + str(today), "brief", brief_payload | common_meta))
     if (
         pref["settings"]["weekly_brief"]
         and local.hour >= pref["settings"]["hour"]
@@ -430,30 +547,35 @@ def notices(
     ):
         iso = today.isocalendar()
         week_label = f"{iso.year}-W{iso.week:02d}"
-        upcoming_week = [
-            e for e in events if str(today) <= e["date"] <= str(today + timedelta(days=7))
-        ]
+        upcoming_week = sorted(
+            (e for e in events if str(today) <= e["date"] <= str(today + timedelta(days=7))),
+            key=_upcoming_sort_key,
+        )
         weekly_docs = [d for d in documents if _parse_timestamp(d["first_seen"]) > weekly_cutoff_at]
-        weekly_changes = [
+        weekly_changes_raw = [
             r
             for r in weekly_revisions
             if r["doc"].get("issuer_key") in keys and _parse_timestamp(r["at"]) > weekly_cutoff_at
         ]
-        if upcoming_week or weekly_changes or weekly_docs:
+        with connect(settings.db) as db:
+            curated_weekly, suppressed_weekly, omitted_weekly = _curate_brief_changes(
+                db, weekly_changes_raw, today_iso=str(today), enrich=_enrich
+            )
+        if upcoming_week or curated_weekly or weekly_docs:
+            weekly_payload: dict = {
+                "day": str(today),
+                "week": week_label,
+                "events": upcoming_week,
+                "changes": curated_weekly,
+                "documents": weekly_docs,
+                "cutoff": at.isoformat(),
+            }
+            if suppressed_weekly:
+                weekly_payload["suppressed_updates_count"] = suppressed_weekly
+            if omitted_weekly:
+                weekly_payload["omitted_changes_count"] = omitted_weekly
             result.append(
-                (
-                    "weekly_brief:" + week_label,
-                    "weekly_brief",
-                    {
-                        "day": str(today),
-                        "week": week_label,
-                        "events": upcoming_week,
-                        "changes": weekly_changes[-100:],
-                        "documents": weekly_docs,
-                        "cutoff": at.isoformat(),
-                    }
-                    | common_meta,
-                )
+                ("weekly_brief:" + week_label, "weekly_brief", weekly_payload | common_meta)
             )
     return [
         entry

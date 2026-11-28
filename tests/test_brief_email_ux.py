@@ -1,0 +1,350 @@
+"""Regression tests for brief change curation, entitlement stripping, label humanization, and email rendering."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from earnings_watch.labels import (
+    format_document_role,
+    format_event_summary,
+    format_event_title,
+    format_status_label,
+)
+from earnings_watch.model.events import (
+    Event,
+    EventStatus,
+    EventType,
+)
+from earnings_watch.notify import notices
+from earnings_watch.outbox import deliver, enqueue
+from earnings_watch.render import render_email
+from earnings_watch.settings import Settings
+from earnings_watch.store import accounts
+from earnings_watch.store.database import Catalogue, PersonalStore, connect, sync_holdings
+
+
+def _make_event(
+    issuer_key: str,
+    ticker: str,
+    *,
+    period: str = "2026Q4",
+    ev_type: EventType = EventType.EARNINGS,
+    ev_date: date = date(2026, 12, 15),
+    status: EventStatus = EventStatus.IR_CONFIRMED,
+    release_time: str | None = None,
+    release_tz: str | None = None,
+    verified_on: date = date(2026, 11, 28),
+    evidence_text: str = "Issuer IR calendar",
+) -> Event:
+    return Event(
+        id=f"{ev_type.value}:{issuer_key}:{period}",
+        issuer_key=issuer_key,
+        ticker=ticker,
+        type=ev_type,
+        period=period,
+        date=ev_date,
+        status=status,
+        release_time=release_time,
+        release_tz=release_tz,
+        source_url="https://issuer.example/ir",
+        evidence=evidence_text,
+        first_seen=datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc),
+        last_verified=datetime.combine(verified_on, datetime.min.time(), tzinfo=timezone.utc),
+    )
+
+
+def test_label_humanization_handles_real_world_slugs():
+    assert format_event_summary("2026", "cmd") == "2026 Capital Markets Day"
+    assert format_event_summary("2026-egm", "agm") == "2026 EGM"
+    assert (
+        format_event_summary("2026-interim-pay-dividend", "dividend")
+        == "2026 Interim Dividend (Pay Date)"
+    )
+    assert (
+        format_event_summary("2026-interim-record-dividend", "dividend")
+        == "2026 Interim Dividend (Record Date)"
+    )
+    assert (
+        format_event_summary("2026-interim-ex-dividend", "dividend")
+        == "2026 Interim Dividend (Ex-Date)"
+    )
+    assert format_event_summary("2026-12-01-conference", "conference") == "2026-12-01 Conference"
+    assert (
+        format_event_summary("2026-12-01-conference", "conference", omit_iso_date=True)
+        == "Conference"
+    )
+    assert (
+        format_event_summary("2026Q4-fixed-income", "earnings-call")
+        == "2026Q4 Fixed Income Earnings Call"
+    )
+    assert format_event_title("ALPHA", "2026-egm", "agm") == "ALPHA · 2026 EGM"
+    assert format_status_label("ir-confirmed") == "Confirmed"
+    assert format_document_role("release") == "Earnings Release"
+
+
+def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(seeded):
+    PersonalStore(seeded.db, "alice").watch("ALPHA", "XNAS")
+    prof = accounts.profile(seeded.db, "alice")
+    accounts.preferences(
+        seeded.db,
+        "alice",
+        prof["revision"],
+        prof["settings"] | {"results": False, "brief": True, "weekly_brief": True, "hour": 7},
+        "Asia/Hong_Kong",
+    )
+
+    t0 = datetime(2026, 11, 25, 0, 0, tzinfo=timezone.utc)
+    t_now = datetime(2026, 11, 29, 0, 0, tzinfo=timezone.utc)  # 08:00 HKT
+
+    cat = Catalogue(seeded.db)
+    # Baseline events before cutoff:
+    # 1. Past event (already in October)
+    # 2. Future event that will only get a metadata/evidence refresh (non-material)
+    # 3. Future event that will be redated twice in the same window (must coalesce with original previous date)
+    past_ev = _make_event("alpha", "ALPHA", period="2026Q3", ev_date=date(2026, 10, 28))
+    stable_ev = _make_event("alpha", "ALPHA", period="2027Q1", ev_date=date(2027, 4, 20))
+    redated_ev = _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2027, 1, 28))
+    cat.commit_issuer("alpha", [past_ev, stable_ev, redated_ev], run_id="seed-base")
+
+    with connect(seeded.db, write=True) as db:
+        max_seq = db.execute("SELECT max(seq) FROM event_revisions").fetchone()[0]
+        db.execute("UPDATE event_revisions SET at=?", ((t0 - timedelta(hours=2)).isoformat(),))
+        db.execute("UPDATE people SET notify_seq=? WHERE id='alice'", (max_seq,))
+        for key in ("baseline:alice", "brief-cutoff:alice", "weekly-brief-cutoff:alice"):
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, t0.isoformat()))
+
+    # Window revisions:
+    # - past_ev gets re-verified (updated, past date -> must be dropped)
+    # - stable_ev gets evidence refresh twice (same timing_signature -> suppressed, counted once)
+    # - redated_ev moves Jan 28 -> Jan 25 -> Jan 21 (coalesced to 1 redated entry with previous=Jan 28)
+    cat.commit_issuer(
+        "alpha",
+        [
+            _make_event(
+                "alpha",
+                "ALPHA",
+                period="2026Q3",
+                ev_date=date(2026, 10, 28),
+                verified_on=date(2026, 11, 28),
+                evidence_text="Sweep 1",
+            ),
+            _make_event(
+                "alpha",
+                "ALPHA",
+                period="2027Q1",
+                ev_date=date(2027, 4, 20),
+                verified_on=date(2026, 11, 28),
+                evidence_text="Sweep 1",
+            ),
+            _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2027, 1, 25)),
+        ],
+        run_id="sweep-1",
+    )
+    cat.commit_issuer(
+        "alpha",
+        [
+            _make_event(
+                "alpha",
+                "ALPHA",
+                period="2026Q3",
+                ev_date=date(2026, 10, 28),
+                verified_on=date(2026, 11, 29),
+                evidence_text="Sweep 2",
+            ),
+            _make_event(
+                "alpha",
+                "ALPHA",
+                period="2027Q1",
+                ev_date=date(2027, 4, 20),
+                verified_on=date(2026, 11, 29),
+                evidence_text="Sweep 2",
+            ),
+            _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2027, 1, 21)),
+        ],
+        run_id="sweep-2",
+    )
+    with connect(seeded.db, write=True) as db:
+        db.execute(
+            "UPDATE event_revisions SET at=? WHERE seq>?",
+            ((t_now - timedelta(hours=1)).isoformat(), max_seq),
+        )
+        latest_seq = db.execute("SELECT max(seq) FROM event_revisions").fetchone()[0]
+
+    pending = notices(seeded, "alice", at=t_now)
+    briefs = [p for _k, kind, p in pending if kind == "brief"]
+    weeklies = [p for _k, kind, p in pending if kind == "weekly_brief"]
+    assert len(briefs) == 1
+    assert len(weeklies) == 1
+
+    for payload in (briefs[0], weeklies[0]):
+        changes = payload["changes"]
+        assert len(changes) == 1
+        ch = changes[0]
+        assert ch["change"] == "redated"
+        assert ch["doc"]["period"] == "2026Q4"
+        assert ch["doc"]["date"] == "2027-01-21"
+        assert ch["doc"]["issuer_name"] == "Example Components"
+        assert ch["previous"]["date"] == "2027-01-28"
+        assert payload["suppressed_updates_count"] == 1
+
+    # Brief sequence still advances past all revisions including suppressed/past ones.
+    assert briefs[0]["sequence"] == latest_seq
+
+    rendered = render_email("brief", briefs[0], timezone_name="Asia/Hong_Kong")
+    assert "Example Components" in rendered.html
+    assert "Thu 28 Jan 2027 → Thu 21 Jan 2027" in rendered.html
+    assert "1 routine refresh omitted." in rendered.html
+    assert "2026Q3" not in rendered.html
+    assert "2027Q1" not in rendered.html
+
+
+def test_brief_skips_quiet_day_when_only_non_material_updates_occur(seeded):
+    PersonalStore(seeded.db, "alice").watch("ALPHA", "XNAS")
+    prof = accounts.profile(seeded.db, "alice")
+    accounts.preferences(
+        seeded.db,
+        "alice",
+        prof["revision"],
+        prof["settings"] | {"results": False, "brief": True, "weekly_brief": False, "hour": 7},
+        "UTC",
+    )
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    t_now = datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc)
+    cat = Catalogue(seeded.db)
+    cat.commit_issuer(
+        "alpha",
+        [_make_event("alpha", "ALPHA", period="2027Q1", ev_date=date(2027, 4, 20))],
+        run_id="base",
+    )
+    with connect(seeded.db, write=True) as db:
+        max_seq = db.execute("SELECT max(seq) FROM event_revisions").fetchone()[0]
+        db.execute("UPDATE event_revisions SET at=?", ((t0 - timedelta(hours=2)).isoformat(),))
+        db.execute("UPDATE people SET notify_seq=? WHERE id='alice'", (max_seq,))
+        for key in ("baseline:alice", "brief-cutoff:alice"):
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, t0.isoformat()))
+
+    # Only a non-material metadata refresh.
+    cat.commit_issuer(
+        "alpha",
+        [
+            _make_event(
+                "alpha",
+                "ALPHA",
+                period="2027Q1",
+                ev_date=date(2027, 4, 20),
+                verified_on=date(2026, 11, 29),
+                evidence_text="Re-verified",
+            )
+        ],
+        run_id="refresh-only",
+    )
+    with connect(seeded.db, write=True) as db:
+        db.execute(
+            "UPDATE event_revisions SET at=? WHERE seq>?",
+            ((t_now - timedelta(hours=1)).isoformat(), max_seq),
+        )
+
+    assert [n for n in notices(seeded, "alice", at=t_now) if n[1] == "brief"] == []
+
+
+@pytest.mark.asyncio
+async def test_outbox_strips_holding_from_changes_and_documents_when_revoked(seeded):
+    PersonalStore(seeded.db, "alice").watch("ALPHA", "XNAS")
+    sync_holdings(seeded.db, "alice", "portfolio", [{"ticker": "ALPHA", "exchange": "XNAS"}])
+    prof = accounts.profile(seeded.db, "alice")
+    accounts.preferences(
+        seeded.db,
+        "alice",
+        prof["revision"],
+        prof["settings"] | {"results": False, "brief": True, "weekly_brief": False, "hour": 7},
+        "UTC",
+    )
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    t_now = datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc)
+    ev = _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2026, 12, 6))
+    cat = Catalogue(seeded.db)
+    cat.commit_issuer("alpha", [ev], run_id="add-ev")
+    cat.put_document(
+        {
+            "id": "doc-release-1",
+            "event_id": ev.id,
+            "role": "release",
+            "title": "Q4 2026 Financial Results",
+            "url": "https://issuer.example/q4-release.pdf",
+            "verified": True,
+            "first_seen": (t_now - timedelta(hours=1)).isoformat(),
+        }
+    )
+    with connect(seeded.db, write=True) as db:
+        for key in ("baseline:alice", "brief-cutoff:alice"):
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, t0.isoformat()))
+        db.execute("UPDATE event_revisions SET at=?", ((t_now - timedelta(hours=1)).isoformat(),))
+
+    pending = [
+        n for n in notices(seeded, "alice", at=t_now, include_holdings=True) if n[1] == "brief"
+    ]
+    assert len(pending) == 1
+    key, kind, payload = pending[0]
+    assert "holding" in payload["events"][0]["why_followed"]
+    assert "holding" in payload["changes"][0]["doc"]["why_followed"]
+    assert "holding" in payload["documents"][0]["why_followed"]
+
+    enqueue(seeded.db, "alice", key, kind, payload)
+
+    sent_payloads: list[dict] = []
+
+    class _CaptureNotifier:
+        async def send(self, _person, _key, _kind, delivered_payload):
+            sent_payloads.append(delivered_payload)
+            return "msg-1"
+
+    # Deliver with include_holdings=False (simulates portfolio_admitted revoked after enqueue).
+    res = await deliver(seeded.db, "alice", _CaptureNotifier(), include_holdings=False)
+    assert res["sent"] == [key]
+    delivered = sent_payloads[0]
+    assert delivered["has_holdings"] is False
+    assert "holding" not in delivered["events"][0].get("why_followed", [])
+    assert "holding" not in delivered["changes"][0]["doc"].get("why_followed", [])
+    assert "holding" not in delivered["documents"][0].get("why_followed", [])
+
+
+def test_brief_footer_links_prefer_digests_external_url_and_reject_unsafe_urls(tmp_path: Path):
+    settings = Settings(
+        data_dir=tmp_path,
+        public_url="https://earnings.example.com/",
+        digests_external_url="https://briefs.example.com/",
+    )
+    rendered = render_email(
+        "brief",
+        {
+            "day": "2026-11-29",
+            "events": [],
+            "changes": [],
+            "documents": [],
+            "app_url": settings.public_url.rstrip("/"),
+            "manage_url": settings.digests_external_url.rstrip("/"),
+        },
+        timezone_name="Asia/Hong_Kong",
+    )
+    assert 'href="https://earnings.example.com"' in rendered.html
+    assert 'href="https://briefs.example.com"' in rendered.html
+    assert "Sun, 29 Nov 2026 · HKT" in rendered.html
+
+    unsafe = render_email(
+        "brief",
+        {
+            "day": "2026-11-29",
+            "events": [],
+            "changes": [],
+            "documents": [],
+            "app_url": "javascript:alert(1)",
+            "manage_url": "http://insecure.example.com",
+        },
+        timezone_name="UTC",
+    )
+    assert "javascript:alert" not in unsafe.html
+    assert "http://insecure.example.com" not in unsafe.html
+    assert "http://insecure.example.com" not in unsafe.text

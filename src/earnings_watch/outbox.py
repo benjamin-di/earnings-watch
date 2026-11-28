@@ -289,7 +289,13 @@ def _eligible(
             if payload.get("has_holdings"):
                 payload["has_holdings"] = False
                 mutated = True
-            for ev in (payload.get("event"), *payload.get("events", [])):
+            items_to_strip = [
+                payload.get("event"),
+                *payload.get("events", []),
+                *(ch.get("doc") for ch in payload.get("changes", []) if isinstance(ch, dict)),
+                *payload.get("documents", []),
+            ]
+            for ev in items_to_strip:
                 if isinstance(ev, dict) and "holding" in (ev.get("why_followed") or []):
                     ev["why_followed"] = [w for w in ev["why_followed"] if w != "holding"]
                     mutated = True
