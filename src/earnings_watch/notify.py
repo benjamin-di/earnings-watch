@@ -378,9 +378,9 @@ def notices(
             if old.get("release_time") and old.get("release_tz"):
                 old_tz = canonicalize_tz(str(old["release_tz"])) or str(old["release_tz"])
                 try:
-                    instant = datetime.fromisoformat(old["date"] + "T" + old["release_time"]).replace(
-                        tzinfo=ZoneInfo(old_tz)
-                    )
+                    instant = datetime.fromisoformat(
+                        old["date"] + "T" + old["release_time"]
+                    ).replace(tzinfo=ZoneInfo(old_tz))
                 except (ValueError, ZoneInfoNotFoundError):
                     pass
             if not at - timedelta(hours=24) <= instant <= at + timedelta(hours=48):
