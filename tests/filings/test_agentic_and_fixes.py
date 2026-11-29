@@ -535,7 +535,7 @@ async def test_mcp_new_tools_enrichment_and_isolation(tmp_path: Path) -> None:
             svc,
             backend_bearer_token=VALID_BEARER,
             allowed_hosts=["localhost"],
-            public_base_url="https://filings.example.test",
+            public_base_url="https://example.invalid",
         )
 
         async with app.router.lifespan_context(app):
@@ -573,10 +573,7 @@ async def test_mcp_new_tools_enrichment_and_isolation(tmp_path: Path) -> None:
                 )
                 assert outline["document"]["prev_document_id"] == "doc-alpha-2024"
                 assert outline["total_hits"] == 1
-                assert (
-                    outline["viewer_url"]
-                    == "https://filings.example.test/d/doc-alpha-2025?q=tariffs"
-                )
+                assert outline["viewer_url"] == "https://example.invalid/d/doc-alpha-2025?q=tariffs"
 
                 # 3. filings_diff (auto-resolves prior filing)
                 diff = _extract_mcp_result(
