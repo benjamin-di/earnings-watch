@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.26.4] - 2026-11-30
+
+### Fixed
+- Prevent `audio_transcribe` queue starvation when recent webcasts return `WebcastNotReadyError`, `WebcastCaptchaRequiredError`, or `WebcastAccessDeniedError` by recording completion notes, enforcing a cooldown before re-enqueueing recent terminal jobs, and excluding fast skips from the per-sync transcription budget.
+- Check Media-Server `init_resp["errors"]` (including `code 1011 / player.error.access_denied`) before submitting a guestbook form so denied players fail cleanly instead of triggering misleading `code 1007` session errors.
+- Allow optional `/lan/<lang>` path suffixes on `edge.media-server.com/mmc/p/<hash>` URLs in the Media-Server webcast resolver.
+- Route all direct audio URLs (e.g. `.mp3` prepared remarks) to `audio_transcribe` instead of falling through to the document text extractor (`415 Unsupported Media Type`).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.26.3.
+
 ## [0.26.3] - 2026-11-30
 
 ### Changed
