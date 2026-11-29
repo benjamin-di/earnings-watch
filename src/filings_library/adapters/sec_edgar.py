@@ -39,7 +39,7 @@ _FORM_FAMILY_MAP: dict[str, FormFamily] = {
     "20-F/A": FormFamily.ANNUAL_REPORT,
     "10-Q": FormFamily.QUARTERLY_REPORT,
     "10-Q/A": FormFamily.QUARTERLY_REPORT,
-    "6-K": FormFamily.RESULTS_RELEASE,
+    "6-K": FormFamily.CURRENT_REPORT,
     "8-K": FormFamily.CURRENT_REPORT,
     "DEF 14A": FormFamily.PROXY,
 }
@@ -65,6 +65,17 @@ _ROUTINE_6K_SUBSTRINGS = (
     "holding(s) in company",
     "holdings in company",
     "holding in company",
+    "dividend declaration",
+    "notice of redemption",
+    "publication of final terms",
+    "final terms",
+    "registration statement",
+    "filing of registration",
+    "notice of annual general meeting",
+    "notice of agm",
+    "result of agm",
+    "results of agm",
+    "results of annual general meeting",
 )
 
 _FINANCIAL_RESULTS_GUARD_SUBSTRINGS = (
@@ -74,6 +85,19 @@ _FINANCIAL_RESULTS_GUARD_SUBSTRINGS = (
     "half year",
     "financial statements",
     "earnings",
+    "annual report",
+    "quarterly report",
+    "quarterly financial",
+    "financial report",
+    "financial review",
+    "trading update",
+    "condensed consolidated",
+    "operating and financial",
+)
+
+_RESULTS_6K_FILENAME_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:[a-z]{1,6}(?:fs|pr)[1-4]q\d{2}|(?:q[1-4]|[1-4]q|h[12]|fy)\d{2,4}|earnings|results|interim|financials)(?:[^a-z0-9]|_|$)",
+    re.IGNORECASE,
 )
 
 
@@ -81,9 +105,28 @@ def is_routine_6k(title: str, doc_name: str = "") -> bool:
     """Return True when a 6-K filing is routine share/governance noise, not results."""
     raw = f"{title or ''} {doc_name or ''}".lower()
     normalized = re.sub(r"[_-]+", " ", raw)
+    # Check explicit routine markers that can contain the word "results" (e.g. "results of agm")
+    if any(
+        agm in normalized
+        for agm in ("result of agm", "results of agm", "results of annual general meeting")
+    ):
+        return True
     if any(guard in raw or guard in normalized for guard in _FINANCIAL_RESULTS_GUARD_SUBSTRINGS):
         return False
     return any(marker in raw or marker in normalized for marker in _ROUTINE_6K_SUBSTRINGS)
+
+
+def classify_6k_family(title: str, doc_name: str = "") -> FormFamily:
+    """Classify an SEC 6-K as `results_release` only with positive results signals."""
+    if is_routine_6k(title, doc_name):
+        return FormFamily.CURRENT_REPORT
+    raw = f"{title or ''} {doc_name or ''}".lower()
+    normalized = re.sub(r"[_-]+", " ", raw)
+    if any(guard in raw or guard in normalized for guard in _FINANCIAL_RESULTS_GUARD_SUBSTRINGS):
+        return FormFamily.RESULTS_RELEASE
+    if doc_name and _RESULTS_6K_FILENAME_RE.search(doc_name):
+        return FormFamily.RESULTS_RELEASE
+    return FormFamily.CURRENT_REPORT
 
 
 def validate_sec_user_agent(user_agent: str) -> str:
@@ -353,8 +396,8 @@ class SecEdgarAdapter:
                     is_amendment = form.endswith("/A")
                     base_form = form[:-2] if is_amendment else form
                     form_family = _FORM_FAMILY_MAP[form]
-                    if form == "6-K" and is_routine_6k(desc, selected_doc):
-                        form_family = FormFamily.CURRENT_REPORT
+                    if form == "6-K":
+                        form_family = classify_6k_family(desc, selected_doc)
 
                     try:
                         source_url = validate_public_https_url(

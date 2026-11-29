@@ -8,8 +8,8 @@ import os
 import re
 import tempfile
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass, field
-from datetime import date
+from dataclasses import dataclass, field, replace
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -495,16 +495,34 @@ async def sync_once(
         # Apply per_issuer_max_docs budget prioritizing non-CURRENT_REPORT filings first
         # and newest-first within each tier so routine 6-K/8-K spam never starves annual,
         # quarterly, or results filings.
+        ref_date = today or date.today()
+        max_allowed_date = (ref_date + timedelta(days=2)).isoformat()
+        sanitized_pending: list[FilingCandidate] = []
+        for cand in pending_candidates:
+            if (
+                cand.filing_date
+                and cand.filing_date != "undated"
+                and len(cand.filing_date) == 10
+                and cand.filing_date[4:5] == "-"
+                and cand.filing_date > max_allowed_date
+            ):
+                cand = replace(cand, filing_date="undated")
+            sanitized_pending.append(cand)
+        pending_candidates = sanitized_pending
+
+        non_current = [c for c in pending_candidates if c.form_family != FormFamily.CURRENT_REPORT]
+        current_reports = [
+            c for c in pending_candidates if c.form_family == FormFamily.CURRENT_REPORT
+        ]
         existing_count = store.count_documents_for_issuer(company.source_key)
         remaining_slots = max(0, cfg.per_issuer_max_docs - existing_count)
+        if non_current and remaining_slots < min(len(non_current), cfg.per_issuer_max_docs):
+            needed = min(len(non_current), cfg.per_issuer_max_docs) - remaining_slots
+            evicted = store.evict_oldest_current_reports(company.source_key, limit=needed)
+            remaining_slots += evicted
+
         if len(pending_candidates) > remaining_slots:
             # Sort non-CURRENT_REPORT newest-first, then CURRENT_REPORT newest-first.
-            non_current = [
-                c for c in pending_candidates if c.form_family != FormFamily.CURRENT_REPORT
-            ]
-            current_reports = [
-                c for c in pending_candidates if c.form_family == FormFamily.CURRENT_REPORT
-            ]
             non_current.sort(
                 key=lambda c: ("" if c.filing_date == "undated" else c.filing_date, c.external_id),
                 reverse=True,

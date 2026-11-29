@@ -285,7 +285,7 @@ class FilingsStore:
 
     def _run_migrations(self) -> None:
         """Run idempotent startup migrations on existing SQLite state."""
-        from filings_library.adapters.sec_edgar import is_routine_6k
+        from filings_library.adapters.sec_edgar import classify_6k_family
 
         with self._tx():
             # 1. Purge leftover retired `issuer_ir` rows (documents, sections, FTS)
@@ -309,7 +309,7 @@ class FilingsStore:
             self._conn.execute("DELETE FROM documents WHERE adapter = 'issuer_ir'")
             self._conn.execute("DELETE FROM jobs WHERE kind = 'ir_gap_backfill'")
 
-            # 2. Reclassify existing routine SEC 6-K noise rows from results_release
+            # 2. Reclassify existing non-results SEC 6-K rows from results_release
             #    to current_report so they do not pollute or starve financial filings.
             rows = self._conn.execute(
                 """
@@ -322,15 +322,28 @@ class FilingsStore:
             to_reclassify = [
                 (str(r["document_id"]),)
                 for r in rows
-                if is_routine_6k(
+                if classify_6k_family(
                     str(r["title"] or ""), Path(urlsplit(str(r["source_url"] or "")).path).name
                 )
+                == FormFamily.CURRENT_REPORT
             ]
             if to_reclassify:
                 self._conn.executemany(
                     "UPDATE documents SET form_family = 'current_report' WHERE document_id = ?",
                     to_reclassify,
                 )
+
+            # 3. Reset bogus future ISO filing dates (> today + 2 days) to 'undated'.
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET filing_date = 'undated'
+                WHERE length(filing_date) = 10
+                  AND substr(filing_date, 5, 1) = '-'
+                  AND substr(filing_date, 8, 1) = '-'
+                  AND filing_date > date('now', '+2 days')
+                """
+            )
 
     def schema_version(self) -> int:
         row = self._conn.execute(
@@ -539,13 +552,14 @@ class FilingsStore:
             clauses.append("form_family = ?")
             params.append(str(form_family))
         if since is not None:
-            clauses.append("filing_date >= ?")
+            clauses.append("filing_date != 'undated' AND filing_date >= ?")
             params.append(since)
         bounded_limit = max(MIN_QUERY_LIMIT, min(int(limit), MAX_QUERY_LIMIT))
         params.append(bounded_limit)
         sql = (
             f"SELECT * FROM documents WHERE {' AND '.join(clauses)} "
-            "ORDER BY filing_date DESC, document_id ASC LIMIT ?"
+            "ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC, "
+            "document_id ASC LIMIT ?"
         )
         rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_document(r) for r in rows]
@@ -558,10 +572,34 @@ class FilingsStore:
         placeholders = ",".join("?" for _ in allowed)
         rows = self._conn.execute(
             f"SELECT * FROM documents WHERE source_key IN ({placeholders}) "
-            "ORDER BY filing_date DESC, document_id ASC",
+            "ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC, "
+            "document_id ASC",
             allowed,
         ).fetchall()
         return [self._row_to_document(r) for r in rows]
+
+    def evict_oldest_current_reports(self, source_key: str, *, limit: int) -> int:
+        """Delete up to `limit` oldest `current_report` rows for `source_key` to free cap slots."""
+        if limit <= 0:
+            return 0
+        with self._tx():
+            rows = self._conn.execute(
+                """
+                SELECT document_id FROM documents
+                WHERE source_key = ? AND form_family = 'current_report'
+                ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END ASC,
+                         document_id ASC
+                LIMIT ?
+                """,
+                (source_key, int(limit)),
+            ).fetchall()
+            if not rows:
+                return 0
+            doc_ids = [(str(r["document_id"]),) for r in rows]
+            self._conn.executemany("DELETE FROM fts_chunks WHERE document_id = ?", doc_ids)
+            self._conn.executemany("DELETE FROM sections WHERE document_id = ?", doc_ids)
+            self._conn.executemany("DELETE FROM documents WHERE document_id = ?", doc_ids)
+            return len(doc_ids)
 
     def find_superseded_document_id(
         self,

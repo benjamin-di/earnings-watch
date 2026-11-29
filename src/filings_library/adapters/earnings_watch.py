@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, timedelta
 from urllib.parse import urlparse
 
 from earnings_watch.model.documents import DocumentCategory, normalize_document_category
@@ -113,16 +113,19 @@ def _guess_mime(url: str) -> str:
     return ""
 
 
-def _parse_iso_date(raw: str | None) -> str:
+def _parse_iso_date(raw: str | None, *, today: date | None = None) -> str:
     if not isinstance(raw, str):
         return "undated"
     prefix = raw.strip()[:10]
     if not _ISO_DATE_RE.match(prefix):
         return "undated"
     try:
-        return date.fromisoformat(prefix).isoformat()
+        parsed = date.fromisoformat(prefix)
     except ValueError:
         return "undated"
+    if today is not None and parsed > today + timedelta(days=2):
+        return "undated"
+    return parsed.isoformat()
 
 
 class EarningsWatchAdapter:
@@ -134,7 +137,7 @@ class EarningsWatchAdapter:
     async def discover(
         self, company: CompanyTarget, *, today: date | None = None
     ) -> list[FilingCandidate]:
-        del today
+        ref_date = today or date.today()
         candidates: list[FilingCandidate] = []
         seen_urls: set[str] = set()
         ir_asset_id_by_url: dict[str, str] = {}
@@ -169,12 +172,13 @@ class EarningsWatchAdapter:
             )
             category = normalize_document_category(hint.category or hint.role or "other")
             form_family = _CATEGORY_TO_FAMILY.get(category, FormFamily.RESULTS_RELEASE)
-            if hint.published_date:
-                fdate = _parse_iso_date(hint.published_date)
-            elif allow_first_seen_fallback:
-                fdate = _parse_iso_date(hint.first_seen)
-            else:
-                fdate = "undated"
+            fdate = (
+                _parse_iso_date(hint.published_date, today=ref_date)
+                if hint.published_date
+                else "undated"
+            )
+            if fdate == "undated" and allow_first_seen_fallback:
+                fdate = _parse_iso_date(hint.first_seen, today=ref_date)
             if category == DocumentCategory.AUDIO_REPLAY:
                 if is_direct_audio_url(safe_url):
                     form_type = "earnings_call_audio_replay"
