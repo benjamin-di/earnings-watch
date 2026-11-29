@@ -692,11 +692,12 @@ def test_connections_home_redirects_and_oidc_callback_lands_on_root(
 
     # OIDC callback redirects directly to canonical / home (no extra /connections/ hop)
     pending_sid = "P" * 43
-    auth.store.save(
+    pending_expires = time.time() + 300
+    auth.store.save_pending(
         pending_sid,
-        {
-            "pending_expires": time.time() + 300,
-        },
+        "xyz",
+        {"pending_expires": pending_expires},
+        expires=pending_expires,
     )
 
     async def _fake_authorize_access_token(request: object, **kwargs: object) -> dict[str, object]:
