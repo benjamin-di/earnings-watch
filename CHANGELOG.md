@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.24.0] - 2026-11-29
+
+### Added
+- Add `filings_outline`, `filings_statements` (annual and quarterly standardized US-GAAP/IFRS XBRL tables), and `filings_diff` (word-level YoY/QoQ section redline) MCP tools.
+- Unify virtual `#pN` chunking and pagination cursors (`next_locator`, `prev_locator`, `next_char_offset`, `total_sections`, `remaining_chars`) across `filings_read` and the Web UI.
+- Upgrade `earnings_company_brief` with pillar-grouped `latest_by_family` documents, cleaned `display_form_type`, `viewer_url`, and a standardized XBRL annual `financials` snapshot.
+- Upgrade `filings_facts` (`periods`, `forms`, per-concept `limit_per_company`) and `filings_search` (`form_families`, `language`, ticker resolution, transcript/financial_statements weights, enriched citations).
+
+### Fixed
+- Fix `latest_filing_date` returning `"undated"` when dated filings exist (`service.status`).
+- Fix ESEF revision parser regex (`[-/](\d+)$`) and add idempotent startup migrations for legacy HKEX HTML `form_type`, mislabeled ESEF language, and duplicate ESEF revision supersession chaining.
+- Add missing form families (`presentation`, `transcript`, `databook`, `webcast`, `circular`, `offering`) to Web UI filters, fix `.pptx`/`.xlsx` raw viewer downloads, fix `_api_company_facts` `limit=200` accession lookup truncation, and add 24h TTL skipping redundant SEC `companyfacts` re-downloads.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.23.0; SQLite schemas and existing configuration remain unchanged.
+
 ## [0.23.0] - 2026-11-29
 
 ### Added
