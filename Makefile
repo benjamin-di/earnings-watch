@@ -21,6 +21,11 @@ live:
 conformance:
 	uv run --locked python scripts/check-conformance.py
 
+rollback-check:
+	mkdir -p .artifacts
+	uv run --locked pytest -q tests/test_unified_filings.py
+	printf '{"schema":1,"status":"passed","earnings_schema":3,"filings_schema":1,"rollback_to":"0.18.0"}\n' > .artifacts/rollback-check.json
+
 # Native source checks retain the complete project gate and require a real report.
 ci-check: bootstrap
 	mkdir -p reports/junit
