@@ -14,6 +14,7 @@ __all__ = [
     "format_event_title",
     "present",
     "group_upcoming",
+    "group_upcoming_calendar",
     "format_utc_slot",
 ]
 
@@ -95,6 +96,37 @@ def group_upcoming(
         else:
             buckets["later"].append(event)
     return buckets
+
+
+def group_upcoming_calendar(
+    events: list[dict[str, Any]], *, today: date | None = None
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Bucket upcoming events into This week (0-7d), Next week (8-14d), then month buckets."""
+    ref = today or datetime.now(timezone.utc).date()
+    week1 = ref + timedelta(days=7)
+    week2 = ref + timedelta(days=14)
+    this_week: list[dict[str, Any]] = []
+    next_week: list[dict[str, Any]] = []
+    months: dict[tuple[int, int], tuple[str, list[dict[str, Any]]]] = {}
+    for event in events:
+        event_date = date.fromisoformat(event["date"])
+        if event_date <= week1:
+            this_week.append(event)
+        elif event_date <= week2:
+            next_week.append(event)
+        else:
+            ym = (event_date.year, event_date.month)
+            if ym not in months:
+                months[ym] = (event_date.strftime("%B %Y"), [])
+            months[ym][1].append(event)
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    if this_week:
+        groups.append(("This week", this_week))
+    if next_week:
+        groups.append(("Next week", next_week))
+    for ym in sorted(months):
+        groups.append(months[ym])
+    return groups
 
 
 def format_utc_slot(

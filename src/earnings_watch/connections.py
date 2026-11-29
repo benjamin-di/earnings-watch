@@ -38,7 +38,7 @@ from .ir_harvest import (
     write_cached_ir_asset,
 )
 from .model.urls import apex_domain, public_url
-from .presentation import format_event_summary, format_utc_slot, group_upcoming
+from .presentation import format_event_summary, format_utc_slot, group_upcoming_calendar
 from .render import _safe_url, render_email
 from .store import accounts
 from .store.database import Catalogue, LibraryReader, PersonalStore, integrity, people
@@ -50,6 +50,9 @@ MAX_NEWS_LINKS_BODY = 512 * 1024
 MAX_NEWS_LINKS_ITEMS = 200
 _VIEWS = frozenset({"upcoming", "companies", "digests", "calendar", "preview"})
 _FILTERS = frozenset({"all", "holdings", "watchlist", "earnings"})
+_SCOPES = frozenset({"all", "holdings", "watchlist"})
+_TYPES = frozenset({"all", "earnings", "other"})
+_DISPLAYS = frozenset({"agenda", "month"})
 _STATIC_ASSETS = {
     "app.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
@@ -503,18 +506,28 @@ def create_app(
 
     def _certainty_badge(event_row: dict) -> str:
         status = event_row.get("status", "")
-        cls = "badge ok" if status == "ir-confirmed" else "badge"
-        return f'<span class="{cls}">{html.escape(str(event_row.get("certainty") or ""))}</span>'
+        if status == "ir-confirmed":
+            return '<span class="status-chip ok">Confirmed</span>'
+        if status == "expected":
+            lead_title = ""
+            if event_row.get("typical_lead_days"):
+                days = int(event_row["typical_lead_days"])
+                lead_title = f' title="Usually confirms ~{days} days prior"'
+            return f'<span class="status-chip est"{lead_title}>Est.</span>'
+        if status == "secondary":
+            return '<span class="status-chip">Reported</span>'
+        return '<span class="status-chip">Past</span>'
 
-    def _render_event_card(
+    def _render_event_row(
         event_row: dict,
         changed: set[str],
         *,
         show_holdings: bool,
         filings_enabled: bool = False,
+        hidden: bool = False,
     ) -> str:
         doc_links = "".join(
-            '<a href="'
+            '<a class="event-doc-link" href="'
             + html.escape(safe_doc_url, quote=True)
             + '" rel="noreferrer">'
             + html.escape(d.get("title") or d["role"])
@@ -530,21 +543,27 @@ def create_app(
         company_name = event_row.get("company_name") or event_row["ticker"]
         ticker = event_row["ticker"]
         ticker_label = (
-            f' <span class="company-ticker">{html.escape(ticker)}</span>'
+            f'<span class="company-ticker">{html.escape(ticker)}</span>'
             if company_name != ticker
             else ""
         )
+        ev_type = str(event_row.get("type") or "").strip().lower()
+        ev_category = "earnings" if ev_type == "earnings" else "other"
         summary = format_event_summary(
-            str(event_row.get("period") or ""), str(event_row.get("type") or "")
+            str(event_row.get("period") or ""), ev_type, omit_iso_date=True
         ) or str(event_row.get("title") or "")
         why = [w for w in event_row.get("why_followed", []) if show_holdings or w != "holding"]
-        origin_badges = "".join(
-            f'<span class="pill">{html.escape("Holding" if w == "holding" else "Watchlist")}</span>'
-            for w in why
+        is_holding = "holding" in why
+        is_watchlist = "watchlist" in why
+        # Show Watchlist pill only as the exception when holdings are active.
+        origin_badge = (
+            '<span class="pill pill-subtle">Watchlist</span>'
+            if (show_holdings and is_watchlist and not is_holding)
+            else ""
         )
         safe_source_url = _safe_url(str(event_row.get("source_url") or ""))
         source_link = (
-            f'<a href="{html.escape(safe_source_url, quote=True)}" rel="noreferrer">Source</a>'
+            f'<a class="event-source-link" href="{html.escape(safe_source_url, quote=True)}" rel="noreferrer">Source &#8599;</a>'
             if safe_source_url
             else ""
         )
@@ -571,10 +590,6 @@ def create_app(
             if when_iso
             else f"<span>{html.escape(event_row['when'])}</span>"
         )
-        lead_hint = ""
-        if event_row.get("status") == "expected" and event_row.get("typical_lead_days"):
-            days = int(event_row["typical_lead_days"])
-            lead_hint = f'<span class="muted small">Usually confirms ~{days} days prior</span>'
         issuer_key = str(event_row.get("issuer_key") or "")
         if filings_enabled and issuer_key:
             company_href = html.escape(f"/filings?company={quote(issuer_key, safe='')}", quote=True)
@@ -584,23 +599,111 @@ def create_app(
             )
         else:
             company_inner = html.escape(company_name)
+        type_cls = "event-type-earnings" if ev_category == "earnings" else "event-type-other"
+        hidden_attr = " hidden" if hidden else ""
+        ev_date = html.escape(str(event_row.get("date") or ""), quote=True)
         return (
-            '<li class="event-card"><div class="event-main">'
-            '<div class="event-head">'
-            f'<span class="event-company">{company_inner}</span>{ticker_label}'
+            f'<li class="event-row {type_cls}" '
+            f'data-event-date="{ev_date}" '
+            f'data-holding="{str(is_holding).lower()}" '
+            f'data-watchlist="{str(is_watchlist).lower()}" '
+            f'data-event-type="{html.escape(ev_type, quote=True)}" '
+            f'data-event-category="{ev_category}" '
+            f'data-event-company="{html.escape(company_name, quote=True)}" '
+            f'data-event-ticker="{html.escape(ticker, quote=True)}" '
+            f'data-event-summary="{html.escape(summary, quote=True)}" '
+            f'data-event-status="{html.escape(str(event_row.get("status") or ""), quote=True)}"'
+            f"{hidden_attr}>"
+            f'<div class="event-when">{when_html}</div>'
+            '<div class="event-main">'
+            f'<span class="event-company">{company_inner}</span>'
+            f"{ticker_label}"
             f'<span class="event-summary">{html.escape(summary)}</span>'
             f"{changed_html}"
+            f"{origin_badge}"
             "</div>"
-            '<div class="event-meta">'
-            f"{when_html}"
+            '<div class="event-right">'
             f"{_certainty_badge(event_row)}"
-            f"{lead_hint}"
-            f"{origin_badges}"
-            "</div></div>"
-            '<div class="event-links">'
+            '<span class="event-links">'
             f"{source_link}"
             f"{doc_links}"
-            "</div></li>"
+            "</span></div></li>"
+        )
+
+    def _calendar_subscribe_parts(service, profile, *, is_windows: bool = False) -> dict[str, str]:
+        token = accounts.feed_token(settings.db, profile["person"], service.signing_key)
+        link = settings.public_url.rstrip("/") + "/calendar/" + token + ".ics"
+        is_https = link.startswith("https://")
+        has_webcal = is_https and not is_windows
+        buttons = []
+        if has_webcal:
+            webcal_link = "webcal://" + link.removeprefix("https://")
+            buttons.append(
+                f'<a class="button primary" href="{html.escape(webcal_link, quote=True)}">'
+                "Subscribe in calendar app</a>"
+            )
+        if is_https:
+            # Outlook on the web (work or school) opens "Subscribe from web" pre-filled.
+            outlook_link = "https://outlook.office.com/calendar/0/addfromweb?" + urlencode(
+                {"url": link, "name": "Earnings Watch"}, quote_via=quote
+            )
+            outlook_cls = "button secondary" if has_webcal else "button primary"
+            buttons.append(
+                f'<a class="{outlook_cls}" href="{html.escape(outlook_link, quote=True)}"'
+                ' target="_blank" rel="noopener noreferrer">Add to Outlook</a>'
+            )
+        actions_row = '<div class="actions-row">' + "".join(buttons) + "</div>" if buttons else ""
+        if is_https:
+            subscribe_hint = (
+                '<p class="muted small">Add to Outlook opens Outlook on the web for work or '
+                "school accounts with the link filled in; select <strong>Import</strong> to "
+                "finish.</p>"
+            )
+        elif is_windows:
+            subscribe_hint = (
+                '<div class="callout info">'
+                "In Outlook, copy the private link below and paste it into "
+                "<strong>Add calendar &rarr; Subscribe from web</strong>.</div>"
+            )
+        else:
+            subscribe_hint = ""
+        copy_cls = "button secondary btn-sm" if is_https else "button primary btn-sm"
+        return {
+            "link": link,
+            "actions_row": actions_row,
+            "subscribe_hint": subscribe_hint,
+            "copy_cls": copy_cls,
+        }
+
+    def _render_calendar_sync_popover(service, profile, *, is_windows: bool = False) -> str:
+        cal = _calendar_subscribe_parts(service, profile, is_windows=is_windows)
+        return (
+            '<div id="calendar-sync-popover" popover>'
+            '<div class="popover-head">'
+            "<h2>Subscribe to calendar (.ics)</h2>"
+            '<button type="button" class="button quiet btn-sm" popovertarget="calendar-sync-popover" '
+            'popovertargetaction="hide" aria-label="Close">Close</button>'
+            "</div>"
+            '<p class="muted small">Subscribe to a read-only calendar of your companies. '
+            "Calendar apps control refresh timing, which can take hours. Keep your private link secret.</p>"
+            f"{cal['actions_row']}"
+            f"{cal['subscribe_hint']}"
+            '<div class="copy-box">'
+            '<div class="eyebrow">Private calendar link</div>'
+            '<div class="copy-row">'
+            f'<code id="calendar-link">{html.escape(cal["link"], quote=True)}</code>'
+            f'<button type="button" class="{cal["copy_cls"]}" data-copy-code="calendar-link" data-copied="Link copied">Copy link</button>'
+            "</div></div>"
+            '<details class="calendar-reset-details">'
+            "<summary>Reset private link…</summary>"
+            '<p class="muted small">Existing calendar subscriptions using the current link will stop updating. '
+            "You will need to subscribe again with the new link.</p>"
+            '<div class="actions-row">'
+            '<form method="post" action="/connections/reset-feed">'
+            + form_fields(profile, view="upcoming")
+            + button("Reset link", cls="button danger-solid btn-sm")
+            + "</form></div></details>"
+            "</div>"
         )
 
     def _render_upcoming_tab(
@@ -609,8 +712,11 @@ def create_app(
         changed: set[str],
         *,
         show_holdings: bool,
-        filter_by: str,
+        scope_by: str,
+        type_by: str,
+        display_by: str,
         filings_enabled: bool = False,
+        is_windows: bool = False,
     ) -> str:
         try:
             local_today = datetime.now(ZoneInfo(profile["timezone"])).date()
@@ -619,56 +725,84 @@ def create_app(
         current = service.upcoming(days=90, include_holdings=show_holdings)
         recent_data = service.recent(days=14, include_holdings=show_holdings)
 
-        def _visible(ev: dict) -> bool:
+        def _base_visible(ev: dict) -> bool:
             why = ev.get("why_followed") or []
-            if not show_holdings and why == ["holding"]:
+            return not (not show_holdings and why == ["holding"])
+
+        def _matches_filters(ev: dict) -> bool:
+            if not _base_visible(ev):
                 return False
-            if filter_by == "holdings":
-                return show_holdings and "holding" in why
-            if filter_by == "watchlist":
-                return "watchlist" in why
-            if filter_by == "earnings":
-                return ev.get("type") == "earnings"
+            why = ev.get("why_followed") or []
+            if scope_by == "holdings" and not (show_holdings and "holding" in why):
+                return False
+            if scope_by == "watchlist" and "watchlist" not in why:
+                return False
+            ev_type = str(ev.get("type") or "").strip().lower()
+            if type_by == "earnings" and ev_type != "earnings":
+                return False
+            if type_by == "other" and ev_type == "earnings":
+                return False
             return True
 
-        upcoming_events = [e for e in current["events"] if _visible(e)]
-        recent_events = [e for e in recent_data["events"] if _visible(e)]
+        base_upcoming = [e for e in current["events"] if _base_visible(e)]
+        base_recent = [e for e in recent_data["events"] if _base_visible(e)]
+        visible_upcoming = [e for e in base_upcoming if _matches_filters(e)]
+        visible_recent = [e for e in base_recent if _matches_filters(e)]
         visible_changed = changed & (
-            {e["id"] for e in upcoming_events} | {e["id"] for e in recent_events}
+            {e["id"] for e in visible_upcoming} | {e["id"] for e in visible_recent}
         )
-        grouped = group_upcoming(upcoming_events, today=local_today)
+        grouped = group_upcoming_calendar(base_upcoming, today=local_today)
 
         parts: list[str] = []
         note = current.get("coverage_note", "")
         if note:
             parts.append('<p class="callout info" role="status">' + html.escape(note) + "</p>")
 
-        def _base_visible(ev: dict) -> bool:
-            why = ev.get("why_followed") or []
-            return not (not show_holdings and why == ["holding"])
+        def _filter_href(*, scope: str, ev_type: str, display: str = display_by) -> str:
+            q: list[tuple[str, str]] = [("view", "upcoming")]
+            if scope != "all":
+                q.append(("scope", scope))
+            if ev_type != "all":
+                q.append(("type", ev_type))
+            if display != "agenda":
+                q.append(("display", display))
+            return "/?" + urlencode(q)
 
-        base_upcoming = [e for e in current["events"] if _base_visible(e)]
-        counts = {
+        scope_counts = {
             "all": len(base_upcoming),
             "holdings": sum(1 for e in base_upcoming if "holding" in (e.get("why_followed") or [])),
             "watchlist": sum(
                 1 for e in base_upcoming if "watchlist" in (e.get("why_followed") or [])
             ),
-            "earnings": sum(1 for e in base_upcoming if e.get("type") == "earnings"),
         }
-
-        pills = [("all", "All")]
+        scope_defs: list[tuple[str, str]] = [("all", "All")]
         if show_holdings:
-            pills.append(("holdings", "Holdings"))
-        pills.extend([("watchlist", "Watchlist"), ("earnings", "Earnings")])
-        pill_html = "".join(
-            '<a class="filter-pill" href="/?view=upcoming'
-            + (f"&filter={key}" if key != "all" else "")
-            + '"'
-            + (' aria-current="true"' if key == filter_by else "")
-            + f">{html.escape(label)} ({counts[key]})</a>"
-            for key, label in pills
+            scope_defs.append(("holdings", "Holdings"))
+        scope_defs.append(("watchlist", "Watchlist"))
+        scope_pills = "".join(
+            f'<a class="filter-pill" href="{html.escape(_filter_href(scope=key, ev_type=type_by), quote=True)}"'
+            f' data-filter-scope="{key}"'
+            + (' aria-current="true"' if key == scope_by else "")
+            + f">{html.escape(label)} ({scope_counts[key]})</a>"
+            for key, label in scope_defs
         )
+
+        type_defs = [("all", "All types"), ("earnings", "Earnings"), ("other", "Other")]
+        type_pills = "".join(
+            f'<a class="filter-pill" href="{html.escape(_filter_href(scope=scope_by, ev_type=key), quote=True)}"'
+            f' data-filter-type="{key}"'
+            + (' aria-current="true"' if key == type_by else "")
+            + f">{html.escape(label)}</a>"
+            for key, label in type_defs
+        )
+
+        view_toggle = (
+            '<div class="seg-control" role="group" aria-label="Calendar display">'
+            f'<button type="button" class="seg-btn" data-display-mode="agenda" aria-pressed="{str(display_by == "agenda").lower()}">Agenda</button>'
+            f'<button type="button" class="seg-btn" data-display-mode="month" aria-pressed="{str(display_by == "month").lower()}">Month</button>'
+            "</div>"
+        )
+
         header_actions = ""
         if visible_changed:
             header_actions = (
@@ -677,12 +811,22 @@ def create_app(
                 + button("Mark changes seen", cls="button secondary btn-sm")
                 + "</form>"
             )
+
         parts.append(
-            f'<div class="filter-pills" role="navigation" aria-label="Filter events">{pill_html}{header_actions}</div>'
+            '<div class="cal-controls" data-cal-controls '
+            f'data-active-scope="{html.escape(scope_by, quote=True)}" '
+            f'data-active-type="{html.escape(type_by, quote=True)}" '
+            f'data-active-display="{html.escape(display_by, quote=True)}">'
+            '<div class="cal-filter-groups">'
+            f'<div class="filter-pills" role="navigation" aria-label="Scope">{scope_pills}</div>'
+            f'<div class="filter-pills" role="navigation" aria-label="Event type">{type_pills}</div>'
+            "</div>"
+            f'<div class="cal-controls-right">{header_actions}{view_toggle}</div>'
+            "</div>"
         )
         if settings.digests_tab:
             parts.append(
-                f'<p class="muted small">Next 90 days · {html.escape(profile["timezone"])} · '
+                f'<p class="muted small cal-meta">Next 90 days · {html.escape(profile["timezone"])} · '
                 '<a href="/?view=digests">Change timezone</a></p>'
             )
         else:
@@ -693,54 +837,67 @@ def create_app(
                 else ""
             )
             parts.append(
-                '<p class="muted small">Next 90 days · '
+                '<p class="muted small cal-meta">Next 90 days · '
                 f"<span data-local-tz>{html.escape(profile['timezone'])}</span>"
                 f"{ext_link}</p>"
             )
 
-        group_defs = [
-            ("this_week", "This week"),
-            ("next_week", "Next week"),
-            ("later", "Later"),
-        ]
-        any_upcoming = False
-        for bucket_key, bucket_label in group_defs:
-            bucket = grouped[bucket_key]
-            if not bucket:
-                continue
-            any_upcoming = True
-            cards = "".join(
-                _render_event_card(
-                    e, visible_changed, show_holdings=show_holdings, filings_enabled=filings_enabled
+        agenda_sections: list[str] = []
+        for bucket_label, bucket in grouped:
+            visible_in_bucket = sum(1 for e in bucket if _matches_filters(e))
+            rows_html = "".join(
+                _render_event_row(
+                    e,
+                    visible_changed,
+                    show_holdings=show_holdings,
+                    filings_enabled=filings_enabled,
+                    hidden=not _matches_filters(e),
                 )
                 for e in bucket
             )
-            parts.append(
-                f'<section><h2 class="group-title">{bucket_label} ({len(bucket)})</h2>'
-                f'<ul class="event-list">{cards}</ul></section>'
-            )
-        if not any_upcoming:
-            parts.append(
-                '<section class="empty"><p>No upcoming events match this view.</p>'
-                '<p><a class="button primary" href="/?view=companies">Add a company</a></p></section>'
+            group_hidden = " hidden" if visible_in_bucket == 0 else ""
+            agenda_sections.append(
+                f'<section class="cal-group" data-cal-group{group_hidden}>'
+                f'<h2 class="group-title">{html.escape(bucket_label)} '
+                f'<span class="group-count">({visible_in_bucket})</span></h2>'
+                f'<ul class="event-list">{rows_html}</ul></section>'
             )
 
-        if recent_events:
+        empty_hidden = " hidden" if visible_upcoming else ""
+        agenda_hidden = " hidden" if display_by == "month" else ""
+        month_hidden = " hidden" if display_by != "month" else ""
+        parts.append(
+            f'<div id="calendar-agenda-view" data-today="{local_today.isoformat()}"{agenda_hidden}>'
+            + "".join(agenda_sections)
+            + f'<section id="calendar-filter-empty" class="empty"{empty_hidden}>'
+            "<p>No upcoming events match this view.</p>"
+            '<p><a class="button primary" href="/?view=companies">Add a company</a></p>'
+            "</section>"
+            "</div>"
+            f'<section id="calendar-month-view" class="month-view" aria-label="Month calendar"{month_hidden}></section>'
+        )
+
+        if base_recent:
             recent_cards = "".join(
-                _render_event_card(
-                    e, visible_changed, show_holdings=show_holdings, filings_enabled=filings_enabled
+                _render_event_row(
+                    e,
+                    visible_changed,
+                    show_holdings=show_holdings,
+                    filings_enabled=filings_enabled,
+                    hidden=not _matches_filters(e),
                 )
-                for e in recent_events
+                for e in base_recent
             )
             parts.append(
-                f'<details class="section-details"><summary>Recent releases (14 days) · {len(recent_events)}</summary>'
-                f'<ul class="event-list">{recent_cards}</ul></details>'
+                f'<details class="section-details"><summary>Recent releases (14 days) · <span id="recent-count">{len(visible_recent)}</span></summary>'
+                f'<ul class="event-list" id="recent-event-list">{recent_cards}</ul></details>'
             )
         else:
             parts.append(
                 '<details class="section-details"><summary>Recent releases (14 days) · 0</summary>'
                 '<p class="muted small">No releases in the last 14 days.</p></details>'
             )
+        parts.append(_render_calendar_sync_popover(service, profile, is_windows=is_windows))
         return "".join(parts)
 
     def _render_companies_tab(
@@ -762,40 +919,6 @@ def create_app(
             for item in service.status().get("coverage_info", [])
             if item.get("source_key")
         }
-        _asset_rank = {
-            "transcript": 0,
-            "presentation": 1,
-            "webcast_page": 2,
-            "audio_replay": 2,
-            "databook": 3,
-        }
-        _asset_label = {
-            "transcript": "Transcript",
-            "presentation": "Deck",
-            "webcast_page": "Webcast",
-            "audio_replay": "Audio",
-            "databook": "Databook",
-        }
-        ir_assets_by_source: dict[str, list[dict]] = {}
-        for asset in LibraryReader(settings.db).ir_assets():
-            skey = str(asset.get("source_key") or "")
-            cat = str(asset.get("category") or "")
-            if skey and cat in _asset_rank:
-                ir_assets_by_source.setdefault(skey, []).append(asset)
-        for skey, items in ir_assets_by_source.items():
-            items.sort(
-                key=lambda a: (
-                    _asset_rank.get(str(a.get("category") or ""), 9),
-                    str(a.get("published_date") or a.get("first_seen") or ""),
-                ),
-                reverse=False,
-            )
-            # Keep newest within each category rank: sort date desc, then rank asc.
-            items.sort(
-                key=lambda a: str(a.get("published_date") or a.get("first_seen") or ""),
-                reverse=True,
-            )
-            items.sort(key=lambda a: _asset_rank.get(str(a.get("category") or ""), 9))
 
         options = "".join(
             '<option value="'
@@ -909,7 +1032,7 @@ def create_app(
             cal_label = (
                 "Unmute all exchanges"
                 if (is_cal_muted and every and not exact)
-                else ("Calendar: Off" if is_cal_muted else "Calendar: On")
+                else ("Alerts: Off" if is_cal_muted else "Alerts: On")
             )
             cal_cls = (
                 "button toggle-btn toggle-off" if is_cal_muted else "button toggle-btn toggle-on"
@@ -975,7 +1098,9 @@ def create_app(
             )
             if ev:
                 ev_summary = (
-                    format_event_summary(str(ev.get("period") or ""), str(ev.get("type") or ""))
+                    format_event_summary(
+                        str(ev.get("period") or ""), str(ev.get("type") or ""), omit_iso_date=True
+                    )
                     or ev["period"]
                 )
                 sub_text = f"Next: {ev['when']} · {ev_summary}"
@@ -995,28 +1120,6 @@ def create_app(
                 sub_text = "Awaiting first scheduled event"
             else:
                 sub_text = "No upcoming events in the next 90 days"
-
-            asset_links_html = ""
-            if item.get("source_key"):
-                source_assets = ir_assets_by_source.get(str(item["source_key"]), [])
-                rendered_assets: list[str] = []
-                for asset in source_assets[:4]:
-                    safe_asset_url = _safe_url(str(asset.get("url") or ""))
-                    if not safe_asset_url:
-                        continue
-                    cat = str(asset.get("category") or "")
-                    badge_txt = _asset_label.get(cat, cat.title())
-                    title_txt = str(asset.get("title") or badge_txt)[:60]
-                    rendered_assets.append(
-                        f'<a class="pill" href="{html.escape(safe_asset_url, quote=True)}" '
-                        f'rel="noreferrer" title="{html.escape(title_txt, quote=True)}">'
-                        f"{html.escape(badge_txt)}: {html.escape(title_txt[:36])}</a>"
-                    )
-                if rendered_assets:
-                    asset_links_html = (
-                        '<div class="company-assets" data-ir-assets>'
-                        f"{''.join(rendered_assets)}</div>"
-                    )
 
             ticker_mic = f"{ticker} · {exchange}" if exchange else ticker
             search_blob = f"{name} {ticker} {exchange}".strip()
@@ -1049,7 +1152,6 @@ def create_app(
                 f"{''.join(badges)}"
                 "</div>"
                 f'<p class="company-sub">{html.escape(sub_text)}</p>'
-                f"{asset_links_html}"
                 "</div>"
                 f'<div class="company-controls">{cal_form}{news_form}{remove_form}</div>'
                 "</div>"
@@ -1307,54 +1409,18 @@ def create_app(
         )
 
     def _render_calendar_tab(service, profile, *, is_windows: bool = False) -> str:
-        token = accounts.feed_token(settings.db, profile["person"], service.signing_key)
-        link = settings.public_url.rstrip("/") + "/calendar/" + token + ".ics"
-        is_https = link.startswith("https://")
-        has_webcal = is_https and not is_windows
-        buttons = []
-        if has_webcal:
-            webcal_link = "webcal://" + link.removeprefix("https://")
-            buttons.append(
-                f'<a class="button primary" href="{html.escape(webcal_link, quote=True)}">'
-                "Subscribe in calendar app</a>"
-            )
-        if is_https:
-            # Outlook on the web (work or school) opens "Subscribe from web" pre-filled.
-            outlook_link = "https://outlook.office.com/calendar/0/addfromweb?" + urlencode(
-                {"url": link, "name": "Earnings Watch"}, quote_via=quote
-            )
-            outlook_cls = "button secondary" if has_webcal else "button primary"
-            buttons.append(
-                f'<a class="{outlook_cls}" href="{html.escape(outlook_link, quote=True)}"'
-                ' target="_blank" rel="noopener noreferrer">Add to Outlook</a>'
-            )
-        actions_row = '<div class="actions-row">' + "".join(buttons) + "</div>" if buttons else ""
-        if is_https:
-            subscribe_hint = (
-                '<p class="muted small">Add to Outlook opens Outlook on the web for work or '
-                "school accounts with the link filled in; select <strong>Import</strong> to "
-                "finish.</p>"
-            )
-        elif is_windows:
-            subscribe_hint = (
-                '<div class="callout info">'
-                "In Outlook, copy the private link below and paste it into "
-                "<strong>Add calendar &rarr; Subscribe from web</strong>.</div>"
-            )
-        else:
-            subscribe_hint = ""
-        copy_cls = "button secondary btn-sm" if is_https else "button primary btn-sm"
+        cal = _calendar_subscribe_parts(service, profile, is_windows=is_windows)
         return (
             '<article class="panel">'
             "<h2>Calendar subscription</h2>"
             '<p class="muted">Subscribe to a read-only calendar of your companies. Calendar apps control refresh timing, which can take hours. Your private link grants access to these events; keep it private.</p>'
-            f"{actions_row}"
-            f"{subscribe_hint}"
+            f"{cal['actions_row']}"
+            f"{cal['subscribe_hint']}"
             '<div class="copy-box">'
             '<div class="eyebrow">Private calendar link</div>'
             '<div class="copy-row">'
-            f'<code id="calendar-link">{html.escape(link, quote=True)}</code>'
-            f'<button type="button" class="{copy_cls}" data-copy-code="calendar-link" data-copied="Link copied">Copy link</button>'
+            f'<code id="calendar-link">{html.escape(cal["link"], quote=True)}</code>'
+            f'<button type="button" class="{cal["copy_cls"]}" data-copy-code="calendar-link" data-copied="Link copied">Copy link</button>'
             "</div></div>"
             '<div class="calendar-manage">'
             '<button type="button" class="button danger-link btn-sm" popovertarget="reset-feed-popover">Reset private link…</button>'
@@ -1408,11 +1474,22 @@ def create_app(
             filter_by = request.query_params.get("filter", "all")
             if filter_by not in _FILTERS:
                 filter_by = "all"
+            scope_by = request.query_params.get("scope", "")
+            if scope_by not in _SCOPES:
+                scope_by = filter_by if filter_by in {"holdings", "watchlist"} else "all"
+            if scope_by == "holdings" and not show_holdings:
+                scope_by = "all"
+            type_by = request.query_params.get("type", "")
+            if type_by not in _TYPES:
+                type_by = "earnings" if filter_by == "earnings" else "all"
+            display_by = request.query_params.get("display", "agenda")
+            if display_by not in _DISPLAYS:
+                display_by = "agenda"
 
             titles = {
-                "upcoming": ("Upcoming", "Dates and documents for the companies you follow."),
+                "upcoming": ("Calendar", "Dates and documents for the companies you follow."),
                 "companies": (
-                    "Companies",
+                    "Holdings & Watchlist",
                     "Manage your holdings, watchlist, and alert toggles.",
                 ),
                 "digests": (
@@ -1431,14 +1508,23 @@ def create_app(
             page_title, page_intro = titles[view]
 
             filings_enabled = bool(native._filings_service is not None)
+            is_windows = _is_windows_client(request.headers)
+            header_action = ""
             if view == "upcoming":
+                header_action = (
+                    '<button type="button" class="button secondary btn-sm" '
+                    'popovertarget="calendar-sync-popover">Subscribe (.ics)</button>'
+                )
                 tab_body = _render_upcoming_tab(
                     service,
                     profile,
                     changed,
                     show_holdings=show_holdings,
-                    filter_by=filter_by,
+                    scope_by=scope_by,
+                    type_by=type_by,
+                    display_by=display_by,
                     filings_enabled=filings_enabled,
+                    is_windows=is_windows,
                 )
             elif view == "companies":
                 tab_body = _render_companies_tab(
@@ -1456,9 +1542,7 @@ def create_app(
             elif view == "preview":
                 tab_body = _render_preview_tab(service, profile, show_holdings=show_holdings)
             else:
-                tab_body = _render_calendar_tab(
-                    service, profile, is_windows=_is_windows_client(request.headers)
-                )
+                tab_body = _render_calendar_tab(service, profile, is_windows=is_windows)
 
             nav_view = "digests" if view == "preview" else view
             account_label = info.get("displayName") or info.get("email") or ""
@@ -1472,6 +1556,7 @@ def create_app(
                     page_title,
                     tab_body,
                     intro=page_intro,
+                    header_action=header_action,
                     active_view=nav_view,
                     account_label=account_label,
                     show_digests_tab=settings.digests_tab,
@@ -1633,11 +1718,11 @@ def create_app(
                         "muted": is_muting,
                         "next_action": "unmute" if is_muting else "mute",
                         "next_exchange": exchange,
-                        "next_label": "Calendar: Off" if is_muting else "Calendar: On",
+                        "next_label": "Alerts: Off" if is_muting else "Alerts: On",
                         "message": (
-                            f"Muted calendar alerts for {ticker}."
+                            f"Muted alerts for {ticker}."
                             if is_muting
-                            else f"Enabled calendar alerts for {ticker}."
+                            else f"Enabled alerts for {ticker}."
                         ),
                     }
             elif action in ("news-mute", "news-unmute"):
@@ -2383,6 +2468,116 @@ def create_app(
                 )
             return JSONResponse(article, status_code=200, headers=API_SECURITY_HEADERS)
 
+        async def api_unified_companies(request):
+            subject, include_holdings, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            from filings_library.targets_client import HubUnavailableError
+
+            try:
+                status_payload = await filings_svc.status(subject)
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+
+            def _enrich() -> dict:
+                follows = PersonalStore(settings.db, subject).follows()
+                if not include_holdings:
+                    follows = [r for r in follows if not r["origin"].startswith("holdings:")]
+                flags_by_key: dict[str, dict] = {}
+                for row in follows:
+                    sk = str(row.get("source_key") or "").strip()
+                    if not sk:
+                        continue
+                    entry = flags_by_key.setdefault(
+                        sk,
+                        {
+                            "is_holding": False,
+                            "is_watchlist": False,
+                            "ticker": str(row.get("ticker") or ""),
+                            "exchange": str(row.get("exchange") or ""),
+                            "name": str(row.get("company_name") or row.get("ticker") or sk),
+                        },
+                    )
+                    if row["origin"].startswith("holdings:"):
+                        entry["is_holding"] = True
+                    else:
+                        entry["is_watchlist"] = True
+                    if row.get("company_name") and entry["name"] in {entry["ticker"], sk}:
+                        entry["name"] = str(row["company_name"])
+
+                sources_by_key = {s.key: s for s in LibraryReader(settings.db).sources()}
+                svc = open_service(settings, subject, include_holdings=include_holdings)
+                upcoming_events = svc.upcoming(days=90, include_holdings=include_holdings)["events"]
+                next_event_by_key: dict[str, dict] = {}
+                for ev in upcoming_events:
+                    ik = str(ev.get("issuer_key") or "")
+                    if ik and ik not in next_event_by_key:
+                        ev_summary = format_event_summary(
+                            str(ev.get("period") or ""),
+                            str(ev.get("type") or ""),
+                            omit_iso_date=True,
+                        ) or str(ev.get("title") or "")
+                        next_event_by_key[ik] = {
+                            "date": ev.get("date"),
+                            "summary": ev_summary,
+                            "status": ev.get("status"),
+                            "when": ev.get("when"),
+                            "type": ev.get("type"),
+                        }
+
+                companies_by_key: dict[str, dict] = {}
+                for comp in status_payload.get("companies", []):
+                    sk = str(comp.get("source_key") or "")
+                    if not sk:
+                        continue
+                    flags = flags_by_key.get(sk) or {}
+                    enriched = dict(comp)
+                    enriched["is_holding"] = bool(flags.get("is_holding", False))
+                    enriched["is_watchlist"] = bool(flags.get("is_watchlist", False))
+                    enriched["next_event"] = next_event_by_key.get(sk)
+                    companies_by_key[sk] = enriched
+
+                for sk, flags in flags_by_key.items():
+                    if sk in companies_by_key:
+                        continue
+                    src = sources_by_key.get(sk)
+                    companies_by_key[sk] = {
+                        "source_key": sk,
+                        "ticker": src.ticker if src is not None else flags["ticker"],
+                        "exchange": (src.exchange or "") if src is not None else flags["exchange"],
+                        "name": src.name if src is not None else flags["name"],
+                        "document_count": 0,
+                        "counts_by_form_family": {},
+                        "has_company_facts": False,
+                        "adapters": [],
+                        "latest_filing_date": None,
+                        "is_holding": bool(flags["is_holding"]),
+                        "is_watchlist": bool(flags["is_watchlist"]),
+                        "next_event": next_event_by_key.get(sk),
+                    }
+
+                merged = sorted(
+                    companies_by_key.values(),
+                    key=lambda c: str(c.get("name") or c.get("source_key") or "").lower(),
+                )
+                return {
+                    **status_payload,
+                    "companies": merged,
+                    "company_count": len(merged),
+                    "covered_companies": sum(
+                        1 for c in merged if int(c.get("document_count") or 0) > 0
+                    ),
+                }
+
+            enriched_payload = await asyncio.to_thread(_enrich)
+            return JSONResponse(enriched_payload, status_code=200, headers=API_SECURITY_HEADERS)
+
         async def _web_admission_check(request):
             _, _, err = await _resolve_web_subject(request)
             return err
@@ -2392,16 +2587,16 @@ def create_app(
             brand_subtitle="Connections",
             brand_href="/",
             spa_base="/filings",
-            page_title="Filings · Earnings Watch",
+            page_title="Companies · Earnings Watch",
             nav_links=(
-                ("/?view=upcoming", "Upcoming", False),
-                ("/filings", "Filings", True),
-                ("/?view=companies", "Watchlist", False),
+                ("/?view=upcoming", "Calendar", False),
+                ("/filings", "Companies", True),
+                ("/?view=companies", "Portfolio", False),
                 *((("/?view=digests", "Digests & alerts", False),) if settings.digests_tab else ()),
-                ("/?view=calendar", "Calendar", False),
             ),
         )
         routes += [
+            Route("/api/companies", api_unified_companies, methods=["GET"]),
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
             Route("/api/news-article", api_news_article, methods=["GET"]),

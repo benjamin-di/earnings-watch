@@ -218,6 +218,7 @@ def hub_page(
     body: str,
     *,
     intro: str = "",
+    header_action: str = "",
     active_view: str = "upcoming",
     account_label: str = "",
     show_nav: bool = True,
@@ -230,15 +231,14 @@ def hub_page(
     asset_v = html.escape(f"{BUILD.version}-{BUILD.short_revision}", quote=True)
     effective_suite = suite if show_nav else None
     nav_items: list[tuple[str, str, bool]] = [
-        ("/?view=upcoming", "Upcoming", active_view == "upcoming"),
-        *(("/filings", "Filings", False) for _ in (1,) if show_filings_tab),
-        ("/?view=companies", "Watchlist", active_view == "companies"),
+        ("/?view=upcoming", "Calendar", active_view == "upcoming"),
+        *(("/filings", "Companies", False) for _ in (1,) if show_filings_tab),
+        ("/?view=companies", "Portfolio", active_view == "companies"),
         *(
             ("/?view=digests", "Digests & alerts", active_view == "digests")
             for _ in (1,)
             if show_digests_tab
         ),
-        ("/?view=calendar", "Calendar", active_view == "calendar"),
     ]
     nav_links = "".join(
         f'<a href="{href}"'
@@ -251,6 +251,17 @@ def hub_page(
     )
     eyebrow_html = "" if effective_suite else '<div class="eyebrow">Earnings Watch</div>'
     intro_html = f'<p class="intro">{html.escape(intro)}</p>' if intro else ""
+    if header_action:
+        page_top_html = (
+            '<div class="page-top page-top-row">'
+            f'<div class="page-top-main">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
+            f'<div class="page-top-actions">{header_action}</div>'
+            "</div>"
+        )
+    else:
+        page_top_html = (
+            f'<div class="page-top">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
+        )
     endpoint_html = _endpoint(effective_suite)
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -264,7 +275,7 @@ def hub_page(
         f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite, nav_html=nav_html, show_search=show_filings_tab)}"
         '<div class="app-shell">'
         '<main id="main" tabindex="-1">'
-        f'<div class="page-top">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
+        f"{page_top_html}"
         '<div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>'
         f"{render_coverage_warnings(coverage_warnings)}"
         f"{body}"

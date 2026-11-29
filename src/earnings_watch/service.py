@@ -571,21 +571,30 @@ class PersonService:
                 row["why_followed"] = [w for w in row.get("why_followed", []) if w != "holding"]
 
         def _compact(ev: dict[str, Any]) -> dict[str, Any]:
-            return {
+            item = {
                 k: ev[k]
                 for k in (
                     "id",
                     "type",
                     "period",
                     "date",
-                    "time",
-                    "timezone",
-                    "timing_bucket",
+                    "summary",
+                    "when",
+                    "certainty",
                     "status",
-                    "evidence_url",
+                    "release_time",
+                    "release_tz",
+                    "time_hint",
+                    "date_precision",
+                    "source_url",
+                    "documents",
                 )
                 if k in ev
             }
+            item["time"] = ev.get("release_time")
+            item["timezone"] = ev.get("release_tz")
+            item["evidence_url"] = ev.get("source_url")
+            return item
 
         upcoming = [_compact(e) for e in issuer_events if str(e.get("date") or "") >= today][:10]
         recent_past = sorted(

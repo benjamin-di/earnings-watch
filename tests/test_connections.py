@@ -88,9 +88,11 @@ async def test_page_two_people_admission_and_feed_rotation(seeded):
             assert redir.headers["location"] == expected
             assert redir.headers["cache-control"] == "no-store"
         assert all(
-            label in page.text
-            for label in ("Upcoming", "Watchlist", "Digests &amp; alerts", "Calendar")
+            label in page.text for label in ("Calendar", "Portfolio", "Digests &amp; alerts")
         )
+        assert 'href="/?view=calendar"' not in page.text
+        assert 'popovertarget="calendar-sync-popover"' in page.text
+        assert 'id="calendar-sync-popover" popover' in page.text
         digests_page = await client.get("/?view=digests")
         assert digests_page.status_code == 200
         assert "alice@example.com" in digests_page.text
@@ -545,13 +547,17 @@ async def test_hub_ui_deduplication_mark_seen_json_revisions_and_static_assets(s
         third = await client.get("/?view=upcoming")
         assert 'data-badge="changed"' not in third.text
 
-        # 3. Companies tab merges overlapping Holding + Watchlist into a single company-row
-        # with formatted next-event summary (not raw slug).
+        # 3. Portfolio tab merges overlapping Holding + Watchlist into a single company-row
+        # with formatted next-event summary (not raw slug) and Alerts: On/Off toggle.
         companies = await client.get("/?view=companies")
         assert companies.status_code == 200
+        assert "<h1>Holdings &amp; Watchlist</h1>" in companies.text
         assert companies.text.count('class="company-row"') == 1
         assert "· 2027 Dividend</p>" in companies.text
         assert "2027-dividend" not in companies.text
+        assert "Alerts: On" in companies.text
+        assert "Calendar: On" not in companies.text
+        assert "data-ir-assets" not in companies.text
         assert 'id="company-search"' in companies.text
         assert 'id="company-filter"' in companies.text
 
@@ -564,6 +570,7 @@ async def test_hub_ui_deduplication_mark_seen_json_revisions_and_static_assets(s
         assert r1.status_code == 200
         d1 = r1.json()
         assert d1["ok"] is True and d1["muted"] is True and d1["revision"] == rev + 1
+        assert d1["next_label"] == "Alerts: Off"
 
         r2 = await client.post(
             "/connections/news-mute",
@@ -649,3 +656,100 @@ async def test_hub_ui_deduplication_mark_seen_json_revisions_and_static_assets(s
         assert prof_after["settings"]["news_digest"] is True
         assert prof_after["settings"]["news_cadence"] == "slot_a"
         assert prof_after["settings"]["news_scope"] == "holdings"
+
+
+async def test_calendar_compact_rows_omit_iso_date_and_month_buckets(seeded):
+    from datetime import date, timedelta
+
+    from conftest import event
+    from earnings_watch.presentation import group_upcoming_calendar
+    from earnings_watch.store.database import sync_holdings
+    from earnings_watch.ui import HUB_CSP
+
+    today = date(2026, 11, 29)
+    buckets = group_upcoming_calendar(
+        [
+            {"id": "e1", "date": "2026-12-01"},
+            {"id": "e2", "date": "2026-12-10"},
+            {"id": "e3", "date": "2026-12-20"},
+            {"id": "e4", "date": "2027-01-15"},
+            {"id": "e5", "date": "2027-02-04"},
+        ],
+        today=today,
+    )
+    assert [(label, [e["id"] for e in evs]) for label, evs in buckets] == [
+        ("This week", ["e1"]),
+        ("Next week", ["e2"]),
+        ("December 2026", ["e3"]),
+        ("January 2027", ["e4"]),
+        ("February 2027", ["e5"]),
+    ]
+
+    now_today = datetime.now(timezone.utc).date()
+    conf_day = now_today + timedelta(days=3)
+    later_day = now_today + timedelta(days=45)
+    cat = Catalogue(seeded.db)
+    cat.put_source(source(key="beta", ticker="BETA", exchange="XNAS"))
+    cat.commit_issuer(
+        "alpha",
+        [
+            event(
+                "alpha",
+                "ALPHA",
+                id=f"conference:alpha:{conf_day.isoformat()}",
+                type="conference",
+                period=conf_day.isoformat(),
+                date=conf_day,
+                status="ir-confirmed",
+            )
+        ],
+        run_id="conf-1",
+    )
+    cat.commit_issuer(
+        "beta",
+        [
+            event(
+                "beta",
+                "BETA",
+                id="earnings:beta:2027Q1",
+                type="earnings",
+                period="2027Q1",
+                date=later_day,
+                status="expected",
+            )
+        ],
+        run_id="earn-1",
+    )
+    sync_holdings(seeded.db, "alice", "portfolio", [{"ticker": "ALPHA", "exchange": "XNAS"}])
+    PersonalStore(seeded.db, "alice").watch("BETA", "XNAS")
+
+    auth = browser(seeded)
+    app = create_app(seeded, auth=auth, directory=Directory())
+    async with (
+        app.earnings_app.router.lifespan_context(app.earnings_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://localhost",
+            cookies={auth.cookie: "a" * 43},
+        ) as client,
+    ):
+        resp = await client.get("/?view=upcoming")
+        assert resp.status_code == 200
+        assert resp.headers["content-security-policy"] == HUB_CSP
+        body = resp.text
+        assert "<h1>Calendar</h1>" in body
+        assert '<span class="event-summary">Conference</span>' in body
+        assert f"{conf_day.isoformat()} Conference" not in body
+        assert "Confirmed by the issuer" not in body
+        assert '<span class="status-chip ok">Confirmed</span>' in body
+        assert '<span class="status-chip est"' in body
+        assert ">Est.</span>" in body
+        assert later_day.strftime("%B %Y") in body
+        assert 'data-event-type="conference"' in body
+        assert 'data-event-type="earnings"' in body
+        assert 'data-display-mode="agenda"' in body
+        assert 'data-display-mode="month"' in body
+        assert 'id="calendar-month-view"' in body
+        # Watchlist pill shown as exception on BETA, Holding not stamped on ALPHA.
+        assert '<span class="pill pill-subtle">Watchlist</span>' in body
+        assert ">Holding</span>" not in body

@@ -512,10 +512,11 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
             body = spa.text
             assert 'data-spa-base="/filings"' in body
             assert "Earnings Watch" in body
-            assert "Upcoming" in body
-            assert "Filings" in body
-            assert "Watchlist" in body
-            assert "Calendar" in body
+            assert "<title>Companies · Earnings Watch</title>" in body
+            assert ">Calendar</a>" in body
+            assert ">Companies</a>" in body
+            assert ">Portfolio</a>" in body
+            assert 'href="/?view=calendar"' not in body
             assert 'data-view="reader"' not in body
             assert ">Reader<" not in body
             # Zero inline <script> blocks (every <script> tag must carry a src attribute and empty body).
@@ -531,7 +532,7 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
         assert me.json()["spa_base"] == "/filings"
         assert me.json()["embedded"] is True
 
-        # 3. SSR Upcoming tab: nav order, Watchlist label, cross-link, and HUB_CSP
+        # 3. SSR Calendar tab: 3-tab nav order, Subscribe (.ics) popover, cross-link, and HUB_CSP
         upcoming = await client.get("/?view=upcoming")
         assert upcoming.status_code == 200
         assert upcoming.headers["content-security-policy"] == HUB_CSP
@@ -542,15 +543,171 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
             up_html.index('href="/?view=upcoming"')
             < up_html.index('href="/filings"')
             < up_html.index('href="/?view=companies"')
-            < up_html.index('href="/?view=calendar"')
         )
-        assert ">Watchlist</a>" in up_html
+        assert 'href="/?view=calendar"' not in up_html
+        assert ">Calendar</a>" in up_html
+        assert ">Companies</a>" in up_html
+        assert ">Portfolio</a>" in up_html
+        assert 'popovertarget="calendar-sync-popover"' in up_html
+        assert 'id="calendar-sync-popover" popover' in up_html
+        assert '<details class="calendar-reset-details">' in up_html
 
-        # 4. SSR Watchlist tab: cross-link for registered source_key, plain span for queued company
+        # Unlisted /?view=calendar route still works for bookmarks.
+        legacy_cal = await client.get("/?view=calendar")
+        assert legacy_cal.status_code == 200
+        assert 'id="calendar-link"' in legacy_cal.text
+
+        # 4. SSR Portfolio tab: cross-link for registered source_key, plain span for queued company
         watchlist = await client.get("/?view=companies")
         assert watchlist.status_code == 200
         assert watchlist.headers["content-security-policy"] == HUB_CSP
         wl_html = watchlist.text
+        assert "<h1>Holdings &amp; Watchlist</h1>" in wl_html
         assert '<a class="company-name-link" href="/filings?company=acme">Acme Corp</a>' in wl_html
         assert '<span class="company-name">QUEUEDCO</span>' in wl_html
         assert "/filings?company=QUEUEDCO" not in wl_html
+
+
+async def test_company_brief_calendar_fields_and_unified_api_companies(tmp_path: Path):
+    from datetime import date, timedelta
+
+    from earnings_watch.model.events import Event
+
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+    settings = settings.model_copy(update={"directory_required": False})
+
+    # Add a third tracked company `gamma` in earnings.db with 0 documents in filings.sqlite3.
+    cat = Catalogue(settings.db)
+    cat.put_source(
+        Source(
+            key="gamma",
+            issuer="Gamma Holdings",
+            ticker="GAMMA",
+            exchange="XLON",
+            name="Gamma Holdings",
+            fetch="plain",
+            period_scheme="calendar-q",
+            fy_end_month=12,
+            calendar_url="https://ir.gamma.example/calendar",
+        )
+    )
+    PersonalStore(settings.db, "alice").watch("GAMMA", "XLON", origin="manual")
+
+    today = date.today()
+    upcoming_day = today + timedelta(days=5)
+    cat.commit_issuer(
+        "acme",
+        [
+            Event(
+                id="earnings:acme:2026Q1",
+                issuer_key="acme",
+                ticker="ACME",
+                type="earnings",
+                period="2026Q1",
+                status="ir-confirmed",
+                date=upcoming_day,
+                release_time="14:00",
+                release_tz="America/New_York",
+                source_url="https://ir.example.com/q1",
+                evidence="IR calendar",
+                first_seen=today,
+                last_verified=today,
+            )
+        ],
+        run_id="seed-cal-1",
+    )
+    cat.put_document(
+        {
+            "id": "doc-ew-acme-rel",
+            "event_id": "earnings:acme:2026Q1",
+            "url": "https://ir.example.com/q1-release.pdf",
+            "title": "Q1 Release",
+            "role": "release",
+            "verified": True,
+            "sha256": "",
+            "first_seen": f"{today.isoformat()}T00:00:00+00:00",
+        }
+    )
+    cat.put_ir_asset(
+        {
+            "id": "asset-acme-deck",
+            "source_key": "acme",
+            "category": "presentation",
+            "title": "Q1 Investor Deck",
+            "url": "https://ir.example.com/q1-deck.pdf",
+            "published_date": today.isoformat(),
+            "first_seen": f"{today.isoformat()}T00:00:00+00:00",
+        }
+    )
+
+    class FakeAuth:
+        def identity(self, request):
+            return {"sub": "alice", "name": "Alice"}
+
+        def suite(self, request):
+            return None
+
+        def routes(self, prefix: str = "/connections"):
+            return []
+
+        def middleware(self, app):
+            return app
+
+        def origin_ok(self, request):
+            return True
+
+    app = create_app(settings, "gateway", auth=FakeAuth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        # 1. company_brief_calendar emits full timing/source/doc fields + backwards-compat aliases.
+        cal_resp = await client.get("/api/companies/acme/calendar")
+        assert cal_resp.status_code == 200
+        cal_data = cal_resp.json()["calendar"]
+        assert cal_data["available"] is True
+        assert len(cal_data["upcoming"]) == 1
+        ev = cal_data["upcoming"][0]
+        assert ev["summary"] == "2026Q1 Results"
+        assert ev["when"]
+        assert ev["certainty"] == "Confirmed by the issuer"
+        assert ev["release_time"] == "14:00"
+        assert ev["release_tz"] == "America/New_York"
+        assert ev["source_url"] == "https://ir.example.com/q1"
+        assert ev["time"] == "14:00"
+        assert ev["timezone"] == "America/New_York"
+        assert ev["evidence_url"] == "https://ir.example.com/q1"
+        assert len(ev["documents"]) == 1
+        assert ev["documents"][0]["title"] == "Q1 Release"
+        assert len(cal_data["ir_assets"]) == 1
+        assert cal_data["ir_assets"][0]["title"] == "Q1 Investor Deck"
+
+        # 2. Unified /api/companies includes 0-doc tracked company `gamma` alongside indexed companies.
+        comp_resp = await client.get("/api/companies")
+        assert comp_resp.status_code == 200
+        payload = comp_resp.json()
+        assert payload["company_count"] == 3
+        assert payload["covered_companies"] == 2
+        names = [c["name"] for c in payload["companies"]]
+        assert names == ["Acme Corp", "Beta Inc", "Gamma Holdings"]
+
+        by_key = {c["source_key"]: c for c in payload["companies"]}
+        assert by_key["acme"]["is_holding"] is False
+        assert by_key["acme"]["is_watchlist"] is True
+        assert by_key["acme"]["document_count"] == 2
+        assert by_key["acme"]["next_event"] is not None
+        assert by_key["acme"]["next_event"]["date"] == upcoming_day.isoformat()
+        assert by_key["acme"]["next_event"]["summary"] == "2026Q1 Results"
+        assert by_key["acme"]["next_event"]["status"] == "ir-confirmed"
+        assert by_key["acme"]["next_event"]["type"] == "earnings"
+
+        assert by_key["beta"]["is_holding"] is True
+        assert by_key["beta"]["is_watchlist"] is False
+        assert by_key["beta"]["next_event"] is None
+
+        assert by_key["gamma"]["document_count"] == 0
+        assert by_key["gamma"]["has_company_facts"] is False
+        assert by_key["gamma"]["adapters"] == []
+        assert by_key["gamma"]["latest_filing_date"] is None
+        assert by_key["gamma"]["is_holding"] is False
+        assert by_key["gamma"]["is_watchlist"] is True
+        assert by_key["gamma"]["next_event"] is None
