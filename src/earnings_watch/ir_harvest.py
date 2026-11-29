@@ -1125,13 +1125,9 @@ async def harvest_ir_assets(
         detail_final = cand_url
         try:
             try:
+                resp = await transport.get(cand_url, user_agent=_BROWSER_USER_AGENT)
+            except TypeError:
                 resp = await transport.get(cand_url)
-            except Exception as first_exc:
-                status = getattr(getattr(first_exc, "response", None), "status_code", 0)
-                if status in {403, 429}:
-                    resp = await transport.get(cand_url, user_agent=_BROWSER_USER_AGENT)
-                else:
-                    raise
             if resp.status == 200 and resp.body and "html" in resp.content_type.lower():
                 detail_final = resp.url
                 detail_html = resp.body.decode("utf-8", errors="replace")
