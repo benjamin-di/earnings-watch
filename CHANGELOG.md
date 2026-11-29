@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.27.0] - 2026-11-30
+
+### Changed
+- Upgraded all 9 `filings_*` MCP tools to fleet standards: read-only annotations, explicit titles, documented parameters, `Literal` enums, lean schemas middleware, server `instructions` with untrusted-content rule, `mask_error_details=True`, closed JSON error envelopes, and `MAX_RESPONSE` guard.
+- Hardened `earnings_*` MCP server with `mask_error_details=True`, `json_response=True`, untrusted-content + cross-tool server `instructions`, and `retryable`/`action`/`next_step` MCP error envelopes.
+
+### Added
+- `earnings_recent` MCP tool exposing recently past earnings milestones with result-document links.
+- `company_analysis` MCP prompt guiding end-to-end company analysis across `earnings_*`, `filings_*`, and `newsclip_archive_get`.
+- `earnings_company_brief` optional `include`, `periodicity`, and `response_format` (`concise`/`detailed`) parameters, plus `period_coverage` summary, `transcript_origin`, `source_url`, and explicit `filings_read_failed` error reporting.
+- `filings_status` optional `detail` (`summary` default / `full`) and `source_key` parameters to prevent inline response overflow on large portfolios.
+- `filings_diff` section-level change overview when `locator` is omitted and optional `format="markdown"` compact redline output.
+- `filings_list_documents` optional `form_families` filter plus enriched `display_form_type`, `transcript_origin`, `webcast_vendor`, and `viewer_url` fields.
+- Golden MCP surface snapshot `tests/filings/surface.json` with schema/annotation/size-budget checks.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.26.4.
+
 ## [0.26.4] - 2026-11-30
 
 ### Fixed
