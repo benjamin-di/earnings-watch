@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.22.3] - 2026-11-29
+
+### Fixed
+- Stage single-file `#EXT-X-BYTERANGE` HLS audio playlists (`.key` + `.ts`) locally in a single HTTPS GET before running `ffmpeg -protocol_whitelist file,crypto -allowed_extensions m3u8,key,ts`, cutting 1-hour Media-Server webcast normalization from >600s timeouts (900+ sequential HTTPS range RTTs) to ~15s while keeping strict same-host public-URL validation.
+- Use a browser User-Agent on the first 2-hop IR event-detail fetch to avoid unnecessary 429 breaker trips.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.22.2.
+
 ## [0.22.2] - 2026-11-29
 
 ### Fixed
