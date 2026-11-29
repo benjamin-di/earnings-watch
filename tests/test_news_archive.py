@@ -1,4 +1,4 @@
-"""Tests for optional read-only Newsclip shared-archive integration in Filings UI & MCP."""
+"""Tests for optional read-only shared news-archive integration in Filings UI & MCP."""
 
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ from earnings_watch.connections import create_app
 from earnings_watch.model.sources import FetchStrategy, PeriodScheme, Source
 from earnings_watch.settings import Settings
 from earnings_watch.store.database import Catalogue, PersonalStore, add_person, initialize
-from earnings_watch.store.newsclip_archive import (
+from earnings_watch.store.news_archive import (
     build_company_search_terms,
     get_archived_article,
     search_company_articles,
 )
 
 
-def _create_synthetic_newsclip_db(path: Path, articles: list[dict]) -> Path:
+def _create_synthetic_news_archive_db(path: Path, articles: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
@@ -170,8 +170,8 @@ def test_build_company_search_terms_handles_suffixes_aliases_and_tickers() -> No
 
 
 def test_search_and_get_articles_on_readonly_filesystem_and_ticker_case(tmp_path: Path) -> None:
-    ro_dir = tmp_path / "ro-newsclip"
-    db_path = _create_synthetic_newsclip_db(
+    ro_dir = tmp_path / "ro-news-archive"
+    db_path = _create_synthetic_news_archive_db(
         ro_dir / "archive.sqlite3",
         [
             {
@@ -236,7 +236,7 @@ def test_search_and_get_articles_on_readonly_filesystem_and_ticker_case(tmp_path
     assert search_company_articles(None, name="Alphabet") == (False, [])
 
 
-async def test_web_company_news_and_article_endpoints_use_newsclip_archive(
+async def test_web_company_news_and_article_endpoints_use_news_archive(
     tmp_path: Path,
 ) -> None:
     from filings_library.cas import ContentAddressedStore
@@ -250,8 +250,8 @@ async def test_web_company_news_and_article_endpoints_use_newsclip_archive(
 
     earnings_dir = tmp_path / "earnings"
     filings_dir = tmp_path / "filings"
-    newsclip_db = _create_synthetic_newsclip_db(
-        tmp_path / "newsclip" / "archive.sqlite3",
+    archive_db = _create_synthetic_news_archive_db(
+        tmp_path / "news-archive" / "archive.sqlite3",
         [
             {
                 "id": "cnbc:2026/11/28/google-compute.html",
@@ -269,7 +269,7 @@ async def test_web_company_news_and_article_endpoints_use_newsclip_archive(
     settings = Settings(
         data_dir=earnings_dir,
         filings_data_dir=filings_dir,
-        newsclip_archive_path=newsclip_db,
+        news_archive_path=archive_db,
         directory_required=False,
     )
     initialize(settings.db)
@@ -339,8 +339,8 @@ async def test_web_company_news_and_article_endpoints_use_newsclip_archive(
         resp = await client.get("/api/companies/alphabet/news")
         assert resp.status_code == 200
         payload = resp.json()
-        assert payload["mode"] == "newsclip_and_regulatory"
-        assert payload["newsclip_available"] is True
+        assert payload["mode"] == "archive_and_regulatory"
+        assert payload["news_archive_available"] is True
         assert len(payload["articles"]) == 1
         assert payload["articles"][0]["id"] == "cnbc:2026/11/28/google-compute.html"
         assert payload["articles"][0]["provider"] == "cnbc"

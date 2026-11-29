@@ -3,14 +3,14 @@
 ## [0.23.0] - 2026-11-29
 
 ### Added
-- Add optional read-only `newsclip_archive_path` setting (`[paths]` / `EARNINGS_WATCH_NEWSCLIP_ARCHIVE_PATH`) to query a shared Newsclip SQLite archive for company articles with company name/alias and case-sensitive ticker matching.
-- Show matched Newsclip archived articles and an inline Markdown reader in the Filings workspace Corporate News tab (`GET /api/companies/{source_key}/news`, `GET /api/news-article`) and include compact article summaries in `earnings_company_brief`.
+- Add optional read-only `news_archive_path` setting (`[paths]` / `EARNINGS_WATCH_NEWS_ARCHIVE_PATH`) to query a shared SQLite news archive for company articles with company name/alias and case-sensitive ticker matching.
+- Show matched archived news articles and an inline Markdown reader in the Filings workspace Corporate News tab (`GET /api/companies/{source_key}/news`, `GET /api/news-article`) and include compact article summaries in `earnings_company_brief`.
 
 ### Fixed
 - Unwrap one hop of `#EXT-X-STREAM-INF` HLS master playlists in `_try_stage_single_file_byterange_hls` by selecting the lowest-bandwidth same-host HTTPS variant before staging the single-file `#EXT-X-BYTERANGE` `.key` and `.ts`, preventing `ffmpeg` from downloading 720p HD video over 800+ sequential HTTPS range requests and timing out on video-backed Media-Server webcasts.
 
 ### Upgrade
-- Action required: none (`newsclip_archive_path` defaults to unset/off).
+- Action required: none (`news_archive_path` defaults to unset/off).
 - Rollback: compatible with 0.22.3; SQLite schemas and existing configuration remain unchanged.
 
 ## [0.22.3] - 2026-11-29

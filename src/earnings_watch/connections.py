@@ -2109,7 +2109,7 @@ def create_app(
             source_key = str(request.path_params["source_key"]).strip()
             from filings_library.targets_client import HubUnavailableError
 
-            from .store.newsclip_archive import search_company_articles
+            from .store.news_archive import search_company_articles
 
             try:
                 allowed = await filings_svc._allowed_keys(subject)
@@ -2130,7 +2130,7 @@ def create_app(
                 )
 
             def _load_articles() -> tuple[bool, list[dict]]:
-                if settings.newsclip_archive_path is None:
+                if settings.news_archive_path is None:
                     return False, []
                 src = None
                 try:
@@ -2145,7 +2145,7 @@ def create_app(
                 company_issuer = src.issuer if src is not None else ""
                 company_ticker = src.ticker if src is not None else (comp.ticker if comp else "")
                 return search_company_articles(
-                    settings.newsclip_archive_path,
+                    settings.news_archive_path,
                     name=company_name,
                     issuer=company_issuer,
                     ticker=company_ticker,
@@ -2153,12 +2153,12 @@ def create_app(
                     limit=25,
                 )
 
-            newsclip_available, articles = await asyncio.to_thread(_load_articles)
+            news_archive_available, articles = await asyncio.to_thread(_load_articles)
             return JSONResponse(
                 {
                     "source_key": source_key,
-                    "mode": "newsclip_and_regulatory" if newsclip_available else "regulatory_v0",
-                    "newsclip_available": newsclip_available,
+                    "mode": "archive_and_regulatory" if news_archive_available else "regulatory_v0",
+                    "news_archive_available": news_archive_available,
                     "digests_url": settings.digests_external_url or None,
                     "articles": articles,
                     "items": docs,
@@ -2173,9 +2173,9 @@ def create_app(
                 return err or JSONResponse(
                     {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
                 )
-            if settings.newsclip_archive_path is None:
+            if settings.news_archive_path is None:
                 return JSONResponse(
-                    {"error": "unavailable", "detail": "Newsclip archive is not configured"},
+                    {"error": "unavailable", "detail": "News archive is not configured"},
                     status_code=503,
                     headers=API_SECURITY_HEADERS,
                 )
@@ -2186,10 +2186,10 @@ def create_app(
                     status_code=400,
                     headers=API_SECURITY_HEADERS,
                 )
-            from .store.newsclip_archive import get_archived_article
+            from .store.news_archive import get_archived_article
 
             article = await asyncio.to_thread(
-                get_archived_article, settings.newsclip_archive_path, article_id
+                get_archived_article, settings.news_archive_path, article_id
             )
             if article is None:
                 return JSONResponse(

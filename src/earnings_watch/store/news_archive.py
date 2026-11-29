@@ -1,4 +1,4 @@
-"""Read-only reader for an optional shared Newsclip SQLite archive."""
+"""Read-only reader for an optional shared SQLite news archive."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def build_company_search_terms(
     ticker: str = "",
     source_key: str = "",
 ) -> tuple[list[str], list[str]]:
-    """Return ``(name_terms, ticker_terms)`` for matching a company in Newsclip FTS5.
+    """Return ``(name_terms, ticker_terms)`` for matching a company in archive FTS5.
 
     ``name_terms`` are matched case-insensitively as whole words/phrases.
     ``ticker_terms`` are matched case-sensitively as whole tokens so uppercase
@@ -208,7 +208,7 @@ def search_company_articles(
     source_key: str = "",
     limit: int = 25,
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """Search a read-only Newsclip SQLite archive for articles matching a company.
+    """Search a read-only SQLite news archive for articles matching a company.
 
     Returns ``(archive_available, articles)``. Never raises on missing or
     unreadable archives; logs a warning and returns ``(False, [])``.
@@ -223,7 +223,7 @@ def search_company_articles(
     try:
         conn = _open_readonly(archive_path)
     except (sqlite3.Error, OSError) as exc:
-        log.warning("newsclip archive unavailable at %s: %s", archive_path, exc)
+        log.warning("news archive unavailable at %s: %s", archive_path, exc)
         return False, []
     if conn is None:
         return False, []
@@ -258,7 +258,7 @@ def search_company_articles(
         with closing(conn):
             rows = conn.execute(sql, (fts_query, candidate_limit)).fetchall()
     except sqlite3.Error as exc:
-        log.warning("newsclip archive search failed: %s", exc)
+        log.warning("news archive search failed: %s", exc)
         return False, []
 
     results: list[dict[str, Any]] = []
@@ -320,7 +320,7 @@ def get_archived_article(
     try:
         conn = _open_readonly(archive_path)
     except (sqlite3.Error, OSError) as exc:
-        log.warning("newsclip archive unavailable at %s: %s", archive_path, exc)
+        log.warning("news archive unavailable at %s: %s", archive_path, exc)
         return None
     if conn is None:
         return None
@@ -346,7 +346,7 @@ def get_archived_article(
         with closing(conn):
             row = conn.execute(sql, (article_id.strip(),)).fetchone()
     except sqlite3.Error as exc:
-        log.warning("newsclip archive read failed for %s: %s", article_id, exc)
+        log.warning("news archive read failed for %s: %s", article_id, exc)
         return None
     if row is None:
         return None

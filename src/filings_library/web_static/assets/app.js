@@ -690,7 +690,7 @@ function renderCompanyNewsPane() {
   }
 
   const articles = state.companyNews.articles || [];
-  const newsclipAvailable = Boolean(state.companyNews.newsclip_available);
+  const archiveAvailable = Boolean(state.companyNews.news_archive_available);
   const items = state.companyNews.items || [];
   const digestsUrl = state.companyNews.digests_url;
   const header = digestsUrl
@@ -698,7 +698,7 @@ function renderCompanyNewsPane() {
     : "";
 
   let articlesSection = "";
-  if (newsclipAvailable || articles.length) {
+  if (archiveAvailable || articles.length) {
     const cards = articles.length
       ? `<div class="news-article-list">
           ${articles
@@ -725,10 +725,10 @@ function renderCompanyNewsPane() {
             })
             .join("")}
         </div>`
-      : `<div class="empty-state">No archived Newsclip articles match this company yet.</div>`;
+      : `<div class="empty-state">No archived news articles match this company yet.</div>`;
     articlesSection = `
       <div class="news-section">
-        <div class="news-section-head">Newsclip Archive <span class="badge badge-muted">${articles.length}</span></div>
+        <div class="news-section-head">Archived Articles <span class="badge badge-muted">${articles.length}</span></div>
         ${cards}
       </div>
     `;

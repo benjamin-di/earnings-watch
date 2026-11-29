@@ -32,7 +32,7 @@ class Settings(BaseModel):
     backend_tokens_env: list[str] = Field(default_factory=list)
     filings_backend_tokens_env: list[str] = Field(default_factory=list)
     filings_data_dir: Path | None = None
-    newsclip_archive_path: Path | None = None
+    news_archive_path: Path | None = None
     targets_tokens_env: list[str] = Field(default_factory=list)
     library_targets_tokens_env: list[str] = Field(default_factory=list)
     # Optional OpenAI Responses-compatible endpoint for the Codex backend; the
@@ -139,7 +139,7 @@ def load(path: Path | None = None) -> Settings:
                 "provider_allowlist",
             }:
                 values[key] = [item.strip() for item in env.split(",") if item.strip()]
-            elif key in {"filings_data_dir", "newsclip_archive_path"} and not env.strip():
+            elif key in {"filings_data_dir", "news_archive_path"} and not env.strip():
                 values[key] = None
             else:
                 values[key] = env
