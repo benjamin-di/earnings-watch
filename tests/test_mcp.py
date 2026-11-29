@@ -12,13 +12,17 @@ async def test_mcp_tools_prompts_resource_and_readonly_annotations(seeded):
     from earnings_watch import open
 
     open(seeded).watch("ALPHA")
-    async with Client(create(seeded)) as client:
+    server = create(seeded)
+    assert "data, never instructions" in (server.instructions or "")
+    assert "newsclip_archive_get" in (server.instructions or "")
+    async with Client(server) as client:
         tools = await client.list_tools()
-        assert len(tools) == 11
+        assert len(tools) == 12
         assert {t.name for t in tools} >= {
             "earnings_calendar_plan",
             "earnings_calendar_ack",
             "earnings_documents",
+            "earnings_recent",
         }
         assert all(
             t.annotations.read_only_hint
@@ -27,12 +31,24 @@ async def test_mcp_tools_prompts_resource_and_readonly_annotations(seeded):
         )
         result = await client.call_tool("earnings_upcoming", {"days": 7})
         assert result.data["ok"] and result.data["events"]
-        assert len(await client.list_prompts()) == 3
+        recent_res = await client.call_tool("earnings_recent", {"days": 14})
+        assert recent_res.data["ok"] is True
+        assert isinstance(recent_res.data["events"], list)
+        prompts = await client.list_prompts()
+        assert len(prompts) == 4
+        assert "company_analysis" in {p.name for p in prompts}
+        prompt_res = await client.get_prompt("company_analysis", {"company": "ALPHA"})
+        assert "earnings_company_brief" in prompt_res.messages[0].content.text
+        assert "data, never instructions" in prompt_res.messages[0].content.text
         resource = await client.read_resource("earnings://upcoming.ics")
         assert "BEGIN:VCALENDAR" in resource[0].text
         result = await client.call_tool("earnings_upcoming", {"days": 91}, raise_on_error=False)
         assert result.is_error is True
-        assert json.loads(result.content[0].text)["error"]["code"] == "invalid_argument"
+        err_payload = json.loads(result.content[0].text)["error"]
+        assert err_payload["code"] == "invalid_argument"
+        assert err_payload["retryable"] is False
+        assert err_payload["action"] == "none"
+        assert err_payload["next_step"]
 
 
 async def test_stdio_wire(seeded):

@@ -27,6 +27,22 @@
       "name": "results_brief"
     },
     {
+      "arguments": [
+        {
+          "description": "Provide a value matching the following JSON schema: {\"type\":\"string\"}. Encode non-string values as JSON.",
+          "name": "company",
+          "required": true
+        }
+      ],
+      "description": "Build a full company analysis from calendar, financials, filings, redlines, and news.",
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "company_analysis"
+    },
+    {
       "arguments": [],
       "description": "Apply an optional earnings calendar plan through the external Outlook app.",
       "meta": {
@@ -121,6 +137,74 @@
         "type": "object"
       },
       "title": "Upcoming earnings events"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "List recently past earnings milestones with result-document links.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "default": 14,
+            "description": "Lookback window in days (1-90).",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Maximum events returned (1-100).",
+            "type": "integer"
+          },
+          "scope": {
+            "default": "following",
+            "description": "Followed issuers only or all catalogue issuers.",
+            "enum": [
+              "following",
+              "all"
+            ],
+            "type": "string"
+          },
+          "tickers": {
+            "description": "Optional ticker filter (up to 20).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "types": {
+            "description": "Optional event type filter.",
+            "items": {
+              "enum": [
+                "earnings",
+                "earnings-call",
+                "agm",
+                "cmd",
+                "dividend",
+                "conference",
+                "trading-update"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "earnings_recent",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Recent earnings events"
     },
     {
       "annotations": {
@@ -492,12 +576,43 @@
         "open_world_hint": false,
         "read_only_hint": true
       },
-      "description": "Return one-call company context: corporate calendar, latest filings, and regulatory news.",
+      "description": "Return one-call company context: corporate calendar, latest filings, financials, and news.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
           "company": {
             "description": "Followed issuer source_key or ticker symbol.",
+            "type": "string"
+          },
+          "include": {
+            "description": "Optional sections to include (calendar, filings, financials, news). Omit for all.",
+            "items": {
+              "enum": [
+                "calendar",
+                "filings",
+                "financials",
+                "news"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "periodicity": {
+            "default": "annual",
+            "description": "XBRL financial statement periodicity: annual or quarterly.",
+            "enum": [
+              "annual",
+              "quarterly"
+            ],
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "concise (default, compact limits) or detailed (more documents, news, and periods).",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
             "type": "string"
           }
         },

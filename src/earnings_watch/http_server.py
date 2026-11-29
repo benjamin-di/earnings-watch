@@ -22,7 +22,7 @@ class AuthenticatedApp:
         self.settings, self.mode, self.directory = settings, mode, directory
         if mode not in {"standalone", "gateway"}:
             raise ValueError("invalid HTTP identity mode")
-        main = create(settings).http_app(path="/mcp", stateless_http=True)
+        main = create(settings).http_app(path="/mcp", stateless_http=True, json_response=True)
         from fastmcp import FastMCP
         from contextlib import asynccontextmanager
         from starlette.applications import Starlette

@@ -20,6 +20,7 @@ from filings_library.search import (
     find_previous_document_id,
     format_display_form_type,
     read_document,
+    render_diff_markdown,
     search_filings,
     transcript_origin_for,
 )
@@ -200,6 +201,7 @@ class FilingsService:
         *,
         source_key: str | None = None,
         form_family: FormFamily | str | None = None,
+        form_families: Sequence[FormFamily | str] | None = None,
         exclude_family: FormFamily | str | None = None,
         since: str | None = None,
         limit: int = 50,
@@ -218,6 +220,7 @@ class FilingsService:
                 allowed,
                 source_key=resolved_key,
                 form_family=form_family,
+                form_families=form_families,
                 exclude_family=exclude_family,
                 exclude_superseded_webcasts=True,
                 since=since,
@@ -363,8 +366,9 @@ class FilingsService:
         other_document_id: str | None = None,
         locator: str | None = None,
         changes_only: bool = True,
+        format: Literal["hunks", "markdown"] = "hunks",
     ) -> dict[str, Any]:
-        """Compute a word-level redline diff between two authorized filings."""
+        """Compute a word-level redline diff (or section-level overview when locator is omitted)."""
         allowed = await self._allowed_keys(person)
         clean_loc = (locator or "").strip()
 
@@ -393,38 +397,91 @@ class FilingsService:
 
             new_secs = expand_sections_for_reader(self._store.get_sections(document_id))
             old_secs = expand_sections_for_reader(self._store.get_sections(target_old_id))
+
+            def _match_old(sec: Any) -> Any | None:
+                return next(
+                    (
+                        s
+                        for s in old_secs
+                        if s.locator == sec.locator
+                        or s.parent_locator == sec.parent_locator
+                        or (s.title and s.title.lower() == sec.title.lower())
+                    ),
+                    None,
+                )
+
+            if not clean_loc:
+                sections_overview: list[dict[str, Any]] = []
+                total_added = 0
+                total_removed = 0
+                for sec in new_secs[:100]:
+                    old_match = _match_old(sec)
+                    old_md = old_match.markdown if old_match else ""
+                    if old_md == sec.markdown:
+                        added, removed = 0, 0
+                    else:
+                        dp = compute_section_diff(old_md, sec.markdown, changes_only=True)
+                        added = int(dp["added_words"])
+                        removed = int(dp["removed_words"])
+                    total_added += added
+                    total_removed += removed
+                    changed = added > 0 or removed > 0 or old_match is None
+                    if not changes_only or changed:
+                        sections_overview.append(
+                            {
+                                "locator": sec.locator,
+                                "title": sec.title,
+                                "matched_old_locator": old_match.locator if old_match else None,
+                                "added_words": added,
+                                "removed_words": removed,
+                                "changed": changed,
+                            }
+                        )
+                return {
+                    "mode": "overview",
+                    "new_document_id": document_id,
+                    "old_document_id": target_old_id,
+                    "new_filing_date": new_doc.filing_date,
+                    "old_filing_date": old_doc.filing_date,
+                    "changes_only": changes_only,
+                    "total_sections_compared": min(len(new_secs), 100),
+                    "added_words": total_added,
+                    "removed_words": total_removed,
+                    "sections": sections_overview,
+                }
+
             new_match = next(
                 (s for s in new_secs if s.locator == clean_loc or s.parent_locator == clean_loc),
-                new_secs[0] if new_secs else None,
-            )
-            old_match = next(
-                (
-                    s
-                    for s in old_secs
-                    if new_match is not None
-                    and (
-                        s.locator == new_match.locator
-                        or s.parent_locator == new_match.parent_locator
-                        or (s.title and s.title.lower() == new_match.title.lower())
-                    )
-                ),
                 None,
             )
+            if new_match is None:
+                raise DocumentNotFoundError(
+                    f"Section locator '{clean_loc}' not found in {document_id}"
+                )
+            old_match = _match_old(new_match)
             diff_payload = compute_section_diff(
                 old_match.markdown if old_match else "",
-                new_match.markdown if new_match else "",
+                new_match.markdown,
                 changes_only=changes_only,
             )
-            return {
+            result: dict[str, Any] = {
+                "mode": "section",
                 "new_document_id": document_id,
                 "old_document_id": target_old_id,
                 "new_filing_date": new_doc.filing_date,
                 "old_filing_date": old_doc.filing_date,
-                "locator": new_match.locator if new_match else clean_loc,
+                "locator": new_match.locator,
                 "matched_old_locator": old_match.locator if old_match else None,
                 "changes_only": changes_only,
-                **diff_payload,
+                "added_words": diff_payload["added_words"],
+                "removed_words": diff_payload["removed_words"],
+                "truncated": diff_payload["truncated"],
             }
+            if format == "markdown":
+                result["markdown_diff"] = render_diff_markdown(diff_payload)
+            else:
+                result["hunks"] = diff_payload["hunks"]
+            return result
 
         return await self._run_db(_query)
 
@@ -556,7 +613,13 @@ class FilingsService:
 
         return await self._run_db(_query)
 
-    async def status(self, person: str) -> dict[str, Any]:
+    async def status(
+        self,
+        person: str,
+        *,
+        detail: Literal["summary", "full"] = "full",
+        source_key: str | None = None,
+    ) -> dict[str, Any]:
         """Return per-issuer coverage report strictly for `person`'s allowed companies.
 
         Never exposes corpus-wide totals or unfollowed issuer state.
@@ -564,7 +627,13 @@ class FilingsService:
         allowed = await self._allowed_keys(person)
 
         def _query() -> dict[str, Any]:
-            companies = self._store.list_companies(allowed)
+            if source_key is not None:
+                resolved = self._resolve_identifier_sync(allowed, source_key)
+                if resolved is None:
+                    raise DocumentNotFoundError(f"Company not found: {source_key}")
+                companies = self._store.list_companies({resolved})
+            else:
+                companies = self._store.list_companies(allowed)
             issuer_reports: list[dict[str, Any]] = []
             for company in companies:
                 sk = company.source_key
@@ -659,6 +728,17 @@ class FilingsService:
                     fy_end_month=company.fy_end_month,
                     period_scheme=company.period_scheme,
                 )
+                reported_period_coverage = (
+                    {
+                        "expected_count": period_coverage["expected_count"],
+                        "complete_count": period_coverage["complete_count"],
+                        "overdue_count": period_coverage["overdue_count"],
+                        "overdue_missing": period_coverage["overdue_missing"],
+                        "unmatched_periodic_docs": period_coverage["unmatched_periodic_docs"],
+                    }
+                    if detail == "summary"
+                    else period_coverage
+                )
 
                 issuer_reports.append(
                     {
@@ -672,7 +752,7 @@ class FilingsService:
                         "latest_filing_date": latest_filing_date,
                         "has_company_facts": has_facts,
                         "pack_coverage": pack,
-                        "period_coverage": period_coverage,
+                        "period_coverage": reported_period_coverage,
                         "webcast_vendors": pack["webcast_vendors"],
                     }
                 )

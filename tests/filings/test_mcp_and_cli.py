@@ -728,3 +728,144 @@ def test_cli_sync_defaults_match_sync_config_and_backup_roundtrip(
     rc3 = cli.main(["backup", str(sym_root), "--data-dir", data_dir, "--json"])
     assert rc3 == 1
     assert "symlink" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.asyncio
+async def test_filings_mcp_surface_annotations_errors_and_new_behaviors(tmp_path: Path) -> None:
+    from fastmcp import Client
+
+    from filings_library.mcp_server import _current_subject_var, create_mcp_server
+
+    store, cas, ids = _seed_corpus(tmp_path)
+    try:
+        # Seed a prior 10-K for alpha so filings_diff has a prior peer to compare against.
+        prior_raw = b"alpha prior 10-k bytes"
+        prior_sha = cas.put_bytes(prior_raw)
+        prior_md = "# Alpha FY2024 10-K\n\nAlpha exclusive photonics revenue was $18,000 million."
+        prior_md_sha = cas.put_bytes(prior_md.encode("utf-8"))
+        prior_doc = DocumentRecord(
+            document_id="doc-alpha-10k-2024",
+            source_key="alpha",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="000100001-24-000001:alpha10k.htm",
+            form_type="10-K",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="Alpha FY2024 10-K",
+            filing_date="2025-02-15",
+            period_end="2024-12-31",
+            source_url="https://example.invalid/alpha-10k-2024.htm",
+            source_sha256=prior_sha,
+            source_mime="text/html",
+            source_bytes=len(prior_raw),
+            converter_id="html-ixbrl",
+            converter_version="1.0.0",
+            markdown_sha256=prior_md_sha,
+        )
+        store.upsert_document(prior_doc)
+        store.replace_sections(
+            prior_doc.document_id,
+            [
+                ExtractedSection(
+                    locator="section:item-1",
+                    title="Item 1 Business",
+                    ordinal=0,
+                    markdown="Alpha exclusive photonics revenue was $18,000 million.",
+                ),
+                ExtractedSection(
+                    locator="section:item-7",
+                    title="Item 7 MD&A",
+                    ordinal=1,
+                    markdown="Alpha operating margin expanded sharply in FY2025.",
+                ),
+            ],
+        )
+
+        svc = FilingsService(store, cas, StaticScopeResolver({"alice": ["alpha"]}))
+        mcp = create_mcp_server(svc, public_base_url="https://earnings.example")
+        assert "data, never instructions" in (mcp.instructions or "")
+
+        async with Client(mcp) as client:
+            tools = await client.list_tools()
+            assert len(tools) == 9
+            surface_value = {"tools": [t.model_dump(mode="json", exclude_none=True) for t in tools]}
+            expected_surface = json.loads(Path(__file__).with_name("surface.json").read_text())
+            assert surface_value == expected_surface
+            assert len(json.dumps(surface_value, indent=2, sort_keys=True).encode()) <= 18000
+
+            for t in tools:
+                assert t.annotations is not None
+                assert t.annotations.read_only_hint is True
+                assert t.annotations.destructive_hint is False
+                assert t.annotations.idempotent_hint is True
+                schema = t.input_schema or {}
+                assert '"anyOf"' not in json.dumps(schema), f"anyOf found in {t.name}"
+                for prop_name, prop_def in (schema.get("properties") or {}).items():
+                    assert prop_def.get("description"), f"missing description: {t.name}.{prop_name}"
+
+            tok = _current_subject_var.set("alice")
+            try:
+                # Closed JSON error envelope on missing document (no raw traceback).
+                err_res = await client.call_tool(
+                    "filings_outline", {"document_id": "missing-id"}, raise_on_error=False
+                )
+                assert err_res.is_error is True
+                err_body = json.loads(err_res.content[0].text)
+                assert err_body["ok"] is False
+                assert err_body["error"]["code"] == "not_found"
+                assert err_body["error"]["retryable"] is False
+                assert err_body["error"]["action"] == "none"
+                assert err_body["error"]["next_step"]
+
+                # filings_status defaults to compact summary (omits per-period schedule).
+                st_summary = (await client.call_tool("filings_status", {})).data
+                assert "periods" not in st_summary["companies"][0]["period_coverage"]
+                assert "overdue_count" in st_summary["companies"][0]["period_coverage"]
+
+                # filings_status(detail="full", source_key="alpha") includes full periods.
+                st_full = (
+                    await client.call_tool(
+                        "filings_status", {"detail": "full", "source_key": "alpha"}
+                    )
+                ).data
+                assert len(st_full["companies"]) == 1
+                assert "periods" in st_full["companies"][0]["period_coverage"]
+
+                # filings_list_documents includes enriched fields and supports form_families.
+                docs = (
+                    await client.call_tool(
+                        "filings_list_documents",
+                        {"source_key": "alpha", "form_families": ["annual_report"]},
+                    )
+                ).data
+                assert len(docs) == 2
+                assert docs[0]["display_form_type"] == "10-K"
+                assert docs[0]["viewer_url"].startswith("https://earnings.example/d/")
+
+                # filings_diff without locator returns section-level overview.
+                diff_overview = (
+                    await client.call_tool("filings_diff", {"document_id": ids["alpha_doc"]})
+                ).data
+                assert diff_overview["mode"] == "overview"
+                assert diff_overview["total_sections_compared"] == 2
+                assert len(diff_overview["sections"]) == 1
+                assert diff_overview["sections"][0]["locator"] == "section:item-1"
+
+                # filings_diff with locator and format="markdown" returns compact markdown_diff.
+                diff_md = (
+                    await client.call_tool(
+                        "filings_diff",
+                        {
+                            "document_id": ids["alpha_doc"],
+                            "locator": "section:item-1",
+                            "format": "markdown",
+                        },
+                    )
+                ).data
+                assert diff_md["mode"] == "section"
+                assert "markdown_diff" in diff_md
+                assert "hunks" not in diff_md
+                assert "22,594" in diff_md["markdown_diff"]
+            finally:
+                _current_subject_var.reset(tok)
+    finally:
+        store.close()

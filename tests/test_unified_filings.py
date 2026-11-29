@@ -365,16 +365,43 @@ async def test_company_brief_mcp_full_and_degraded_modes(tmp_path: Path):
             assert payload["filings"]["available"] is True
             assert payload["filings"]["document_count"] == 2
             assert payload["filings"]["pack_coverage"]["slots"]["filing"] is True
+            assert "period_coverage" in payload["filings"]
+            assert "overdue_count" in payload["filings"]["period_coverage"]
             assert "annual_report" in payload["filings"]["latest_by_family"]
-            assert payload["filings"]["latest_by_family"]["annual_report"][0]["display_form_type"]
+            first_ann = payload["filings"]["latest_by_family"]["annual_report"][0]
+            assert first_ann["display_form_type"]
+            assert first_ann["source_url"]
             assert payload["filings"]["financials"]["has_facts"] is False
             assert payload["news"]["available"] is True
             assert payload["news"]["mode"] == "regulatory_v0"
             assert len(payload["news"]["items"]) == 1
 
+            # Selective include returns only requested sections.
+            res_sel = await client.call_tool(
+                "earnings_company_brief",
+                {"company": "ACME", "include": ["calendar"], "response_format": "concise"},
+            )
+            payload_sel = json.loads(res_sel.content[0].text)
+            assert payload_sel["calendar"]["available"] is True
+            assert "filings" not in payload_sel
+            assert "news" not in payload_sel
+
             # Non-portfolio-admitted user cannot brief holdings-only `BETA`.
             with pytest.raises(Exception, match="not_found"):
                 await client.call_tool("earnings_company_brief", {"company": "BETA"})
+
+        # Corrupt filings DB surfaces structured filings_read_failed error rather than silent available=False.
+        corrupt_dir = tmp_path / "corrupt-filings"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "filings.sqlite3").write_text("not a sqlite db", encoding="utf-8")
+        corrupt_settings = settings.model_copy(update={"filings_data_dir": corrupt_dir})
+        async with Client(create_earnings_mcp(corrupt_settings)) as client:
+            res_corrupt = await client.call_tool("earnings_company_brief", {"company": "acme"})
+            payload_corrupt = json.loads(res_corrupt.content[0].text)
+            assert payload_corrupt["filings"] == {
+                "available": False,
+                "error": "filings_read_failed",
+            }
 
         # Standalone mode (no filings DB) degrades cleanly to available: False.
         standalone = settings.model_copy(update={"filings_data_dir": None})

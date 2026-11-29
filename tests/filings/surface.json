@@ -1,0 +1,543 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "List companies the caller is authorized to access in the filings library.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_list_companies",
+      "output_schema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object",
+        "x-fastmcp-wrap-result": true
+      },
+      "title": "List filings companies"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "List filings documents within the caller's authorized companies (accepts source_key or ticker).",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "form_families": {
+            "description": "Optional list of form families to include.",
+            "items": {
+              "enum": [
+                "annual_report",
+                "interim_report",
+                "quarterly_report",
+                "results_release",
+                "financial_statements",
+                "current_report",
+                "proxy",
+                "offering",
+                "circular",
+                "presentation",
+                "transcript",
+                "databook",
+                "webcast",
+                "other"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "form_family": {
+            "description": "Optional single form family filter.",
+            "enum": [
+              "annual_report",
+              "interim_report",
+              "quarterly_report",
+              "results_release",
+              "financial_statements",
+              "current_report",
+              "proxy",
+              "offering",
+              "circular",
+              "presentation",
+              "transcript",
+              "databook",
+              "webcast",
+              "other"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum documents returned (1-200).",
+            "type": "integer"
+          },
+          "since": {
+            "description": "Optional ISO-8601 date lower bound (YYYY-MM-DD) on filing_date.",
+            "type": "string"
+          },
+          "source_key": {
+            "description": "Optional company source_key or ticker symbol filter.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_list_documents",
+      "output_schema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object",
+        "x-fastmcp-wrap-result": true
+      },
+      "title": "List filings documents"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Search filings across the caller's authorized companies and return ranked citations.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "form_families": {
+            "description": "Optional list of form families to search.",
+            "items": {
+              "enum": [
+                "annual_report",
+                "interim_report",
+                "quarterly_report",
+                "results_release",
+                "financial_statements",
+                "current_report",
+                "proxy",
+                "offering",
+                "circular",
+                "presentation",
+                "transcript",
+                "databook",
+                "webcast",
+                "other"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "form_family": {
+            "description": "Optional single form family filter.",
+            "enum": [
+              "annual_report",
+              "interim_report",
+              "quarterly_report",
+              "results_release",
+              "financial_statements",
+              "current_report",
+              "proxy",
+              "offering",
+              "circular",
+              "presentation",
+              "transcript",
+              "databook",
+              "webcast",
+              "other"
+            ],
+            "type": "string"
+          },
+          "language": {
+            "description": "Optional ISO-639 language code filter (e.g. en, zh).",
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "description": "Maximum ranked citations returned (1-200).",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Full-text search query (supports quoted phrases and numbers).",
+            "type": "string"
+          },
+          "since": {
+            "description": "Optional ISO-8601 date lower bound (YYYY-MM-DD) on filing_date.",
+            "type": "string"
+          },
+          "source_key": {
+            "description": "Optional company source_key or ticker symbol filter.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_search",
+      "output_schema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object",
+        "x-fastmcp-wrap-result": true
+      },
+      "title": "Search filings"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Return a document's unified section/chunk table of contents, char counts, and optional query hit counts.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "document_id": {
+            "description": "Document ID from filings_list_documents, filings_search, or earnings_company_brief.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Optional search terms to count per-section hits.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_outline",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Get filing outline"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Read bounded sections of an authorized filing with unified chunk locators and pagination cursors.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "char_offset": {
+            "default": 0,
+            "description": "Character offset within start_locator for paginating long sections.",
+            "type": "integer"
+          },
+          "document_id": {
+            "description": "Document ID from filings_list_documents, filings_search, or earnings_company_brief.",
+            "type": "string"
+          },
+          "end_locator": {
+            "description": "Optional inclusive ending section/chunk locator.",
+            "type": "string"
+          },
+          "max_chars": {
+            "default": 24000,
+            "description": "Maximum markdown characters to return (100-100000, default 24000).",
+            "type": "integer"
+          },
+          "start_locator": {
+            "description": "Optional starting section/chunk locator from filings_outline.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_read",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Read filing sections"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Compute a section-level diff overview (when locator is omitted) or word-level redline diff against a prior filing.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "changes_only": {
+            "default": true,
+            "description": "When true (default), omit unchanged paragraphs/sections.",
+            "type": "boolean"
+          },
+          "document_id": {
+            "description": "Newer filing document_id to compare.",
+            "type": "string"
+          },
+          "format": {
+            "default": "hunks",
+            "description": "Output format when locator is given: hunks (structured spans) or markdown (compact inline redline).",
+            "enum": [
+              "hunks",
+              "markdown"
+            ],
+            "type": "string"
+          },
+          "locator": {
+            "description": "Section locator to redline; omit for a section-level change overview across the whole filing.",
+            "type": "string"
+          },
+          "other_document_id": {
+            "description": "Optional older filing document_id; defaults to prior filing of the same form family.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_id"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_diff",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Diff filing against prior period"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Return standardized annual or quarterly US-GAAP/IFRS financial statements from cached SEC XBRL companyfacts.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_periods": {
+            "default": 8,
+            "description": "Maximum fiscal periods to return (1-20, default 8).",
+            "type": "integer"
+          },
+          "periodicity": {
+            "default": "annual",
+            "description": "Reporting cadence: annual or quarterly.",
+            "enum": [
+              "annual",
+              "quarterly"
+            ],
+            "type": "string"
+          },
+          "source_key": {
+            "description": "Company source_key or ticker symbol.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_key"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_statements",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Get XBRL financial statements"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Query cached SEC XBRL companyfacts across the caller's authorized companies (limit applies per concept).",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "concepts": {
+            "description": "US-GAAP/IFRS XBRL concept names (e.g. Revenues, NetIncomeLoss, OperatingIncomeLoss).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "forms": {
+            "description": "Optional SEC form filter (e.g. 10-K, 10-Q, 20-F).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limit_per_company": {
+            "default": 8,
+            "description": "Maximum facts returned per concept per company (1-50, default 8).",
+            "type": "integer"
+          },
+          "periods": {
+            "description": "Optional fiscal period filter (e.g. FY, Q1, Q2, Q3, Q4).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source_keys": {
+            "description": "Optional list of company source_keys or tickers; omit to query all authorized companies.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concepts"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_facts",
+      "output_schema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object",
+        "x-fastmcp-wrap-result": true
+      },
+      "title": "Query XBRL company facts"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Return per-issuer filings coverage report strictly for the caller's authorized companies.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "default": "summary",
+            "description": "summary (default, compact coverage + overdue counts) or full (includes per-period schedule).",
+            "enum": [
+              "summary",
+              "full"
+            ],
+            "type": "string"
+          },
+          "source_key": {
+            "description": "Optional company source_key or ticker to inspect a single issuer.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "filings_status",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Filings coverage status"
+    }
+  ]
+}

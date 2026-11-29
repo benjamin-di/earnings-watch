@@ -961,6 +961,7 @@ class FilingsStore:
         *,
         source_key: str | None = None,
         form_family: FormFamily | str | None = None,
+        form_families: Collection[FormFamily | str] | None = None,
         exclude_family: FormFamily | str | None = None,
         exclude_superseded_webcasts: bool = False,
         since: str | None = None,
@@ -982,9 +983,15 @@ class FilingsStore:
                 "))"
             )
         params: list[Any] = list(allowed)
+        families: list[str] = []
         if form_family is not None:
-            clauses.append("form_family = ?")
-            params.append(str(form_family))
+            families.append(str(form_family))
+        if form_families:
+            families.extend(str(f).strip() for f in form_families if str(f).strip())
+        if families:
+            unique_fams = sorted(set(families))
+            clauses.append(f"form_family IN ({','.join('?' for _ in unique_fams)})")
+            params.extend(unique_fams)
         if exclude_family is not None:
             clauses.append("form_family != ?")
             params.append(str(exclude_family))

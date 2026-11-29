@@ -283,6 +283,43 @@ def compute_section_diff(
     }
 
 
+def render_diff_markdown(diff_payload: dict[str, Any]) -> str:
+    """Render paragraph/word diff hunks into compact inline redline markdown."""
+    blocks: list[str] = []
+    for hunk in diff_payload.get("hunks", []):
+        kind = hunk.get("kind")
+        spans = hunk.get("spans", [])
+        if kind == "insert":
+            text = "".join(str(s.get("text") or "") for s in spans).strip()
+            if text:
+                blocks.append(f"{{+{text}+}}")
+        elif kind == "delete":
+            text = "".join(str(s.get("text") or "") for s in spans).strip()
+            if text:
+                blocks.append(f"[-{text}-]")
+        elif kind == "equal":
+            text = "".join(str(s.get("text") or "") for s in spans).strip()
+            if text:
+                blocks.append(text)
+        else:
+            parts: list[str] = []
+            for span in spans:
+                op = span.get("op")
+                txt = str(span.get("text") or "")
+                if not txt:
+                    continue
+                if op == "delete":
+                    parts.append(f"[-{txt.strip()}-] ")
+                elif op == "insert":
+                    parts.append(f"{{+{txt.strip()}+}} ")
+                else:
+                    parts.append(txt)
+            line = "".join(parts).strip()
+            if line:
+                blocks.append(line)
+    return "\n\n".join(blocks)
+
+
 def normalize_query(query: str) -> str:
     """Convert a user query into a safe FTS5 MATCH query with numeric normalization."""
     sanitized = _CONTROL_CHARS_RE.sub(" ", query or "")
