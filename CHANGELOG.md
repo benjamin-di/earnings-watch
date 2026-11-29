@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.24.4] - 2026-11-29
+
+### Fixed
+- Read Media-Server guestbook dropdown choices from `multiValues` (in addition to `value_parameters`) in `filings_library.webcast._resolve_media_server()`, preferring `"Individual investor"` or `"Other"` option IDs over free-text fallbacks to fix `code 1021 VALUE_NOT_ALLOWED` rejections on issuers with mandatory custom dropdown fields.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.24.3.
+
 ## [0.24.3] - 2026-11-29
 
 ### Fixed
