@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.22.0] - 2026-11-29
+
+### Fixed
+- Probe Q4 `Event.svc/GetEventList` before `Presentation.svc/GetPresentationList` in `discover_q4_ir_assets` and pass `trip_breaker_on_403=False` so `Presentation.svc` HTTP 403 responses do not poison the host-wide circuit breaker and block official transcript PDFs, direct call audio, and webcast links on Q4-hosted IR sites.
+- Prioritize newest `audio_transcribe` jobs (`filing_date DESC`) in `FilingsStore.lease_job` so current-year earnings calls transcribe ahead of older historical audio backlogs.
+- Handle `BrokenPipeError` when the remote Parakeet worker closes stdin early and exits with code 75 (`EX_TEMPFAIL`), raising `TranscriptionBusyError` so overlapping syncs re-queue cleanly without burning retry attempts.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.21.1.
+
 ## [0.21.1] - 2026-11-29
 
 ### Fixed
