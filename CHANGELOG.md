@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.26.0] - 2026-11-29
+
+### Changed
+- Unify top-level navigation to 3 tabs (`Calendar`, `Companies`, `Portfolio`) and keep `/?view=calendar` as an unlisted working route.
+- Redesign the `Calendar` view into compact, scannable agenda rows and replace company section filter pills with underline tabs (`Filings`, `Financials`, `Events`, `News`).
+- Update `Portfolio` (`Holdings & Watchlist`) to use `Alerts: On/Off` toggles and move IR asset links into the company dossier.
+
+### Added
+- Enrich `/api/companies` on the unified mount with all tracked issuers (including companies with 0 indexed filings), `is_holding`/`is_watchlist` flags, and `next_event` so every company link opens a working dossier.
+- Add week-and-month calendar grouping (`group_upcoming_calendar`), orthogonal Scope/Type filters, a clickable Month overview grid, and an in-header `Subscribe (.ics)` popover on the `Calendar` view.
+- Add mobile master-detail company picker (`← All N companies`) and Issuer IR Resources section inside the company `Events` tab.
+
+### Fixed
+- Fix `company_brief_calendar()` to emit actual event timing, certainty, source URLs, and document links instead of dropping them to `All-day`.
+- Format browser local timezones with `Intl.DateTimeFormat` `timeZoneName: "short"` (`GMT+8` instead of `Etc/GMT-8`), pass `omit_iso_date=True` on Conference summaries, and format adapter labels in the company dossier header.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.25.1.
+
 ## [0.25.1] - 2026-11-29
 
 ### Fixed
