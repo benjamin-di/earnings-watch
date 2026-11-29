@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.26.3] - 2026-11-30
+
+### Changed
+- Reorder primary navigation tabs to `Companies` first, `Calendar` second (`Companies | Calendar`), and redirect bare `/` to `/filings` when the unified Companies/Filings workspace is enabled.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.26.2.
+
 ## [0.26.2] - 2026-11-29
 
 ### Changed
