@@ -234,8 +234,10 @@ function tableToDelimited(tableEl, delim) {
     .join("\n");
 }
 
+const SPA_BASE = window.location.pathname.startsWith("/filings") ? "/filings" : "/";
+
 function updateUrl(replace = false) {
-  let url = "/";
+  let url = SPA_BASE;
   if (state.view === "reader" && state.docId) {
     const params = new URLSearchParams();
     if (state.activeLocator) params.set("loc", state.activeLocator);
@@ -243,9 +245,9 @@ function updateUrl(replace = false) {
     const qs = params.toString();
     url = `/d/${encodeURIComponent(state.docId)}${qs ? `?${qs}` : ""}`;
   } else if (state.view === "xbrl") {
-    url = `/?view=xbrl${state.selectedCompany ? `&company=${encodeURIComponent(state.selectedCompany)}` : ""}`;
+    url = `${SPA_BASE}?view=xbrl${state.selectedCompany ? `&company=${encodeURIComponent(state.selectedCompany)}` : ""}`;
   } else if (state.selectedCompany) {
-    url = `/?company=${encodeURIComponent(state.selectedCompany)}`;
+    url = `${SPA_BASE}?company=${encodeURIComponent(state.selectedCompany)}`;
   }
   if (replace) history.replaceState(null, "", url);
   else history.pushState(null, "", url);
@@ -622,7 +624,7 @@ function renderCompanyNewsPane() {
   const items = state.companyNews.items || [];
   const digestsUrl = state.companyNews.digests_url;
   const header = digestsUrl
-    ? `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX) · <a href="${esc(digestsUrl)}" target="_blank" rel="noopener">Open Signal Briefs digests ↗</a></div>`
+    ? `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX) · <a href="${esc(digestsUrl)}" target="_blank" rel="noopener noreferrer">Open Signal Briefs digests ↗</a></div>`
     : `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX)</div>`;
   if (!items.length) {
     return `${header}<div class="empty-state">No regulatory announcements stored for this company yet.</div>`;
@@ -822,11 +824,23 @@ function renderReaderView() {
           state.readerMode === "raw"
             ? `
           <div class="raw-viewer-wrap">
-            <div class="raw-notice">
-              <span>Sandboxed original ${isHtmlRaw ? "HTML (scripts disabled via CSP + iframe sandbox)" : "PDF"} from immutable CAS.</span>
-              <a href="${rawUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open in new tab ↗</a>
-            </div>
-            <iframe class="raw-frame" ${isHtmlRaw ? 'sandbox=""' : ""} src="${rawUrl}" title="Original filing"></iframe>
+            ${
+              isHtmlRaw && state.me?.allow_inline_html === false
+                ? `
+              <div class="raw-notice">
+                <span>Original HTML is download-only on this origin to isolate untrusted markup.</span>
+                <a href="${rawUrl}" download class="btn btn-xs">Download HTML ↓</a>
+              </div>
+              <div class="empty-state">Use the Structured tab to read inline, or download the original HTML file above.</div>
+            `
+                : `
+              <div class="raw-notice">
+                <span>Sandboxed original ${isHtmlRaw ? "HTML (scripts disabled via CSP + iframe sandbox)" : "PDF"} from immutable CAS.</span>
+                <a href="${rawUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open in new tab ↗</a>
+              </div>
+              <iframe class="raw-frame" ${isHtmlRaw ? 'sandbox=""' : ""} src="${rawUrl}" title="Original filing"></iframe>
+            `
+            }
           </div>
         `
             : `

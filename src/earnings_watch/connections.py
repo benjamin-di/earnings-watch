@@ -2115,6 +2115,10 @@ def create_app(
                 headers=API_SECURITY_HEADERS,
             )
 
+        async def _web_admission_check(request):
+            _, _, err = await _resolve_web_subject(request)
+            return err
+
         routes += [
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
@@ -2126,6 +2130,7 @@ def create_app(
                 include_root_route=False,
                 include_connections_routes=False,
                 spa_prefix_route="/filings",
+                admission_check=_web_admission_check,
             ),
         ]
     routes += [Route("/connections/{action}", change, methods=["POST"]), Mount("/", app=native)]

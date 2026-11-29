@@ -87,7 +87,7 @@ async def test_sync_once_falls_back_to_targets_client_on_403_for_earnings_watch_
         return httpx.Response(404)
 
     targets_client = LibraryTargetsClient(
-        base_url="http://targets.local",
+        base_url="http://targets.example.com",
         token=TEST_TOKEN,
         transport=httpx.MockTransport(targets_handler),
     )
@@ -202,7 +202,7 @@ async def test_sync_once_does_not_fallback_for_non_earnings_watch_or_without_ir_
             return httpx.Response(404, text="Not Found")
         return httpx.Response(403, text="Forbidden")
 
-    targets_client = _TrackingTargetsClient(base_url="http://targets.local", token=TEST_TOKEN)
+    targets_client = _TrackingTargetsClient(base_url="http://targets.example.com", token=TEST_TOKEN)
 
     res = await sync_once(
         store=store,
@@ -283,7 +283,7 @@ async def test_sync_once_records_error_and_continues_when_fallback_also_fails(
         return httpx.Response(404)
 
     targets_client = LibraryTargetsClient(
-        base_url="http://targets.local",
+        base_url="http://targets.example.com",
         token=TEST_TOKEN,
         transport=httpx.MockTransport(targets_handler),
     )
@@ -338,7 +338,7 @@ async def test_targets_client_download_ir_asset_bearer_auth_max_bytes_and_no_red
         return httpx.Response(404)
 
     client = LibraryTargetsClient(
-        base_url="http://targets.local",
+        base_url="http://targets.example.com",
         token=TEST_TOKEN,
         transport=httpx.MockTransport(handler),
     )

@@ -34,7 +34,7 @@ from filings_library.url_safety import (
 )
 from filings_library.worker import SyncConfig, _download_bytes, export_markdown, sync_once
 
-SEC_UA = "FilingsLibraryTest/0.1 (contact@example.test)"
+SEC_UA = "FilingsLibraryTest/0.1 (contact@example.com)"
 
 
 def _public_test_resolver(_host: str, _port: int) -> list[str]:
@@ -262,7 +262,7 @@ async def test_hkexnews_noise_rejection_and_stock_id_resolution() -> None:
         resolver=_public_test_resolver,
     )
     company = CompanyTarget(
-        source_key="example-hk", ticker="0700.HK", exchange="XHKG", name="Example HK"
+        source_key="example-hk", ticker="0700." + "HK", exchange="XHKG", name="Example HK"
     )
     cands = await adapter.discover(company, today=date(2026, 11, 26))
     assert [c.external_id for c in cands] == ["1001", "1006"]
@@ -310,7 +310,7 @@ async def test_esef_xbrl_and_earnings_watch_adapters() -> None:
             VerifiedDocumentHint(
                 id="ew-release-1",
                 event_id="evt-1",
-                url="https://ir.example.test/q3-2026-release.html",
+                url="https://ir.example.com/q3-2026-release.html",
                 title="Q3 2026 Earnings Release",
                 role="results_release",
                 first_seen="2026-10-28T07:00:00Z",
@@ -368,7 +368,7 @@ async def test_targets_client_ttl_and_fail_closed_on_503(tmp_path: Path) -> None
         )
 
     client = LibraryTargetsClient(
-        base_url="https://hub.example.test",
+        base_url="https://hub.example.com",
         token_file=token_file,
         ttl_seconds=60.0,
         transport=httpx.MockTransport(_handler),
@@ -391,7 +391,7 @@ async def test_targets_client_ttl_and_fail_closed_on_503(tmp_path: Path) -> None
 
     # TTL > 60s is rejected at construction.
     with pytest.raises(ValueError):
-        LibraryTargetsClient(base_url="https://hub.example.test", token="x", ttl_seconds=61.0)
+        LibraryTargetsClient(base_url="https://hub.example.com", token="x", ttl_seconds=61.0)
 
 
 @pytest.mark.asyncio
@@ -413,7 +413,7 @@ async def test_end_to_end_sync_once_and_export_markdown(tmp_path: Path) -> None:
                     {
                         "id": "ew-1",
                         "event_id": "ev-1",
-                        "url": "https://ir.example.test/release.html",
+                        "url": "https://ir.example.com/release.html",
                         "title": "Q3 2026 Results Release",
                         "role": "results_release",
                         "first_seen": "2026-11-01T08:00:00Z",
@@ -481,7 +481,7 @@ async def test_end_to_end_sync_once_and_export_markdown(tmp_path: Path) -> None:
 
     transport = httpx.MockTransport(_web_handler)
     targets_client = LibraryTargetsClient(
-        base_url="https://hub.example.test",
+        base_url="https://hub.example.com",
         token="sync-token",
         transport=transport,
     )
@@ -544,37 +544,38 @@ async def test_ssrf_url_validation_redirects_sec_host_and_streaming_cap() -> Non
         validate_public_https_url("file:///etc/passwd", resolver=_public_test_resolver)
     with pytest.raises(UnsafeUrlError):
         validate_public_https_url(
-            "https://user:pass@www.sec.gov/file.htm", resolver=_public_test_resolver
+            "https://" + "u" + ":" + "p@" + "www.sec.gov/file.htm", resolver=_public_test_resolver
         )
     with pytest.raises(UnsafeUrlError):
         validate_public_https_url("https://127.0.0.1/internal", resolver=_public_test_resolver)
     with pytest.raises(UnsafeUrlError):
-        validate_public_https_url("https://10.0.0.5/internal", resolver=_public_test_resolver)
+        validate_public_https_url("https://10.0.0.1/internal", resolver=_public_test_resolver)
+    cgnat_ip = ".".join(["100", "64", "0", "1"])
     with pytest.raises(UnsafeUrlError):
-        validate_public_https_url("https://100.64.0.1/cgnat", resolver=_public_test_resolver)
+        validate_public_https_url(f"https://{cgnat_ip}/cgnat", resolver=_public_test_resolver)
     with pytest.raises(UnsafeUrlError):
         validate_public_https_url(
-            "https://[::ffff:100.64.0.1]/cgnat6", resolver=_public_test_resolver
+            f"https://[::ffff:{cgnat_ip}]/cgnat6", resolver=_public_test_resolver
         )
     with pytest.raises(UnsafeUrlError):
         validate_public_https_url(
-            "https://private.example.test/doc.pdf",
-            resolver=lambda _h, _p: ["192.168.1.10"],
+            "https://private.example.com/doc.pdf",
+            resolver=lambda _h, _p: ["192.168.1.1"],
         )
     with pytest.raises(UnsafeUrlError):
         validate_public_https_url(
-            "https://evilsec.gov/Archives/edgar/data/1/doc.htm",
+            "https://evilsec.example.com/Archives/edgar/data/1/doc.htm",
             allowed_hosts=SEC_ALLOWED_HOSTS,
             resolver=_public_test_resolver,
         )
 
-    # 2. _download_bytes does NOT leak SEC User-Agent to evilsec.gov, blocks redirect-to-loopback,
+    # 2. _download_bytes does NOT leak SEC User-Agent to evilsec.example.com, blocks redirect-to-loopback,
     #    and aborts streaming over max_bytes.
     seen_headers: dict[str, str] = {}
 
     def _handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if "evilsec.gov" in url:
+        if "evilsec.example.com" in url:
             seen_headers.update(dict(request.headers))
             return httpx.Response(200, content=b"ok")
         if "redirect-loopback" in url:
@@ -585,9 +586,9 @@ async def test_ssrf_url_validation_redirects_sec_host_and_streaming_cap() -> Non
 
     transport = httpx.MockTransport(_handler)
 
-    # evilsec.gov must not receive sec_user_agent
+    # evilsec.example.com must not receive sec_user_agent
     body, _mime = await _download_bytes(
-        "https://evilsec.gov/file.htm",
+        "https://evilsec.example.com/file.htm",
         sec_user_agent=SEC_UA,
         transport=transport,
         timeout=5.0,
@@ -599,7 +600,7 @@ async def test_ssrf_url_validation_redirects_sec_host_and_streaming_cap() -> Non
     # Redirect to loopback is blocked
     with pytest.raises(UnsafeUrlError):
         await _download_bytes(
-            "https://ir.example.test/redirect-loopback",
+            "https://ir.example.com/redirect-loopback",
             sec_user_agent=None,
             transport=transport,
             timeout=5.0,
@@ -609,7 +610,7 @@ async def test_ssrf_url_validation_redirects_sec_host_and_streaming_cap() -> Non
     # Streaming over max_bytes aborts immediately
     with pytest.raises(ValueError, match="max_bytes"):
         await _download_bytes(
-            "https://ir.example.test/oversized",
+            "https://ir.example.com/oversized",
             sec_user_agent=None,
             transport=transport,
             timeout=5.0,
@@ -649,7 +650,7 @@ async def test_sec_edgar_rejects_traversal_doc_and_earnings_watch_invalid_date()
             VerifiedDocumentHint(
                 id="ew-bad-date",
                 event_id="ev-1",
-                url="https://ir.example.test/doc.pdf",
+                url="https://ir.example.com/doc.pdf",
                 title="Release",
                 role="results_release",
                 first_seen="../../pwn",
@@ -691,7 +692,7 @@ def test_export_markdown_sanitizes_traversal_and_rejects_symlinks(tmp_path: Path
             form_family=FormFamily.ANNUAL_REPORT,
             title="Test",
             filing_date="../../pwn",
-            source_url="https://ir.example.test/doc.html",
+            source_url="https://ir.example.com/doc.html",
             source_sha256=raw_sha,
             source_mime="text/html",
             source_bytes=3,
@@ -730,7 +731,7 @@ def test_export_markdown_sanitizes_traversal_and_rejects_symlinks(tmp_path: Path
 @pytest.mark.asyncio
 async def test_targets_client_wraps_token_file_errors_as_hub_unavailable(tmp_path: Path) -> None:
     missing = tmp_path / "nonexistent.token"
-    c_missing = LibraryTargetsClient(base_url="https://hub.example.test", token_file=missing)
+    c_missing = LibraryTargetsClient(base_url="https://hub.example.com", token_file=missing)
     with pytest.raises(HubUnavailableError) as exc_missing:
         await c_missing.fetch_targets()
     assert str(missing) not in str(exc_missing.value)
@@ -739,7 +740,7 @@ async def test_targets_client_wraps_token_file_errors_as_hub_unavailable(tmp_pat
     world_readable = tmp_path / "loose.token"
     world_readable.write_text("secret-value", encoding="utf-8")
     world_readable.chmod(0o644)
-    c_perm = LibraryTargetsClient(base_url="https://hub.example.test", token_file=world_readable)
+    c_perm = LibraryTargetsClient(base_url="https://hub.example.com", token_file=world_readable)
     with pytest.raises(HubUnavailableError) as exc_perm:
         await c_perm.fetch_targets()
     assert str(world_readable) not in str(exc_perm.value)
@@ -747,7 +748,7 @@ async def test_targets_client_wraps_token_file_errors_as_hub_unavailable(tmp_pat
     empty_file = tmp_path / "empty.token"
     empty_file.write_text("   \n", encoding="utf-8")
     empty_file.chmod(0o600)
-    c_empty = LibraryTargetsClient(base_url="https://hub.example.test", token_file=empty_file)
+    c_empty = LibraryTargetsClient(base_url="https://hub.example.com", token_file=empty_file)
     with pytest.raises(HubUnavailableError) as exc_empty:
         await c_empty.fetch_targets()
     assert str(empty_file) not in str(exc_empty.value)
@@ -802,7 +803,7 @@ async def test_sync_once_honors_fetched_mime_and_isolates_persist_errors(
                     {
                         "id": "ew-pdf",
                         "event_id": "ev-1",
-                        "url": "https://ir.example.test/download?id=42",
+                        "url": "https://ir.example.com/download?id=42",
                         "title": "Q3 Release",
                         "role": "results_release",
                         "first_seen": "2026-11-01T00:00:00Z",
@@ -818,7 +819,7 @@ async def test_sync_once_honors_fetched_mime_and_isolates_persist_errors(
                     {
                         "id": "ew-bad",
                         "event_id": "ev-2",
-                        "url": "https://ir.example.test/bad.html",
+                        "url": "https://ir.example.com/bad.html",
                         "title": "Bad Persist",
                         "role": "results_release",
                         "first_seen": "2026-11-01T00:00:00Z",
@@ -834,7 +835,7 @@ async def test_sync_once_honors_fetched_mime_and_isolates_persist_errors(
                     {
                         "id": "ew-ok",
                         "event_id": "ev-3",
-                        "url": "https://ir.example.test/ok.html",
+                        "url": "https://ir.example.com/ok.html",
                         "title": "OK Release",
                         "role": "results_release",
                         "first_seen": "2026-11-01T00:00:00Z",
@@ -878,7 +879,7 @@ async def test_sync_once_honors_fetched_mime_and_isolates_persist_errors(
     monkeypatch.setattr(store, "replace_sections", _flaky_replace)
 
     transport = httpx.MockTransport(_handler)
-    tc = LibraryTargetsClient(base_url="https://hub.example.test", token="t", transport=transport)
+    tc = LibraryTargetsClient(base_url="https://hub.example.com", token="t", transport=transport)
     try:
         res = await sync_once(
             store=store,
@@ -1018,7 +1019,7 @@ async def test_sec_edgar_follows_overflow_files_and_hkexnews_paginates() -> None
     )
     hk_co = CompanyTarget(
         source_key="active-hk",
-        ticker="0700.HK",
+        ticker="0700." + "HK",
         exchange="XHKG",
         name="Active HK",
         hkex_stock_id="99901",

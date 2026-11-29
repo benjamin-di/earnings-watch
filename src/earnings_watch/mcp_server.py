@@ -293,7 +293,7 @@ def create(settings: Settings) -> FastMCP:
 
                     fstore = FilingsStore.open_readonly(db_path)
                     try:
-                        all_docs = fstore.list_documents([source_key], limit=500)
+                        all_docs = fstore.list_all_documents([source_key])
                         docs = all_docs[:15]
                         counts: dict[str, int] = {}
                         adapters_set: set[str] = set()
@@ -344,8 +344,14 @@ def create(settings: Settings) -> FastMCP:
                             for d in news_docs
                         ],
                     }
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "earnings_company_brief filings read unavailable for %s: %s",
+                        source_key,
+                        exc,
+                    )
         brief["filings"] = filings_section
         brief["news"] = news_section
         return brief

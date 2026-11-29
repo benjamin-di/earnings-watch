@@ -179,11 +179,11 @@ def test_web_api_scope_isolation_and_strict_raw_sandboxing(tmp_path: Path) -> No
     app = create_http_app(
         svc,
         backend_bearer_token=BEARER,
-        allowed_hosts=["testserver", "localhost"],
+        allowed_hosts=["localhost", "localhost"],
         web_auth_resolver=_header_auth,
-        public_base_url="https://filings.example.test",
+        public_base_url="https://filings.example.com",
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
 
     # Unauthenticated fails closed with 401
     assert client.get("/api/me").status_code == 401
@@ -276,8 +276,8 @@ def test_helpers_hkex_cleanup_esef_chunking_diff_and_viewer_url() -> None:
         == "Annual Report"
     )
     assert (
-        build_viewer_url("https://filings.example.test/", "doc1", locator="item:7", query="margin")
-        == "https://filings.example.test/d/doc1?loc=item%3A7&q=margin"
+        build_viewer_url("https://filings.example.com/", "doc1", locator="item:7", query="margin")
+        == "https://filings.example.com/d/doc1?loc=item%3A7&q=margin"
     )
 
     huge_md = "\n\n".join(
@@ -440,7 +440,7 @@ def test_xbrl_comparative_years_q4_filter_asc606_and_xlsx_filename() -> None:
         form_family=FormFamily.DATABOOK,
         title="Databook",
         filing_date="2026-11-01",
-        source_url="https://ir.example.test/d.xlsx",
+        source_url="https://ir.example.com/d.xlsx",
         source_sha256="0" * 64,
         source_mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         source_bytes=100,
@@ -558,11 +558,11 @@ def test_suite_switcher_payload_and_auxiliary_pages(
     app = create_http_app(
         svc,
         backend_bearer_token=BEARER,
-        allowed_hosts=["testserver", "localhost"],
+        allowed_hosts=["localhost", "localhost"],
         browser_auth=auth,
         public_base_url="https://filings.example.com",
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
 
     # Unauthenticated /api/me stays fail-closed 401
     assert client.get("/api/me").status_code == 401
@@ -601,12 +601,12 @@ def test_suite_switcher_payload_and_auxiliary_pages(
     app_missing = create_http_app(
         svc,
         backend_bearer_token=BEARER,
-        allowed_hosts=["testserver", "localhost"],
+        allowed_hosts=["localhost", "localhost"],
         browser_auth=auth,
         public_base_url="https://filings.example.com",
         static_dir=empty_static,
     )
-    client_missing = TestClient(app_missing)
+    client_missing = TestClient(app_missing, base_url="http://localhost")
     client_missing.cookies.set(auth.cookie, sid)
     fallback = client_missing.get("/")
     assert fallback.status_code == 503
@@ -636,12 +636,12 @@ def test_suite_switcher_payload_and_auxiliary_pages(
         app_no_suite = create_http_app(
             svc,
             backend_bearer_token=BEARER,
-            allowed_hosts=["testserver", "localhost"],
+            allowed_hosts=["localhost", "localhost"],
             browser_auth=auth_no_suite,
             public_base_url="https://filings.example.com",
             static_dir=empty_static,
         )
-        client_no_suite = TestClient(app_no_suite)
+        client_no_suite = TestClient(app_no_suite, base_url="http://localhost")
         client_no_suite.cookies.set(auth_no_suite.cookie, sid)
         me_no_suite = client_no_suite.get("/api/me")
         assert me_no_suite.status_code == 200
@@ -677,11 +677,11 @@ def test_connections_home_redirects_and_oidc_callback_lands_on_root(
     app = create_http_app(
         svc,
         backend_bearer_token=BEARER,
-        allowed_hosts=["testserver", "localhost"],
+        allowed_hosts=["localhost", "localhost"],
         browser_auth=auth,
         public_base_url="https://filings.example.com",
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
 
     # Unauthenticated /connections and /connections/ redirect to /connections/login with no-store
     for legacy_path in ("/connections", "/connections/"):

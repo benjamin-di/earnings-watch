@@ -14,7 +14,7 @@ async def test_mcp_tools_prompts_resource_and_readonly_annotations(seeded):
     open(seeded).watch("ALPHA")
     async with Client(create(seeded)) as client:
         tools = await client.list_tools()
-        assert len(tools) == 10
+        assert len(tools) == 11
         assert {t.name for t in tools} >= {
             "earnings_calendar_plan",
             "earnings_calendar_ack",

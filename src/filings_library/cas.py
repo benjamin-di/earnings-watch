@@ -29,13 +29,15 @@ def validate_sha256(digest: str) -> str:
 class ContentAddressedStore:
     """Immutable SHA-256 CAS stored at `<root>/objects/sha256/<aa>/<sha256>`."""
 
-    def __init__(self, root: Path | str) -> None:
+    def __init__(self, root: Path | str, *, readonly: bool = False) -> None:
         self._root = Path(root)
+        self._readonly = readonly
         if self._root.is_symlink():
             raise SymlinkRejectedError(f"CAS root must not be a symlink: {self._root}")
         self._objects_dir = self._root / "objects" / "sha256"
         self._assert_no_symlink_under_root(self._objects_dir)
-        self._objects_dir.mkdir(parents=True, exist_ok=True)
+        if not readonly:
+            self._objects_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def root(self) -> Path:

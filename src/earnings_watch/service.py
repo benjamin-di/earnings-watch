@@ -542,7 +542,7 @@ class PersonService:
         if not query or len(query) > 120:
             raise EarningsError("invalid_argument", "company must be a non-empty key or ticker")
         effective_holdings = self._effective_include_holdings(include_holdings)
-        follows = effective_follows(self.person.path, self.person.person)
+        follows = self.person.follows()
         if not effective_holdings:
             follows = [row for row in follows if not row["origin"].startswith("holdings:")]
         allowed_keys = {row["source_key"] for row in follows if row.get("source_key")}

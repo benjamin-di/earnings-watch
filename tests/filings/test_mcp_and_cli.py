@@ -195,7 +195,7 @@ async def _mcp_call(
     *,
     token: str | None = VALID_BEARER,
     subject: str | None = "bob",
-    host: str = "testserver",
+    host: str = "localhost",
 ) -> httpx.Response:
     headers: dict[str, str] = {
         "Accept": "application/json, text/event-stream",
@@ -242,13 +242,13 @@ async def test_http_health_auth_host_and_cache_control(tmp_path: Path) -> None:
         app = create_http_app(
             service,
             backend_bearer_token=VALID_BEARER,
-            allowed_hosts=["testserver"],
+            allowed_hosts=["localhost"],
         )
 
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
-                base_url="http://testserver",
+                base_url="http://localhost",
             ) as client:
                 # 1. GET /health works with no auth and sets Cache-Control: no-store
                 health = await client.get("/health")
@@ -290,7 +290,7 @@ async def test_http_health_auth_host_and_cache_control(tmp_path: Path) -> None:
                     headers=httpx.Headers(
                         [
                             (b"accept", b"application/json, text/event-stream"),
-                            (b"host", b"testserver"),
+                            (b"host", b"localhost"),
                             (b"authorization", b"Bearer caf\xe9-" + (b"x" * 32)),
                             (b"x-fleet-subject", b"bob"),
                         ]
@@ -310,7 +310,7 @@ async def test_http_health_auth_host_and_cache_control(tmp_path: Path) -> None:
                     "/mcp",
                     headers=[
                         ("Accept", "application/json, text/event-stream"),
-                        ("Host", "testserver"),
+                        ("Host", "localhost"),
                         ("Authorization", f"Bearer {VALID_BEARER}"),
                         ("Authorization", f"Bearer {VALID_BEARER}"),
                         ("X-Fleet-Subject", "bob"),
@@ -330,7 +330,7 @@ async def test_http_health_auth_host_and_cache_control(tmp_path: Path) -> None:
                     "/mcp",
                     headers=[
                         ("Accept", "application/json, text/event-stream"),
-                        ("Host", "testserver"),
+                        ("Host", "localhost"),
                         ("Authorization", f"Bearer {VALID_BEARER}"),
                         ("X-Fleet-Subject", "bob"),
                         ("X-Fleet-Subject", "alice"),
@@ -357,19 +357,19 @@ async def test_mcp_token_file_error_returns_503_without_path_leak(tmp_path: Path
     missing_token = tmp_path / "secret-dir" / "missing.token"
     try:
         targets_client = LibraryTargetsClient(
-            base_url="https://hub.example.test",
+            base_url="https://hub.example.com",
             token_file=missing_token,
         )
         service = FilingsService(store, cas, TargetsScopeResolver(targets_client))
         app = create_http_app(
             service,
             backend_bearer_token=VALID_BEARER,
-            allowed_hosts=["testserver"],
+            allowed_hosts=["localhost"],
         )
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
-                base_url="http://testserver",
+                base_url="http://localhost",
             ) as client:
                 resp = await _mcp_call(client, "filings_list_companies", subject="bob")
                 assert resp.status_code == 503
@@ -391,12 +391,12 @@ async def test_http_unconfigured_or_short_bearer_fails_closed(
         app = create_http_app(
             service,
             backend_bearer_token=bad_configured_token,
-            allowed_hosts=["testserver"],
+            allowed_hosts=["localhost"],
         )
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
-                base_url="http://testserver",
+                base_url="http://localhost",
             ) as client:
                 # Even if client echoes the exact short configured token, must fail closed 401.
                 resp = await _mcp_call(
@@ -424,13 +424,13 @@ async def test_mcp_multi_user_isolation_all_six_tools(tmp_path: Path) -> None:
         app = create_http_app(
             service,
             backend_bearer_token=VALID_BEARER,
-            allowed_hosts=["testserver"],
+            allowed_hosts=["localhost"],
         )
 
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
-                base_url="http://testserver",
+                base_url="http://localhost",
             ) as client:
                 # 1. filings_list_companies
                 bob_cos = _extract_mcp_result(
@@ -566,12 +566,12 @@ async def test_hub_unavailable_fails_closed_service_and_http(tmp_path: Path) -> 
         app = create_http_app(
             service,
             backend_bearer_token=VALID_BEARER,
-            allowed_hosts=["testserver"],
+            allowed_hosts=["localhost"],
         )
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
-                base_url="http://testserver",
+                base_url="http://localhost",
             ) as client:
                 for tool_name, args in [
                     ("filings_list_companies", {}),

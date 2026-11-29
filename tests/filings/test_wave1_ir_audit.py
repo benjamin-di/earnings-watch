@@ -27,7 +27,7 @@ from filings_library.store import FilingsStore
 from filings_library.targets_client import LibraryTargetsClient
 from filings_library.worker import SyncConfig, sync_once
 
-SEC_UA = "FilingsLibraryTest/0.1 (contact@example.test)"
+SEC_UA = "FilingsLibraryTest/0.1 (contact@example.com)"
 
 
 def _public_resolver(_host: str, _port: int) -> list[str]:
@@ -79,7 +79,7 @@ def test_startup_migration_purges_issuer_ir_and_ir_gap_backfill_idempotently(
             title, filing_date, language, source_url, source_sha256, source_mime,
             source_bytes, refetchable, is_amendment, created_at
         ) VALUES (?, ?, 'issuer_ir', ?, 'presentation', 'presentation',
-                  'Legacy Deck', '2026-01-10', 'en', 'https://ir.example.test/deck.pdf',
+                  'Legacy Deck', '2026-01-10', 'en', 'https://ir.example.com/deck.pdf',
                   ?, 'application/pdf', 24, 0, 0, '2026-01-10T00:00:00Z')
         """,
         ("doc-ir-1", "example-us", "ir-1", ir_sha),
@@ -421,7 +421,7 @@ async def test_per_issuer_max_docs_prioritizes_financial_filings_and_preserves_s
     res = await sync_once(
         store=store,
         cas=cas,
-        targets_client=_StaticTargets(base_url="http://targets.local", token="t" * 40),
+        targets_client=_StaticTargets(base_url="http://targets.example.com", token="t" * 40),
         extractor_client=ExtractorClient.in_process(),
         config=SyncConfig(per_issuer_max_docs=3, sec_user_agent=SEC_UA),
         download_transport=httpx.MockTransport(handler),
@@ -495,7 +495,7 @@ async def test_cross_adapter_sha256_and_url_deduplication(tmp_path: Path) -> Non
                     # Different URL, identical SHA-256 content
                     VerifiedDocumentHint(
                         id="ew-dup-sha",
-                        url="https://ir.example.test/q3-copy.html",
+                        url="https://ir.example.com/q3-copy.html",
                         title="Q3 2026 Copy",
                         role="results_release",
                         published_date="2026-10-30",
@@ -514,7 +514,7 @@ async def test_cross_adapter_sha256_and_url_deduplication(tmp_path: Path) -> Non
     res = await sync_once(
         store=store,
         cas=cas,
-        targets_client=_StaticTargets(base_url="http://targets.local", token="t" * 40),
+        targets_client=_StaticTargets(base_url="http://targets.example.com", token="t" * 40),
         extractor_client=ExtractorClient.in_process(),
         config=SyncConfig(sec_user_agent=SEC_UA),
         download_transport=httpx.MockTransport(handler),
@@ -790,7 +790,7 @@ async def test_asx_adapter_markitdigital_and_html_fallback_and_worker(tmp_path: 
     res = await sync_once(
         store=store,
         cas=cas,
-        targets_client=_AsxTargets(base_url="http://targets.local", token="t" * 40),
+        targets_client=_AsxTargets(base_url="http://targets.example.com", token="t" * 40),
         extractor_client=ExtractorClient.in_process(),
         config=SyncConfig(),
         download_transport=httpx.MockTransport(sync_handler),

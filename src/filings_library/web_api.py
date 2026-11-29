@@ -11,7 +11,7 @@ import hashlib
 import html
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -552,6 +552,7 @@ def build_web_routes(
     include_root_route: bool = True,
     include_connections_routes: bool = True,
     spa_prefix_route: str | None = None,
+    admission_check: Callable[[Request], Awaitable[Response | None]] | None = None,
 ) -> list[BaseRoute]:
     """Build Starlette routes for the strictly read-only Web Workspace and JSON API."""
     resolved_static = static_dir or WEB_STATIC_DIR
@@ -607,6 +608,7 @@ def build_web_routes(
                 "covered_companies": sum(1 for c in st["companies"] if c["document_count"] > 0),
                 "total_documents": sum(int(c["document_count"]) for c in st["companies"]),
                 "public_base_url": public_base_url or "",
+                "allow_inline_html": allow_inline_html,
                 "has_logout": browser_auth is not None,
                 "suite": suite_payload,
             }
@@ -1086,23 +1088,47 @@ def build_web_routes(
             headers={"Cache-Control": "no-store"},
         )
 
+    def _guard(
+        handler: Callable[[Request], Awaitable[Response]],
+    ) -> Callable[[Request], Awaitable[Response]]:
+        if admission_check is None:
+            return handler
+
+        async def _wrapped(request: Request) -> Response:
+            who = _resolve_identity(request)
+            if who and who.get("sub"):
+                denied = await admission_check(request)
+                if denied is not None:
+                    return denied
+            return await handler(request)
+
+        return _wrapped
+
     routes: list[BaseRoute] = [
-        Route("/api/me", _api_me, methods=["GET"]),
-        Route("/api/companies", _api_companies, methods=["GET"]),
-        Route("/api/companies/{source_key}/facts", _api_company_facts, methods=["GET"]),
-        Route("/api/documents", _api_documents, methods=["GET"]),
-        Route("/api/documents/{document_id}", _api_document_detail, methods=["GET"]),
-        Route("/api/documents/{document_id}/section", _api_document_section, methods=["GET"]),
-        Route("/api/documents/{document_id}/diff/{other_id}", _api_document_diff, methods=["GET"]),
-        Route("/api/documents/{document_id}/raw", _api_document_raw, methods=["GET"]),
-        Route("/api/search", _api_search, methods=["GET"]),
+        Route("/api/me", _guard(_api_me), methods=["GET"]),
+        Route("/api/companies", _guard(_api_companies), methods=["GET"]),
+        Route("/api/companies/{source_key}/facts", _guard(_api_company_facts), methods=["GET"]),
+        Route("/api/documents", _guard(_api_documents), methods=["GET"]),
+        Route("/api/documents/{document_id}", _guard(_api_document_detail), methods=["GET"]),
+        Route(
+            "/api/documents/{document_id}/section",
+            _guard(_api_document_section),
+            methods=["GET"],
+        ),
+        Route(
+            "/api/documents/{document_id}/diff/{other_id}",
+            _guard(_api_document_diff),
+            methods=["GET"],
+        ),
+        Route("/api/documents/{document_id}/raw", _guard(_api_document_raw), methods=["GET"]),
+        Route("/api/search", _guard(_api_search), methods=["GET"]),
         Route("/assets/{asset_path:path}", _serve_asset, methods=["GET"]),
-        Route("/d/{document_id}", _serve_spa, methods=["GET"]),
+        Route("/d/{document_id}", _guard(_serve_spa), methods=["GET"]),
     ]
     if spa_prefix_route:
         clean_prefix = spa_prefix_route.rstrip("/")
-        routes.append(Route(clean_prefix, _serve_spa, methods=["GET"]))
-        routes.append(Route(f"{clean_prefix}/", _serve_spa, methods=["GET"]))
+        routes.append(Route(clean_prefix, _guard(_serve_spa), methods=["GET"]))
+        routes.append(Route(f"{clean_prefix}/", _guard(_serve_spa), methods=["GET"]))
     if include_connections_routes:
         routes.append(Route("/connections", _connections_home, methods=["GET"]))
         routes.append(Route("/connections/", _connections_home, methods=["GET"]))

@@ -138,7 +138,7 @@ class ExtractorClient:
     def __init__(
         self,
         *,
-        base_url: str = "http://extractor.local",
+        base_url: str = "http://localhost",
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 120.0,
     ) -> None:
@@ -149,7 +149,7 @@ class ExtractorClient:
     @classmethod
     def in_process(cls) -> ExtractorClient:
         return cls(
-            base_url="http://extractor.local",
+            base_url="http://localhost",
             transport=httpx.ASGITransport(app=create_extractor_app()),
         )
 

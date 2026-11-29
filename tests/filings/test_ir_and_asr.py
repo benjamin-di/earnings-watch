@@ -218,7 +218,7 @@ async def test_sync_ingests_pptx_webcast_asr_and_official_transcript_supersedes_
         return raw_asr, doc
 
     targets_client = LibraryTargetsClient(
-        base_url="http://hub.local",
+        base_url="http://hub.example.com",
         token="t" * 32,
         transport=httpx.MockTransport(targets_handler),
         ttl_seconds=0.0,

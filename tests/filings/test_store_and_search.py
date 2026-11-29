@@ -57,7 +57,7 @@ def _make_doc(
         title=f"{source_key} {form_type}",
         filing_date=filing_date,
         period_end=period_end,
-        source_url=f"https://example.test/filings/{doc_id}.htm",
+        source_url=f"https://example.com/filings/{doc_id}.htm",
         source_sha256=sha,
         source_mime="text/html",
         source_bytes=source_bytes,

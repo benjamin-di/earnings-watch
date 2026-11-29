@@ -343,7 +343,7 @@ async def test_extractor_streaming_413_rejects_oversized_payload(
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=asgi_app),
-        base_url="http://extractor.local",
+        base_url="http://extractor.example.com",
     ) as client:
         # 1. Early rejection via Content-Length header
         resp_cl = await client.post(

@@ -222,7 +222,7 @@ class FilingsStore:
             resolved = self._db_path.resolve()
             if not resolved.is_file():
                 raise FileNotFoundError(f"Filings database does not exist: {resolved}")
-            uri = f"file:{resolved}?mode=ro"
+            uri = f"{resolved.as_uri()}?mode=ro"
             self._conn = sqlite3.connect(
                 uri,
                 uri=True,
@@ -236,9 +236,9 @@ class FilingsStore:
                 self._conn.execute("PRAGMA query_only = ON;")
                 row = self._conn.execute("PRAGMA user_version;").fetchone()
                 version = int(row[0]) if row is not None else 0
-                if version > SCHEMA_VERSION:
+                if version != SCHEMA_VERSION:
                     raise RuntimeError(
-                        f"Unsupported filings schema version {version} > {SCHEMA_VERSION}"
+                        f"Unsupported filings schema version {version} != {SCHEMA_VERSION}"
                     )
             except Exception:
                 self._conn.close()

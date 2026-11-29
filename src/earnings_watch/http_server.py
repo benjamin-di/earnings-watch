@@ -68,14 +68,37 @@ class AuthenticatedApp:
                     await stack.enter_async_context(
                         self.filings_mcp.router.lifespan_context(self.filings_mcp)
                     )
-                yield
+                try:
+                    yield
+                finally:
+                    if self._filings_service is not None:
+                        self._filings_service.store.close()
 
         self.app = Starlette(routes=[Mount("/", app=main)], lifespan=lifespan)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        headers = dict(scope.get("headers", []))
+        header_lists: dict[bytes, list[bytes]] = {}
+        for k, v in scope.get("headers", []):
+            header_lists.setdefault(k.lower(), []).append(v)
+        no_store = {"Cache-Control": "no-store"}
+        if len(header_lists.get(b"authorization", [])) > 1:
+            return await JSONResponse(
+                {"error": "unauthorized", "detail": "Duplicate Authorization header"},
+                401,
+                headers=no_store,
+            )(scope, receive, send)
+        if (
+            len(header_lists.get(b"x-fleet-subject", [])) > 1
+            or len(header_lists.get(b"x-fleet-person", [])) > 1
+        ):
+            return await JSONResponse(
+                {"error": "forbidden", "detail": "Duplicate identity header"},
+                403,
+                headers=no_store,
+            )(scope, receive, send)
+        headers = {k: vals[0] for k, vals in header_lists.items()}
         host = headers.get(b"host", b"").decode("latin-1").lower()
         allowed = self.settings.allowed_hosts
         host_only = host.rsplit(":", 1)[0] if ":" in host and not host.endswith("]") else host
@@ -121,14 +144,19 @@ class AuthenticatedApp:
                 for t in filings_tokens
             )
             if not valid_filings:
-                return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+                return await JSONResponse({"error": "unauthorized"}, 401, headers=no_store)(
+                    scope, receive, send
+                )
             subject = headers.get(b"x-fleet-subject", b"").decode("latin-1").strip()
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}", subject):
-                return await JSONResponse({"error": "forbidden"}, 403)(scope, receive, send)
+                return await JSONResponse({"error": "forbidden"}, 403, headers=no_store)(
+                    scope, receive, send
+                )
             if self.filings_mcp is None:
                 return await JSONResponse(
                     {"error": "filings_unavailable", "detail": "Filings store is not available"},
                     503,
+                    headers=no_store,
                 )(scope, receive, send)
             filings_path = True
             filings_subject = subject

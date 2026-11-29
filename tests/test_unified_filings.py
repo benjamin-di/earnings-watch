@@ -37,7 +37,7 @@ def _seed_dual_dbs(tmp_path: Path) -> tuple[Settings, Path, Path]:
     settings = Settings(
         data_dir=ew_dir,
         filings_data_dir=fl_dir,
-        allowed_hosts=["testserver", "localhost", "127.0.0.1"],
+        allowed_hosts=["localhost", "localhost", "127.0.0.1"],
         backend_tokens_env=["TEST_EW_MCP_TOKEN"],
         filings_backend_tokens_env=["TEST_FL_MCP_TOKEN"],
         directory_required=True,
@@ -169,12 +169,19 @@ def test_filings_store_open_readonly_sidecars_absent_and_schema_guard(tmp_path: 
     finally:
         rw.close()
 
-    # Fail closed when filings DB has a newer user_version.
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1};")
-    conn.close()
-    with pytest.raises(RuntimeError, match="Unsupported filings schema version"):
-        FilingsStore.open_readonly(db_path)
+    # Fail closed when filings DB has a newer OR uninitialized (0) user_version.
+    for bad_ver in (SCHEMA_VERSION + 1, 0):
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(f"PRAGMA user_version = {bad_ver};")
+        conn.close()
+        with pytest.raises(RuntimeError, match="Unsupported filings schema version"):
+            FilingsStore.open_readonly(db_path)
+
+    # ContentAddressedStore(readonly=True) never tries to create missing directories.
+    missing_cas_root = tmp_path / "ro-missing-cas"
+    missing_cas_root.mkdir()
+    ro_cas = ContentAddressedStore(missing_cas_root, readonly=True)
+    assert not ro_cas.objects_dir.exists()
 
 
 def test_open_optional_filings_service_tolerates_missing_db(tmp_path: Path):
@@ -240,7 +247,7 @@ async def test_per_path_mcp_auth_rejects_cross_token_use(tmp_path: Path, monkeyp
     headers_base = {"Accept": "application/json, text/event-stream"}
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client:
         # Filings token MUST be rejected on /mcp and /monitor/mcp.
         r1 = await client.post(
@@ -279,6 +286,55 @@ async def test_per_path_mcp_auth_rejects_cross_token_use(tmp_path: Path, monkeyp
             headers={**headers_base, "Authorization": f"Bearer {fl_tok}"},
         )
         assert r4.status_code == 403
+
+        # Duplicate Authorization or X-Fleet-Subject headers MUST fail closed.
+        dup_auth_status: list[int] = []
+        dup_subj_status: list[int] = []
+
+        async def _send_auth(msg):
+            if msg["type"] == "http.response.start":
+                dup_auth_status.append(msg["status"])
+
+        async def _send_subj(msg):
+            if msg["type"] == "http.response.start":
+                dup_subj_status.append(msg["status"])
+
+        async def _recv():
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        await app(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/filings/mcp",
+                "headers": [
+                    (b"host", b"localhost"),
+                    (b"authorization", b"Bearer invalid"),
+                    (b"authorization", f"Bearer {fl_tok}".encode()),
+                    (b"x-fleet-subject", b"alice"),
+                ],
+            },
+            _recv,
+            _send_auth,
+        )
+        assert dup_auth_status == [401]
+
+        await app(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/filings/mcp",
+                "headers": [
+                    (b"host", b"localhost"),
+                    (b"authorization", f"Bearer {fl_tok}".encode()),
+                    (b"x-fleet-subject", b"bob"),
+                    (b"x-fleet-subject", b"alice"),
+                ],
+            },
+            _recv,
+            _send_subj,
+        )
+        assert dup_subj_status == [403]
 
         # Valid filings token + subject reaches filings MCP cleanly.
         async with app.app.router.lifespan_context(app.app):
@@ -352,7 +408,7 @@ async def test_unified_web_raw_html_is_attachment_only_and_calendar_news_work(tm
 
     app = create_app(settings, "gateway", auth=FakeAuth())
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
     ) as client:
         # Raw HTML MUST be served as attachment (never inline text/html) on the write origin.
         raw_resp = await client.get("/api/documents/doc-acme-10k/raw")
@@ -372,3 +428,21 @@ async def test_unified_web_raw_html_is_attachment_only_and_calendar_news_work(tm
         news_data = news_resp.json()
         assert news_data["mode"] == "regulatory_v0"
         assert len(news_data["items"]) == 1
+
+    # Disabled/unadmitted subject MUST get 403 across /filings, /d/{id}, /api/me, and /api/companies.
+    class DisabledDirectory:
+        async def resolve(self, subject: str) -> dict:
+            return {"admitted": False, "disabled": True, "portfolio_admitted": False}
+
+    app_denied = create_app(
+        settings.model_copy(update={"directory_required": True}),
+        "gateway",
+        auth=FakeAuth(),
+        directory=DisabledDirectory(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_denied), base_url="http://localhost"
+    ) as client:
+        for path in ("/filings", "/d/doc-acme-10k", "/api/me", "/api/companies"):
+            resp = await client.get(path)
+            assert resp.status_code == 403, f"expected 403 on {path}, got {resp.status_code}"

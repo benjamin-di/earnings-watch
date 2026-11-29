@@ -72,7 +72,7 @@ async def test_targets_client_accepts_schema_v2_and_typed_ir_urls() -> None:
         return httpx.Response(200, json=v2_payload)
 
     client = LibraryTargetsClient(
-        base_url="http://targets.local",
+        base_url="http://targets.example.com",
         token="t" * 40,
         transport=httpx.MockTransport(handler),
     )
@@ -132,8 +132,8 @@ async def test_sync_once_does_not_enqueue_retired_ir_gap_backfill_job(
                 sections=[ExtractedSection(locator="page:1", ordinal=1, markdown="")],
             )
 
-    targets = _StaticTargets(base_url="http://targets.local", token="t" * 40)
-    extractor = _NoopExtractor(base_url="http://extractor.local")
+    targets = _StaticTargets(base_url="http://targets.example.com", token="t" * 40)
+    extractor = _NoopExtractor(base_url="http://extractor.example.com")
 
     await sync_once(
         store=store,

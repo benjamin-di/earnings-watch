@@ -91,6 +91,6 @@ def open_optional_filings_service(
     except ImportError:
         return None
     store = FilingsStore.open_readonly(db_path)
-    cas = ContentAddressedStore(data_dir)
+    cas = ContentAddressedStore(data_dir, readonly=True)
     resolver = InProcessScopeResolver(settings, directory=directory)
     return FilingsService(store=store, cas=cas, scope_resolver=resolver)
