@@ -552,7 +552,12 @@ def test_company_header_formats_adapters_next_pill_and_manage_link() -> None:
 def test_mobile_master_detail_and_dossier_tabs_css() -> None:
     css_path = Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
     css = css_path.read_text(encoding="utf-8")
-    assert ".dossier-tabs {" in css
+    assert ".matrix-pane > * {\n  flex-shrink: 0;\n}" in css
+    dossier_start = css.index(".dossier-tabs {")
+    dossier_end = css.index("}", dossier_start)
+    dossier_block = css[dossier_start:dossier_end]
+    assert "flex: 0 0 auto;" in dossier_block
+    assert "overflow-x: auto" not in dossier_block
     assert ".dossier-tab.active {" in css
     mobile_idx = css.index("@media (max-width: 860px)")
     mobile_block = css[mobile_idx:]

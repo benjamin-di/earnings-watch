@@ -559,11 +559,15 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
 .company-row-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 
 .matrix-pane {
+  min-width: 0;
   overflow-y: auto;
   padding: 22px 26px 40px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+.matrix-pane > * {
+  flex-shrink: 0;
 }
 .matrix-head {
   display: flex;
@@ -604,11 +608,12 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
 }
 .dossier-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  flex: 0 0 auto;
   gap: 6px;
   border-bottom: 1px solid var(--rule);
   margin-top: -4px;
-  overflow-x: auto;
 }
 .dossier-tab {
   background: transparent;
