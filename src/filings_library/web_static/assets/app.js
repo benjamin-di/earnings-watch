@@ -1031,6 +1031,132 @@ function formatShortDate(iso) {
   return raw.length >= 10 ? raw.slice(0, 10) : raw;
 }
 
+function renderNewsArticleCard(a) {
+  const pubDate = formatShortDate(a.published || a.retrieved_at || a.linked_at);
+  const safeUrl = isSafeHttpsUrl(a.url) ? a.url : "";
+  const hasFullText = Boolean(a.id);
+  const verifiedBadge = a.verified ? `<span class="badge badge-green">Verified</span>` : "";
+  const originBadge = !hasFullText
+    ? `<span class="badge badge-muted">${a.verified ? "Brief" : "External"}</span>`
+    : "";
+  const summaryHtml = a.gist
+    ? `<div class="news-article-item-gist">${esc(a.gist)}</div>`
+    : a.snippet
+      ? `<div class="news-article-item-snippet">${esc(a.snippet)}</div>`
+      : "";
+  const metaHtml = `
+    <div class="news-article-item-head">
+      <span class="badge badge-blue">${esc((a.provider || "news").toUpperCase())}</span>
+      <span class="mono news-article-date">${esc(pubDate)}</span>
+      ${verifiedBadge}
+      ${originBadge}
+      ${a.section ? `<span class="badge badge-muted">${esc(a.section)}</span>` : ""}
+      ${a.word_count ? `<span class="news-article-words">${a.word_count.toLocaleString()} words</span>` : ""}
+      ${
+        hasFullText && safeUrl
+          ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="news-article-ext" data-ext-link="1" title="Open original article">Original ↗</a>`
+          : !hasFullText && safeUrl
+            ? `<span class="news-article-ext">Open ↗</span>`
+            : ""
+      }
+    </div>
+    <div class="news-article-item-title">${esc(a.headline || a.id || a.url || "")}</div>
+    ${summaryHtml}
+  `;
+  if (hasFullText) {
+    return `
+      <div class="news-article-item" data-open-article="${esc(a.id)}" role="button" tabindex="0">
+        ${metaHtml}
+      </div>
+    `;
+  }
+  if (safeUrl) {
+    return `
+      <a class="news-article-item news-article-item-external" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">
+        ${metaHtml}
+      </a>
+    `;
+  }
+  return `
+    <div class="news-article-item news-article-item-external">
+      ${metaHtml}
+    </div>
+  `;
+}
+
+export function renderCompanyNewsHtml(newsData) {
+  const articles = newsData?.articles || [];
+  const mentions = newsData?.mentions || [];
+  const archiveAvailable = Boolean(newsData?.news_archive_available);
+  const items = newsData?.items || [];
+  const digestsUrl = newsData?.digests_url;
+  const header =
+    digestsUrl && isSafeHttpsUrl(digestsUrl)
+      ? `<div class="doc-sub" style="margin-bottom:0.75rem"><a href="${esc(digestsUrl)}" target="_blank" rel="noopener noreferrer">Open Signal Briefs digests ↗</a></div>`
+      : "";
+
+  let articlesSection = "";
+  if (archiveAvailable || articles.length || mentions.length) {
+    const cards = articles.length
+      ? `<div class="news-article-list">
+          ${articles.map((a) => renderNewsArticleCard(a)).join("")}
+        </div>`
+      : `<div class="empty-state">No company news articles match this company yet.</div>`;
+    const mentionsDrawer = mentions.length
+      ? `
+      <details class="news-mentions-drawer">
+        <summary>Mentioned in <span class="badge badge-muted">${mentions.length}</span></summary>
+        <div class="news-article-list">
+          ${mentions.map((m) => renderNewsArticleCard(m)).join("")}
+        </div>
+      </details>
+    `
+      : "";
+    articlesSection = `
+      <div class="news-section">
+        <div class="news-section-head">Company News <span class="badge badge-muted">${articles.length}</span></div>
+        ${cards}
+        ${mentionsDrawer}
+      </div>
+    `;
+  }
+
+  const regulatorySection = `
+    <div class="news-section">
+      <div class="news-section-head">Regulatory &amp; IR Announcements (6-K / 8-K / HKEX / ASX / IR) <span class="badge badge-muted">${items.length}</span></div>
+      ${
+        items.length
+          ? `
+        <div class="filing-table-wrap">
+          <table class="filing-table">
+            <thead>
+              <tr><th>Date</th><th>Form</th><th>Title</th><th>Source</th></tr>
+            </thead>
+            <tbody>
+              ${items
+                .map(
+                  (d) => `
+                <tr data-open-doc="${esc(d.document_id)}">
+                  <td class="mono">${esc(d.filing_date || "—")}</td>
+                  <td><span class="badge badge-blue">${esc(d.form_type || "")}</span></td>
+                  <td>${esc(d.title || d.form_type)}</td>
+                  <td><span class="badge badge-muted">${esc(d.adapter || "")}</span></td>
+                </tr>
+              `
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+          : `<div class="empty-state">No regulatory announcements stored for this company yet.</div>`
+      }
+    </div>
+  `;
+
+  return `${header}${articlesSection}${regulatorySection}`;
+}
+
 function renderCompanyNewsPane() {
   if (!state.companyNews) {
     return `<div class="empty-state">Loading corporate news…</div>`;
@@ -1070,86 +1196,7 @@ function renderCompanyNewsPane() {
       </div>
     `;
   }
-
-  const articles = state.companyNews.articles || [];
-  const archiveAvailable = Boolean(state.companyNews.news_archive_available);
-  const items = state.companyNews.items || [];
-  const digestsUrl = state.companyNews.digests_url;
-  const header = digestsUrl
-    ? `<div class="doc-sub" style="margin-bottom:0.75rem"><a href="${esc(digestsUrl)}" target="_blank" rel="noopener noreferrer">Open Signal Briefs digests ↗</a></div>`
-    : "";
-
-  let articlesSection = "";
-  if (archiveAvailable || articles.length) {
-    const cards = articles.length
-      ? `<div class="news-article-list">
-          ${articles
-            .map((a) => {
-              const pubDate = formatShortDate(a.published || a.retrieved_at);
-              const safeUrl = isSafeHttpsUrl(a.url) ? a.url : "";
-              return `
-                <div class="news-article-item" data-open-article="${esc(a.id)}" role="button" tabindex="0">
-                  <div class="news-article-item-head">
-                    <span class="badge badge-blue">${esc((a.provider || "news").toUpperCase())}</span>
-                    <span class="mono news-article-date">${esc(pubDate)}</span>
-                    ${a.section ? `<span class="badge badge-muted">${esc(a.section)}</span>` : ""}
-                    ${a.word_count ? `<span class="news-article-words">${a.word_count.toLocaleString()} words</span>` : ""}
-                    ${
-                      safeUrl
-                        ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="news-article-ext" data-ext-link="1" title="Open original article">Original ↗</a>`
-                        : ""
-                    }
-                  </div>
-                  <div class="news-article-item-title">${esc(a.headline || a.id)}</div>
-                  ${a.snippet ? `<div class="news-article-item-snippet">${esc(a.snippet)}</div>` : ""}
-                </div>
-              `;
-            })
-            .join("")}
-        </div>`
-      : `<div class="empty-state">No archived news articles match this company yet.</div>`;
-    articlesSection = `
-      <div class="news-section">
-        <div class="news-section-head">Archived Articles <span class="badge badge-muted">${articles.length}</span></div>
-        ${cards}
-      </div>
-    `;
-  }
-
-  const regulatorySection = `
-    <div class="news-section">
-      <div class="news-section-head">Regulatory Announcements (6-K / 8-K / HKEX / ASX) <span class="badge badge-muted">${items.length}</span></div>
-      ${
-        items.length
-          ? `
-        <div class="filing-table-wrap">
-          <table class="filing-table">
-            <thead>
-              <tr><th>Date</th><th>Form</th><th>Title</th><th>Source</th></tr>
-            </thead>
-            <tbody>
-              ${items
-                .map(
-                  (d) => `
-                <tr data-open-doc="${esc(d.document_id)}">
-                  <td class="mono">${esc(d.filing_date || "—")}</td>
-                  <td><span class="badge badge-blue">${esc(d.form_type || "")}</span></td>
-                  <td>${esc(d.title || d.form_type)}</td>
-                  <td><span class="badge badge-muted">${esc(d.adapter || "")}</span></td>
-                </tr>
-              `
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      `
-          : `<div class="empty-state">No regulatory announcements stored for this company yet.</div>`
-      }
-    </div>
-  `;
-
-  return `${header}${articlesSection}${regulatorySection}`;
+  return renderCompanyNewsHtml(state.companyNews);
 }
 
 async function openNewsArticle(articleId) {

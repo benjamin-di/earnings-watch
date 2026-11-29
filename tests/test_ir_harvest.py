@@ -1116,3 +1116,313 @@ async def test_earnings_watch_adapter_hygiene_future_webcasts_sec_mirrors_and_ti
     assert non_sec_cands[0].form_family == FormFamily.QUARTERLY_REPORT
     assert non_sec_cands[0].form_type == "quarterly_report"
     assert non_sec_cands[0].title == "NSEC 10-Q Q3 2026"
+
+
+def test_classify_q4_doc_current_report_and_precedence() -> None:
+    from earnings_watch.ir_harvest import _classify_q4_doc
+
+    # Without allow_current_report=True, Q4 financial reports are never preempted.
+    assert (
+        _classify_q4_doc(
+            "Share Buyback Programme Update", "", "https://ir.example.com/news/buyback.pdf"
+        )
+        is None
+    )
+
+    # Material corporate announcements classify as current_report when enabled.
+    assert (
+        _classify_q4_doc(
+            "Share Buyback Programme Update",
+            "",
+            "https://ir.example.com/news/buyback.pdf",
+            allow_current_report=True,
+        )
+        == "current_report"
+    )
+    assert (
+        _classify_q4_doc(
+            "Interim Dividend Declaration",
+            "",
+            "https://ir.example.com/news/dividend.pdf",
+            allow_current_report=True,
+        )
+        == "current_report"
+    )
+    assert (
+        _classify_q4_doc(
+            "Q4 Trading Update",
+            "",
+            "https://ir.example.com/news/trading-update.pdf",
+            allow_current_report=True,
+        )
+        == "current_report"
+    )
+    assert (
+        _classify_q4_doc(
+            "EUR 500m Bond Issuance",
+            "",
+            "https://ir.example.com/news/bond-issuance.pdf",
+            allow_current_report=True,
+        )
+        == "current_report"
+    )
+    assert (
+        _classify_q4_doc(
+            "Acquisition of Beta Technologies",
+            "",
+            "https://ir.example.com/news/acquisition.pdf",
+            allow_current_report=True,
+        )
+        == "current_report"
+    )
+    assert (
+        _classify_q4_doc(
+            "Regulatory Announcement (RNS) - Directorate Change",
+            "",
+            "https://ir.example.com/news/rns-123.pdf",
+            allow_current_report=True,
+        )
+        == "current_report"
+    )
+
+    # Regression (P1): ordinary English words containing 'rns' or non-corporate phrases must NOT match.
+    for false_positive in (
+        "Shareholder Returns Overview",
+        "Company Earns Sustainability Award",
+        "Governance Concerns FAQ",
+        "Waste Disposal Policy",
+        "Talent Acquisition Careers",
+        "Dividend Calculator Tool",
+        "Community CSR Sustainability Blog",
+    ):
+        assert (
+            _classify_q4_doc(
+                false_positive,
+                "",
+                "https://ir.example.com/page",
+                allow_current_report=True,
+            )
+            is None
+        ), f"false positive for: {false_positive}"
+
+    # Existing categories retain precedence.
+    assert (
+        _classify_q4_doc(
+            "Q3 2026 Financial Results and Dividend Update",
+            "",
+            "https://ir.example.com/results/q3.pdf",
+            allow_current_report=True,
+        )
+        == "results_release"
+    )
+    assert (
+        _classify_q4_doc(
+            "Annual Report 2026 and Dividend Policy",
+            "",
+            "https://ir.example.com/reports/ar-2026.pdf",
+            allow_current_report=True,
+        )
+        == "annual_report"
+    )
+    assert (
+        _classify_q4_doc(
+            "Acquisition Strategy Presentation",
+            "",
+            "https://ir.example.com/decks/acq-slides.pdf",
+            allow_current_report=True,
+        )
+        == "presentation"
+    )
+    assert (
+        _classify_q4_doc(
+            "Merger Call Transcript",
+            "",
+            "https://ir.example.com/transcripts/merger.pdf",
+            allow_current_report=True,
+        )
+        == "transcript"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ir_announcements_current_report_llm_deterministic_and_e2e_news(
+    tmp_path: Path,
+) -> None:
+    from filings_library.adapters.earnings_watch import EarningsWatchAdapter
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.models import (
+        CompanyTarget,
+        DocumentRecord,
+        FormFamily,
+        VerifiedDocumentHint,
+    )
+    from filings_library.store import FilingsStore
+
+    from earnings_watch.connections import create_app
+
+    src = Source(
+        key="example-corp",
+        issuer="Example Corp",
+        ticker="EXM",
+        name="Example Corp",
+        exchange="XNYS",
+        calendar_url="https://investors.example.com/calendar",
+        results_url="https://investors.example.com/results",
+        announcements_url="https://investors.example.com/announcements",
+        fetch=FetchStrategy.PLAIN,
+        period_scheme=PeriodScheme.CALENDAR_Q,
+        fy_end_month=12,
+    )
+
+    # 1. LLM delta classification accepts current_report and instructs on announcements.
+    ann_html = """
+    <html><body><main>
+      <ul>
+        <li>2026-11-20 <a href="https://investors.example.com/files/2026-11-20-buyback.pdf">Share Buyback Announcement</a></li>
+        <li>2026-11-18 <a href="https://investors.example.com/files/2026-11-18-dividend.pdf">Special Dividend Notice</a></li>
+        <li>2026-11-15 <a href="https://investors.example.com/files/2026-11-15-q3-results.pdf">Q3 2026 Financial Results</a></li>
+        <li>2026-11-10 <a href="https://investors.example.com/blog/earth-day">CSR Earth Day Blog</a></li>
+      </ul>
+    </main></body></html>
+    """
+    manifest = extract_link_manifest(src.announcements_url or "", ann_html)
+    runner = _StubRunner(
+        {
+            "items": [
+                {
+                    "url": "https://investors.example.com/files/2026-11-20-buyback.pdf",
+                    "category": "current_report",
+                    "title": "Share Buyback Announcement",
+                    "published_date": "2026-11-20",
+                    "period": None,
+                    "evidence": "Share Buyback Announcement",
+                },
+                {
+                    "url": "https://investors.example.com/files/2026-11-15-q3-results.pdf",
+                    "category": "results_release",
+                    "title": "Q3 2026 Financial Results",
+                    "published_date": "2026-11-15",
+                    "period": "2026Q3",
+                    "evidence": "Q3 2026 Financial Results",
+                },
+            ]
+        }
+    )
+    verified, calls = await classify_ir_delta(src, src.announcements_url or "", manifest, runner)
+    assert calls == 1
+    assert "current_report" in runner.calls[0].system
+    assert {v["url"]: v["category"] for v in verified} == {
+        "https://investors.example.com/files/2026-11-20-buyback.pdf": "current_report",
+        "https://investors.example.com/files/2026-11-15-q3-results.pdf": "results_release",
+    }
+
+    # 2. Deterministic harvest_ir_assets on announcements_url picks up current_report without LLM.
+    earnings_dir = tmp_path / "earnings"
+    filings_dir = tmp_path / "filings"
+    settings = Settings(
+        data_dir=earnings_dir,
+        filings_data_dir=filings_dir,
+        directory_required=False,
+    )
+    initialize(settings.db)
+    cat = Catalogue(settings.db)
+    cat.put_source(src)
+    add_person(settings.db, "alice")
+    PersonalStore(settings.db, "alice").watch("EXM", "XNYS", origin="manual")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/announcements":
+            return httpx.Response(200, text=ann_html, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"investors.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    found, det_calls = await harvest_ir_assets(
+        cat, src, transport, runner=None, today=date(2026, 11, 29)
+    )
+    assert det_calls == 0
+    found_by_url = {a["url"]: a for a in found}
+    assert (
+        found_by_url["https://investors.example.com/files/2026-11-20-buyback.pdf"]["category"]
+        == "current_report"
+    )
+    assert (
+        found_by_url["https://investors.example.com/files/2026-11-18-dividend.pdf"]["category"]
+        == "current_report"
+    )
+    assert "https://investors.example.com/blog/earth-day" not in found_by_url
+
+    # 3. End-to-end: /internal/library-targets?schema=2 -> EarningsWatchAdapter -> FilingsStore -> /api/companies/{source_key}/news
+    payload_v2 = await _library_targets_payload(settings, directory=None, schema_version=2)
+    comp_dict = payload_v2["companies"][0]
+    ir_hints = [VerifiedDocumentHint.model_validate(a) for a in comp_dict["ir_assets"]]
+    target = CompanyTarget(
+        source_key=comp_dict["source_key"],
+        ticker=comp_dict["ticker"],
+        exchange=comp_dict["exchange"],
+        name=comp_dict["name"],
+        ir_assets=ir_hints,
+    )
+    adapter = EarningsWatchAdapter(resolver=lambda _host, _port: ["93.184.216.34"])
+    candidates = await adapter.discover(target, today=date(2026, 11, 29))
+    assert len(candidates) == 2
+    assert all(c.form_family == FormFamily.CURRENT_REPORT for c in candidates)
+
+    filings_dir.mkdir(parents=True, exist_ok=True)
+    fstore = FilingsStore(filings_dir / "filings.sqlite3")
+    cas = ContentAddressedStore(filings_dir)
+    fstore.upsert_company(target)
+    pdf_bytes = b"%PDF-1.4 buyback announcement"
+    sha = cas.put_bytes(pdf_bytes)
+    for idx, cand in enumerate(candidates, start=1):
+        fstore.upsert_document(
+            DocumentRecord(
+                document_id=f"doc-ir-cr-{idx}",
+                source_key=cand.source_key,
+                adapter=cand.adapter,
+                external_id=cand.external_id,
+                form_type=cand.form_type,
+                form_family=cand.form_family,
+                title=cand.title,
+                filing_date=cand.filing_date,
+                period_end=cand.period_end,
+                source_url=cand.source_url,
+                source_sha256=sha,
+                source_bytes=len(pdf_bytes),
+                source_mime="application/pdf",
+            )
+        )
+    fstore.close()
+
+    class FakeAuth:
+        def identity(self, request):
+            return {"sub": "alice", "name": "Alice"}
+
+        def suite(self, request):
+            return None
+
+        def routes(self, prefix: str = "/connections"):
+            return []
+
+        def middleware(self, app):
+            return app
+
+        def origin_ok(self, request):
+            return True
+
+    app = create_app(settings, "gateway", auth=FakeAuth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        news_resp = await client.get("/api/companies/example-corp/news")
+        assert news_resp.status_code == 200
+        items = news_resp.json()["items"]
+        assert len(items) == 2
+        assert {it["title"] for it in items} == {
+            "Share Buyback Announcement",
+            "Special Dividend Notice",
+        }

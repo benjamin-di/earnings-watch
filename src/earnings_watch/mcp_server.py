@@ -425,19 +425,22 @@ def create(settings: Settings) -> FastMCP:
                         source_key,
                         exc,
                     )
-        if settings.news_archive_path is not None:
-            from .store.news_archive import search_company_articles
+        from .store.database import LibraryReader
+        from .store.news_archive import build_company_news_feed
 
-            comp = brief.get("company") or {}
-            archive_ok, archive_articles = search_company_articles(
+        comp = brief.get("company") or {}
+        verified_links = LibraryReader(settings.db).news_links(source_key, limit=25)
+        if verified_links or settings.news_archive_path is not None:
+            archive_ok, merged_articles, merged_mentions = build_company_news_feed(
                 settings.news_archive_path,
+                verified_links=verified_links,
                 name=str(comp.get("name") or source_key),
                 issuer=str(comp.get("issuer") or ""),
                 ticker=str(comp.get("ticker") or ""),
                 source_key=source_key,
                 limit=10,
             )
-            if archive_ok:
+            if archive_ok or merged_articles or merged_mentions:
                 if not news_section.get("available"):
                     news_section = {
                         "available": True,
@@ -447,7 +450,7 @@ def create(settings: Settings) -> FastMCP:
                     }
                 else:
                     news_section["mode"] = "archive_and_regulatory"
-                news_section["news_archive_available"] = True
+                news_section["news_archive_available"] = archive_ok
                 news_section["articles"] = [
                     {
                         "id": a["id"],
@@ -457,9 +460,29 @@ def create(settings: Settings) -> FastMCP:
                         "url": a["url"],
                         "word_count": a["word_count"],
                         "headline_match": a["headline_match"],
+                        "verified": a["verified"],
+                        "has_full_text": a["has_full_text"],
+                        "gist": a["gist"],
+                        "story_key": a["story_key"],
                     }
-                    for a in archive_articles
+                    for a in merged_articles
                 ]
+                news_section["mentions"] = [
+                    {
+                        "id": m["id"],
+                        "provider": m["provider"],
+                        "headline": m["headline"],
+                        "published": m["published"],
+                        "url": m["url"],
+                        "word_count": m["word_count"],
+                        "headline_match": m["headline_match"],
+                        "verified": m["verified"],
+                        "has_full_text": m["has_full_text"],
+                    }
+                    for m in merged_mentions
+                ]
+        if news_section.get("available") and "mentions" not in news_section:
+            news_section["mentions"] = []
         brief["filings"] = filings_section
         brief["news"] = news_section
         return brief

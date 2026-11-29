@@ -250,3 +250,107 @@ def test_api_get_deduplicates_concurrent_401_login_redirects() -> None:
         assert.deepEqual(navigations, ["/connections/login?next=%2Ffilings%3Fcompany%3DAAPL"]);
         """
     )
+
+
+def test_render_company_news_html_sections_gist_external_and_mentions_drawer() -> None:
+    _run_node(
+        """
+        const html = app.renderCompanyNewsHtml({
+          news_archive_available: true,
+          articles: [
+            {
+              id: "ft:2026/11/28/archived-verified",
+              provider: "ft",
+              url: "https://news.example.com/archived-verified",
+              headline: "Archived Verified Story",
+              published: "2026-11-28T10:00:00Z",
+              word_count: 840,
+              gist: "Prominent brief gist summary.",
+              snippet: "Raw fallback snippet.",
+              verified: true,
+              has_full_text: true,
+            },
+            {
+              id: null,
+              provider: "bloomberg",
+              url: "https://news.example.com/unarchived-brief",
+              headline: "Unarchived Brief Link",
+              published: "2026-11-29T08:00:00Z",
+              gist: "External brief summary.",
+              verified: true,
+              has_full_text: false,
+            },
+            {
+              id: null,
+              provider: "other",
+              url: "javascript:alert(1)",
+              headline: "Unsafe URL Item",
+              published: "2026-11-29T07:00:00Z",
+              verified: false,
+              has_full_text: false,
+            },
+          ],
+          mentions: [
+            {
+              id: "reuters:2026/11/26/sector-roundup",
+              provider: "reuters",
+              url: "https://news.example.com/sector-roundup",
+              headline: "Sector Roundup Mention",
+              published: "2026-11-26T09:00:00Z",
+              snippet: "Mentioned in body text.",
+              verified: false,
+              has_full_text: true,
+            },
+          ],
+          items: [
+            {
+              document_id: "doc-1",
+              filing_date: "2026-11-25",
+              form_type: "current_report",
+              title: "Share Buyback Announcement",
+              adapter: "earnings_watch",
+            },
+          ],
+        });
+
+        // Renamed Company News heading + count
+        assert.ok(html.includes('Company News <span class="badge badge-muted">3</span>'));
+        assert.ok(!html.includes("Archived Articles"));
+
+        // Archived verified item has data-open-article, Verified badge, and prefers gist over snippet
+        assert.ok(html.includes('data-open-article="ft:2026/11/28/archived-verified"'));
+        assert.ok(html.includes('<span class="badge badge-green">Verified</span>'));
+        assert.ok(html.includes('<div class="news-article-item-gist">Prominent brief gist summary.</div>'));
+        assert.ok(!html.includes("Raw fallback snippet."));
+
+        // Unarchived brief item renders as safe external <a> with Brief badge and NO data-open-article
+        assert.ok(
+          html.includes('<a class="news-article-item news-article-item-external" href="https://news.example.com/unarchived-brief" target="_blank" rel="noopener noreferrer">')
+        );
+        assert.ok(html.includes('<span class="badge badge-muted">Brief</span>'));
+        assert.ok(!html.includes('data-open-article="null"'));
+
+        // Unsafe URL never rendered as href
+        assert.ok(!html.includes("javascript:alert(1)"));
+        assert.ok(html.includes('<span class="badge badge-muted">External</span>'));
+
+        // Collapsed Mentioned in drawer
+        assert.ok(html.includes('<details class="news-mentions-drawer">'));
+        assert.ok(html.includes('<summary>Mentioned in <span class="badge badge-muted">1</span></summary>'));
+        assert.ok(html.includes('data-open-article="reuters:2026/11/26/sector-roundup"'));
+
+        // Updated Regulatory & IR Announcements heading
+        assert.ok(
+          html.includes('Regulatory &amp; IR Announcements (6-K / 8-K / HKEX / ASX / IR) <span class="badge badge-muted">1</span>')
+        );
+
+        // When mentions is empty, drawer is omitted
+        const noMentionsHtml = app.renderCompanyNewsHtml({
+          news_archive_available: true,
+          articles: [],
+          mentions: [],
+          items: [],
+        });
+        assert.ok(!noMentionsHtml.includes("news-mentions-drawer"));
+        """
+    )

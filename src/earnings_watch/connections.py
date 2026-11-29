@@ -46,6 +46,8 @@ from .transport import IdentityDirectory, Transport
 from .ui import HUB_CSP, hub_page, renderer_options
 
 MAX_BODY = 65536
+MAX_NEWS_LINKS_BODY = 512 * 1024
+MAX_NEWS_LINKS_ITEMS = 200
 _VIEWS = frozenset({"upcoming", "companies", "digests", "calendar", "preview"})
 _FILTERS = frozenset({"all", "holdings", "watchlist", "earnings"})
 _STATIC_ASSETS = {
@@ -182,6 +184,7 @@ async def _targets_payload(settings, directory) -> dict:
             cal_muted = (ticker, exchange) in muted or (ticker, "") in muted
             news_muted = f"{ticker}:{exchange}" in news_mutes or f"{ticker}:" in news_mutes
             entry = {
+                "source_key": row.get("source_key") or None,
                 "ticker": ticker,
                 "exchange": exchange,
                 "name": name,
@@ -1817,6 +1820,115 @@ def create_app(
             )
         return JSONResponse(payload, status_code=200, headers={"Cache-Control": "no-store"})
 
+    async def internal_news_links(request):
+        if not _valid_bearer(dict(request.headers), settings.targets_tokens_env):
+            return JSONResponse(
+                {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
+            )
+        if settings.directory_required and directory is None:
+            return JSONResponse(
+                {"error": "identity directory unavailable"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        raw_cl = request.headers.get("content-length")
+        if raw_cl:
+            try:
+                parsed_cl = int(raw_cl)
+            except ValueError:
+                return JSONResponse(
+                    {"error": "invalid content-length"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            if parsed_cl < 0:
+                return JSONResponse(
+                    {"error": "invalid content-length"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            if parsed_cl > MAX_NEWS_LINKS_BODY:
+                return JSONResponse(
+                    {"error": "payload too large"},
+                    status_code=413,
+                    headers={"Cache-Control": "no-store"},
+                )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_NEWS_LINKS_BODY:
+                return JSONResponse(
+                    {"error": "payload too large"},
+                    status_code=413,
+                    headers={"Cache-Control": "no-store"},
+                )
+            chunks.append(chunk)
+        try:
+            body = json.loads(b"".join(chunks).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse(
+                {"error": "invalid json"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not isinstance(body, dict) or not isinstance(body.get("links"), list):
+            return JSONResponse(
+                {"error": "body must contain a links array"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        raw_links = body["links"]
+        if len(raw_links) > MAX_NEWS_LINKS_ITEMS:
+            return JSONResponse(
+                {"error": f"at most {MAX_NEWS_LINKS_ITEMS} links per request"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        validated: list[dict] = []
+        pre_skipped = 0
+        for item in raw_links:
+            if not isinstance(item, dict):
+                pre_skipped += 1
+                continue
+            source_key = str(item.get("source_key") or "").strip()
+            raw_url = str(item.get("url") or item.get("canonical_url") or "").strip()
+            headline = str(item.get("headline") or "").strip()[:500]
+            if not source_key or not raw_url or not headline:
+                pre_skipped += 1
+                continue
+            try:
+                safe_url = public_url(raw_url)
+            except ValueError:
+                pre_skipped += 1
+                continue
+            raw_pub = item.get("published_at")
+            if raw_pub is None:
+                raw_pub = item.get("published")
+            published_at = (
+                str(raw_pub).strip()[:64] if raw_pub is not None and str(raw_pub).strip() else None
+            )
+            validated.append(
+                {
+                    "source_key": source_key,
+                    "canonical_url": safe_url,
+                    "provider": str(item.get("provider") or "").strip().lower()[:64],
+                    "headline": headline,
+                    "published_at": published_at,
+                    "gist": str(item.get("gist") or "").strip()[:1000],
+                    "story_key": str(item.get("story_key") or "").strip()[:128],
+                    "origin": str(item.get("origin") or "digest").strip()[:64] or "digest",
+                }
+            )
+        upserted, db_skipped = await asyncio.to_thread(
+            Catalogue(settings.db).upsert_news_links, validated
+        )
+        return JSONResponse(
+            {"ok": True, "upserted": upserted, "skipped": pre_skipped + db_skipped},
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def internal_library_targets(request):
         if not _valid_bearer(dict(request.headers), settings.library_targets_tokens_env):
             return JSONResponse(
@@ -2046,6 +2158,7 @@ def create_app(
         Route("/", home),
         Route("/health", health),
         Route("/internal/targets", internal_targets, methods=["GET"]),
+        Route("/internal/news-links", internal_news_links, methods=["POST"]),
         Route("/internal/library-targets", internal_library_targets, methods=["GET"]),
         Route(
             "/internal/ir-assets/{asset_id}/download",
@@ -2160,7 +2273,7 @@ def create_app(
             source_key = str(request.path_params["source_key"]).strip()
             from filings_library.targets_client import HubUnavailableError
 
-            from .store.news_archive import search_company_articles
+            from .store.news_archive import build_company_news_feed
 
             try:
                 allowed = await filings_svc._allowed_keys(subject)
@@ -2180,12 +2293,12 @@ def create_app(
                     headers=API_SECURITY_HEADERS,
                 )
 
-            def _load_articles() -> tuple[bool, list[dict]]:
-                if settings.news_archive_path is None:
-                    return False, []
+            def _load_news() -> tuple[bool, list[dict], list[dict]]:
+                reader = LibraryReader(settings.db)
+                verified_links = reader.news_links(source_key, limit=50)
                 src = None
                 try:
-                    for candidate in LibraryReader(settings.db).sources():
+                    for candidate in reader.sources():
                         if candidate.key == source_key:
                             src = candidate
                             break
@@ -2195,8 +2308,9 @@ def create_app(
                 company_name = src.name if src is not None else (comp.name if comp else source_key)
                 company_issuer = src.issuer if src is not None else ""
                 company_ticker = src.ticker if src is not None else (comp.ticker if comp else "")
-                return search_company_articles(
+                return build_company_news_feed(
                     settings.news_archive_path,
+                    verified_links=verified_links,
                     name=company_name,
                     issuer=company_issuer,
                     ticker=company_ticker,
@@ -2204,14 +2318,19 @@ def create_app(
                     limit=25,
                 )
 
-            news_archive_available, articles = await asyncio.to_thread(_load_articles)
+            news_archive_available, articles, mentions = await asyncio.to_thread(_load_news)
             return JSONResponse(
                 {
                     "source_key": source_key,
-                    "mode": "archive_and_regulatory" if news_archive_available else "regulatory_v0",
+                    "mode": (
+                        "archive_and_regulatory"
+                        if (news_archive_available or articles)
+                        else "regulatory_v0"
+                    ),
                     "news_archive_available": news_archive_available,
                     "digests_url": settings.digests_external_url or None,
                     "articles": articles,
+                    "mentions": mentions,
                     "items": docs,
                 },
                 status_code=200,

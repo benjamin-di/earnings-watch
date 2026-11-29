@@ -7,9 +7,11 @@ import logging
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 log = logging.getLogger(__name__)
 
@@ -368,3 +370,219 @@ def get_archived_article(
         "body_markdown": str(row["body_markdown"] or ""),
         "retrieved_at": str(row["retrieved_at"] or ""),
     }
+
+
+def _normalize_news_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def lookup_archived_articles_by_urls(
+    archive_path: Path | None,
+    urls: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Look up archived articles matching ``articles.canonical_url`` or ``fetches.final_url``.
+
+    Returns a mapping from requested URL to article metadata dict. Never raises on
+    missing or unreadable archives.
+    """
+    if archive_path is None:
+        return {}
+    clean_urls = list(dict.fromkeys(u.strip() for u in urls if isinstance(u, str) and u.strip()))[
+        :200
+    ]
+    if not clean_urls:
+        return {}
+
+    query_variants: list[str] = []
+    seen_variants: set[str] = set()
+    norm_to_requested: dict[str, list[str]] = {}
+    for u in clean_urls:
+        norm = _normalize_news_url(u)
+        norm_to_requested.setdefault(norm, []).append(u)
+        for cand in (u, norm, norm.rstrip("/")):
+            if cand and cand not in seen_variants:
+                seen_variants.add(cand)
+                query_variants.append(cand)
+
+    try:
+        conn = _open_readonly(archive_path)
+    except (sqlite3.Error, OSError) as exc:
+        log.warning("news archive unavailable at %s: %s", archive_path, exc)
+        return {}
+    if conn is None:
+        return {}
+
+    placeholders = ",".join("?" for _ in query_variants)
+    sql = f"""
+        SELECT
+            a.id,
+            a.provider,
+            a.canonical_url,
+            a.headline,
+            a.authors_json,
+            a.published,
+            a.section,
+            e.word_count,
+            e.body_markdown,
+            f.final_url,
+            f.retrieved_at
+        FROM articles a
+        JOIN extractions e ON e.id = a.current_extraction_id
+        JOIN fetches f ON f.id = e.fetch_id
+        WHERE a.canonical_url IN ({placeholders}) OR f.final_url IN ({placeholders})
+    """
+    try:
+        with closing(conn):
+            rows = conn.execute(sql, (*query_variants, *query_variants)).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("news archive URL lookup failed: %s", exc)
+        return {}
+
+    matched: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            authors = json.loads(row["authors_json"] or "[]")
+            if not isinstance(authors, list):
+                authors = []
+        except (TypeError, ValueError):
+            authors = []
+        body = str(row["body_markdown"] or "")
+        canonical = str(row["canonical_url"] or "")
+        final = str(row["final_url"] or "")
+        article_doc = {
+            "id": str(row["id"]),
+            "provider": str(row["provider"] or ""),
+            "url": canonical or final,
+            "headline": str(row["headline"] or ""),
+            "authors": [str(a) for a in authors if a],
+            "published": str(row["published"]) if row["published"] else None,
+            "section": str(row["section"]) if row["section"] else None,
+            "word_count": int(row["word_count"] or 0),
+            "retrieved_at": str(row["retrieved_at"] or ""),
+            "snippet": _make_snippet(body),
+        }
+        for candidate_url in (canonical, final):
+            if not candidate_url:
+                continue
+            if candidate_url in clean_urls and candidate_url not in matched:
+                matched[candidate_url] = article_doc
+            norm_cand = _normalize_news_url(candidate_url)
+            for req_url in norm_to_requested.get(norm_cand, ()):
+                matched.setdefault(req_url, article_doc)
+    return matched
+
+
+def build_company_news_feed(
+    archive_path: Path | None,
+    *,
+    verified_links: Sequence[dict[str, Any]],
+    name: str,
+    issuer: str = "",
+    ticker: str = "",
+    source_key: str = "",
+    limit: int = 25,
+) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Merge verified company news links with archive FTS hits, splitting body-only mentions.
+
+    Returns ``(news_archive_available, articles, mentions)``.
+    """
+    bounded_limit = max(1, min(int(limit), 100))
+    link_urls = [
+        str(link.get("canonical_url") or "") for link in verified_links if link.get("canonical_url")
+    ]
+    archive_by_url = lookup_archived_articles_by_urls(archive_path, link_urls) if link_urls else {}
+
+    articles: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_urls: set[str] = set()
+
+    for link in verified_links:
+        raw_url = str(link.get("canonical_url") or "").strip()
+        if not raw_url:
+            continue
+        norm_url = _normalize_news_url(raw_url)
+        hit = archive_by_url.get(raw_url)
+        if hit is not None:
+            hit_id = str(hit["id"])
+            if hit_id in seen_ids:
+                continue
+            seen_ids.add(hit_id)
+            if hit.get("url"):
+                seen_urls.add(_normalize_news_url(str(hit["url"])))
+        elif norm_url in seen_urls:
+            continue
+        seen_urls.add(norm_url)
+        articles.append(
+            {
+                "id": hit["id"] if hit else None,
+                "provider": (
+                    (hit["provider"] if hit and hit.get("provider") else "")
+                    or str(link.get("provider") or "")
+                ),
+                "url": (hit["url"] if hit and hit.get("url") else raw_url),
+                "headline": str(link.get("headline") or "") or (hit["headline"] if hit else ""),
+                "authors": hit["authors"] if hit else [],
+                "published": link.get("published_at") or (hit["published"] if hit else None),
+                "section": hit["section"] if hit else None,
+                "word_count": int(hit["word_count"]) if hit else 0,
+                "retrieved_at": (hit["retrieved_at"] if hit else "")
+                or str(link.get("linked_at") or ""),
+                "linked_at": str(link.get("linked_at") or ""),
+                "snippet": hit["snippet"] if hit else "",
+                "gist": str(link.get("gist") or ""),
+                "story_key": str(link.get("story_key") or ""),
+                "origin": str(link.get("origin") or "digest"),
+                "verified": True,
+                "has_full_text": hit is not None,
+                "headline_match": True,
+            }
+        )
+
+    archive_ok, archive_hits = search_company_articles(
+        archive_path,
+        name=name,
+        issuer=issuer,
+        ticker=ticker,
+        source_key=source_key,
+        limit=bounded_limit,
+    )
+
+    mentions: list[dict[str, Any]] = []
+    for item in archive_hits:
+        aid = str(item.get("id") or "")
+        aurl = str(item.get("url") or "")
+        norm_aurl = _normalize_news_url(aurl) if aurl else ""
+        if (aid and aid in seen_ids) or (norm_aurl and norm_aurl in seen_urls):
+            continue
+        if aid:
+            seen_ids.add(aid)
+        if norm_aurl:
+            seen_urls.add(norm_aurl)
+        enriched = {
+            **item,
+            "gist": "",
+            "story_key": "",
+            "verified": False,
+            "has_full_text": True,
+        }
+        if item.get("headline_match"):
+            articles.append(enriched)
+        else:
+            mentions.append(enriched)
+
+    def _sort_key(entry: dict[str, Any]) -> tuple[str, str]:
+        ts = str(
+            entry.get("published") or entry.get("retrieved_at") or entry.get("linked_at") or ""
+        )
+        return (ts, str(entry.get("id") or entry.get("url") or ""))
+
+    articles.sort(key=_sort_key, reverse=True)
+    mentions.sort(key=_sort_key, reverse=True)
+    return archive_ok, articles[:bounded_limit], mentions[:bounded_limit]

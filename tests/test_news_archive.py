@@ -361,3 +361,434 @@ async def test_web_company_news_and_article_endpoints_use_news_archive(
 
         missing_art = await client.get("/api/news-article", params={"id": "cnbc:missing"})
         assert missing_art.status_code == 404
+
+
+async def test_internal_targets_source_key_and_news_links_endpoint_auth_validation_idempotency(
+    tmp_path: Path, monkeypatch
+) -> None:
+    token = "test-targets-token-0123456789abcdef"
+    monkeypatch.setenv("EARNINGS_TARGETS_TOKEN", token)
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    settings = Settings(
+        data_dir=tmp_path / "earnings",
+        directory_required=False,
+        targets_tokens_env=["EARNINGS_TARGETS_TOKEN"],
+    )
+    initialize(settings.db)
+    add_person(settings.db, "alice")
+    cat = Catalogue(settings.db)
+    cat.put_source(
+        Source(
+            key="alphabet",
+            issuer="Alphabet Inc.",
+            ticker="GOOGL",
+            name="Alphabet Inc.",
+            exchange="XNAS",
+            calendar_url="https://ir.alphabet.example/calendar",
+            fetch=FetchStrategy.PLAIN,
+            period_scheme=PeriodScheme.CALENDAR_Q,
+            fy_end_month=12,
+        )
+    )
+    ps = PersonalStore(settings.db, "alice")
+    ps.watch("GOOGL", "XNAS", origin="manual")
+    ps.watch("UNREG", "XNYS", origin="manual")
+
+    app = create_app(settings, "gateway")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        # 1. GET /internal/targets includes source_key (str for registered, None for queued).
+        t_resp = await client.get("/internal/targets", headers=auth_headers)
+        assert t_resp.status_code == 200
+        companies = {c["ticker"]: c for c in t_resp.json()["people"][0]["companies"]}
+        assert companies["GOOGL"]["source_key"] == "alphabet"
+        assert companies["UNREG"]["source_key"] is None
+
+        # 2. Auth checks on POST /internal/news-links.
+        assert (await client.post("/internal/news-links", json={"links": []})).status_code == 401
+        assert (
+            await client.post(
+                "/internal/news-links",
+                json={"links": []},
+                headers={"Authorization": "Bearer wrong-token-0123456789abcdef0123456789"},
+            )
+        ).status_code == 401
+
+        # 3. Malformed JSON, invalid shape, >200 items, oversized payload -> 400.
+        bad_json = await client.post(
+            "/internal/news-links",
+            content=b"{not-json",
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        assert bad_json.status_code == 400
+        bad_shape = await client.post(
+            "/internal/news-links", json={"links": "not-a-list"}, headers=auth_headers
+        )
+        assert bad_shape.status_code == 400
+        too_many = await client.post(
+            "/internal/news-links",
+            json={
+                "links": [
+                    {
+                        "source_key": "alphabet",
+                        "url": f"https://news.example.com/a/{i}",
+                        "headline": f"Story {i}",
+                    }
+                    for i in range(201)
+                ]
+            },
+            headers=auth_headers,
+        )
+        assert too_many.status_code == 400
+        oversized = await client.post(
+            "/internal/news-links",
+            content=b" " * (512 * 1024 + 16),
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        assert oversized.status_code == 413
+
+        # 4. Valid links upserted, unsafe/invalid/unknown-source skipped, fields clamped.
+        long_headline = "H" * 600
+        long_gist = "G" * 1200
+        long_provider = "ReutersWire" + "X" * 80
+        post_resp = await client.post(
+            "/internal/news-links",
+            headers=auth_headers,
+            json={
+                "links": [
+                    {
+                        "source_key": "alphabet",
+                        "url": "https://news.example.com/2026/11/28/alphabet-deal",
+                        "provider": long_provider,
+                        "headline": long_headline,
+                        "published_at": "2026-11-28T14:00:00Z",
+                        "gist": long_gist,
+                        "story_key": "story-" + "k" * 200,
+                        "origin": "origin-" + "o" * 100,
+                    },
+                    # Private IP URL -> skipped
+                    {
+                        "source_key": "alphabet",
+                        "url": "https://127.0.0.1/secret",
+                        "headline": "Localhost",
+                    },
+                    # HTTP URL -> skipped
+                    {
+                        "source_key": "alphabet",
+                        "url": "http://news.example.com/insecure",
+                        "headline": "Insecure",
+                    },
+                    # javascript: URL -> skipped
+                    {
+                        "source_key": "alphabet",
+                        "url": "javascript:alert(1)",
+                        "headline": "XSS",
+                    },
+                    # Missing headline -> skipped
+                    {
+                        "source_key": "alphabet",
+                        "url": "https://news.example.com/empty-headline",
+                        "headline": "   ",
+                    },
+                    # Unknown source_key -> skipped
+                    {
+                        "source_key": "unknown-issuer",
+                        "url": "https://news.example.com/unknown",
+                        "headline": "Unknown company",
+                    },
+                ]
+            },
+        )
+        assert post_resp.status_code == 200
+        assert post_resp.json() == {"ok": True, "upserted": 1, "skipped": 5}
+
+        stored = cat.news_links("alphabet")
+        assert len(stored) == 1
+        assert len(stored[0]["headline"]) == 500
+        assert len(stored[0]["gist"]) == 1000
+        assert len(stored[0]["provider"]) == 64
+        assert stored[0]["provider"] == stored[0]["provider"].lower()
+        assert len(stored[0]["story_key"]) == 128
+        assert len(stored[0]["origin"]) == 64
+
+        # 5. Idempotent re-post updates in place without duplicating rows.
+        repost = await client.post(
+            "/internal/news-links",
+            headers=auth_headers,
+            json={
+                "links": [
+                    {
+                        "source_key": "alphabet",
+                        "url": "https://news.example.com/2026/11/28/alphabet-deal",
+                        "provider": "FT",
+                        "headline": "Updated Alphabet Deal Headline",
+                        "gist": "Updated concise brief gist.",
+                    }
+                ]
+            },
+        )
+        assert repost.status_code == 200
+        assert repost.json() == {"ok": True, "upserted": 1, "skipped": 0}
+        stored2 = cat.news_links("alphabet")
+        assert len(stored2) == 1
+        assert stored2[0]["headline"] == "Updated Alphabet Deal Headline"
+        assert stored2[0]["gist"] == "Updated concise brief gist."
+        assert stored2[0]["provider"] == "ft"
+
+
+async def test_news_links_archive_enrichment_and_mentions_split_in_web_and_mcp(
+    tmp_path: Path,
+) -> None:
+    from fastmcp import Client
+
+    from earnings_watch.mcp_server import create as create_mcp
+    from earnings_watch.store.news_archive import lookup_archived_articles_by_urls
+    from filings_library.models import CompanyTarget
+    from filings_library.store import FilingsStore
+
+    earnings_dir = tmp_path / "earnings"
+    filings_dir = tmp_path / "filings"
+    archive_db = _create_synthetic_news_archive_db(
+        tmp_path / "news-archive" / "archive.sqlite3",
+        [
+            # 1. Archived article that will be linked via company_news_links (by canonical_url)
+            {
+                "id": "ft:2026/11/28/alphabet-linked",
+                "provider": "ft",
+                "url": "https://news.example.com/2026/11/28/alphabet-linked",
+                "headline": "Google announces major data center expansion",
+                "authors": ["Pat Writer"],
+                "published": "2026-11-28T16:00:00Z",
+                "section": "Tech",
+                "body_markdown": "Alphabet subsidiary Google plans three new regions.",
+            },
+            # 2. Unlinked archive article with headline_match=True -> stays in articles
+            {
+                "id": "wsj:2026/11/27/google-chips",
+                "provider": "wsj",
+                "url": "https://news.example.com/2026/11/27/google-chips",
+                "headline": "Google unveils next-generation accelerator chips",
+                "authors": [],
+                "published": "2026-11-27T12:00:00Z",
+                "body_markdown": "Custom silicon lowers inference cost for cloud workloads.",
+            },
+            # 3. Unlinked archive article with headline_match=False (body-only mention) -> mentions
+            {
+                "id": "reuters:2026/11/26/cloud-roundup",
+                "provider": "reuters",
+                "url": "https://news.example.com/2026/11/26/cloud-roundup",
+                "headline": "Enterprise cloud spending accelerates in Q4",
+                "authors": [],
+                "published": "2026-11-26T09:00:00Z",
+                "body_markdown": "Analysts noted Google and rivals expanded enterprise contracts.",
+            },
+        ],
+    )
+    # Also test fetches.final_url matching by updating final_url on the first fetch row.
+    conn = sqlite3.connect(archive_db)
+    try:
+        conn.execute(
+            "UPDATE fetches SET final_url = ? WHERE article_id = ?",
+            (
+                "https://news.example.com/final/alphabet-linked",
+                "ft:2026/11/28/alphabet-linked",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Verify lookup_archived_articles_by_urls matches both canonical_url and final_url.
+    found_map = lookup_archived_articles_by_urls(
+        archive_db,
+        [
+            "https://news.example.com/2026/11/28/alphabet-linked",
+            "https://news.example.com/final/alphabet-linked",
+            "https://news.example.com/not-archived",
+        ],
+    )
+    assert found_map["https://news.example.com/2026/11/28/alphabet-linked"]["id"] == (
+        "ft:2026/11/28/alphabet-linked"
+    )
+    assert found_map["https://news.example.com/final/alphabet-linked"]["id"] == (
+        "ft:2026/11/28/alphabet-linked"
+    )
+    assert "https://news.example.com/not-archived" not in found_map
+
+    settings = Settings(
+        data_dir=earnings_dir,
+        filings_data_dir=filings_dir,
+        news_archive_path=archive_db,
+        directory_required=False,
+    )
+    initialize(settings.db)
+    add_person(settings.db, "local")
+    cat = Catalogue(settings.db)
+    cat.put_source(
+        Source(
+            key="alphabet",
+            issuer="Alphabet Inc.",
+            ticker="GOOGL",
+            name="Alphabet Inc.",
+            exchange="XNAS",
+            calendar_url="https://ir.alphabet.example/calendar",
+            fetch=FetchStrategy.PLAIN,
+            period_scheme=PeriodScheme.CALENDAR_Q,
+            fy_end_month=12,
+        )
+    )
+    PersonalStore(settings.db, "local").watch("GOOGL", "XNAS", origin="manual")
+    cat.upsert_news_links(
+        [
+            {
+                "source_key": "alphabet",
+                "canonical_url": "https://news.example.com/2026/11/28/alphabet-linked",
+                "provider": "ft",
+                "headline": "Google announces major data center expansion",
+                "published_at": "2026-11-28T16:00:00Z",
+                "gist": "Three new cloud regions announced for 2027.",
+                "story_key": "alphabet-dc-2026",
+            },
+            {
+                "source_key": "alphabet",
+                "canonical_url": "https://news.example.com/2026/11/29/unarchived-brief",
+                "provider": "bloomberg",
+                "headline": "Alphabet explores European grid partnership",
+                "published_at": "2026-11-29T08:00:00Z",
+                "gist": "Early-stage clean power talks reported.",
+                "story_key": "alphabet-grid-2026",
+            },
+        ]
+    )
+
+    filings_dir.mkdir(parents=True, exist_ok=True)
+    fstore = FilingsStore(filings_dir / "filings.sqlite3")
+    fstore.upsert_company(
+        CompanyTarget(source_key="alphabet", ticker="GOOGL", exchange="XNAS", name="Alphabet Inc.")
+    )
+    fstore.close()
+
+    class FakeAuth:
+        def identity(self, request):
+            return {"sub": "local", "name": "Local"}
+
+        def suite(self, request):
+            return None
+
+        def routes(self, prefix: str = "/connections"):
+            return []
+
+        def middleware(self, app):
+            return app
+
+        def origin_ok(self, request):
+            return True
+
+    app = create_app(settings, "gateway", auth=FakeAuth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        resp = await client.get("/api/companies/alphabet/news")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["mode"] == "archive_and_regulatory"
+        assert payload["news_archive_available"] is True
+
+        # Articles should have 3 items (unarchived verified, archived verified deduped, unlinked headline match)
+        articles = payload["articles"]
+        assert len(articles) == 3
+        by_url = {a["url"]: a for a in articles}
+        unarchived = by_url["https://news.example.com/2026/11/29/unarchived-brief"]
+        assert unarchived["id"] is None
+        assert unarchived["verified"] is True
+        assert unarchived["has_full_text"] is False
+        assert unarchived["gist"] == "Early-stage clean power talks reported."
+
+        linked_archived = by_url["https://news.example.com/2026/11/28/alphabet-linked"]
+        assert linked_archived["id"] == "ft:2026/11/28/alphabet-linked"
+        assert linked_archived["verified"] is True
+        assert linked_archived["has_full_text"] is True
+        assert linked_archived["gist"] == "Three new cloud regions announced for 2027."
+
+        unlinked_headline = by_url["https://news.example.com/2026/11/27/google-chips"]
+        assert unlinked_headline["id"] == "wsj:2026/11/27/google-chips"
+        assert unlinked_headline["verified"] is False
+        assert unlinked_headline["has_full_text"] is True
+
+        # Body-only archive hit must be in mentions, not articles.
+        mentions = payload["mentions"]
+        assert [m["id"] for m in mentions] == ["reuters:2026/11/26/cloud-roundup"]
+        assert mentions[0]["headline_match"] is False
+
+    # Same split & enrichment in earnings_company_brief MCP tool.
+    async with Client(create_mcp(settings)) as mcp_client:
+        res = await mcp_client.call_tool("earnings_company_brief", {"company": "alphabet"})
+        news = res.data["news"]
+        assert news["available"] is True
+        assert news["mode"] == "archive_and_regulatory"
+        assert news["news_archive_available"] is True
+        assert len(news["articles"]) == 3
+        assert [m["id"] for m in news["mentions"]] == ["reuters:2026/11/26/cloud-roundup"]
+        mcp_by_url = {a["url"]: a for a in news["articles"]}
+        assert mcp_by_url["https://news.example.com/2026/11/28/alphabet-linked"]["verified"] is True
+        assert (
+            mcp_by_url["https://news.example.com/2026/11/28/alphabet-linked"]["has_full_text"]
+            is True
+        )
+        assert mcp_by_url["https://news.example.com/2026/11/29/unarchived-brief"]["id"] is None
+        assert (
+            mcp_by_url["https://news.example.com/2026/11/29/unarchived-brief"]["has_full_text"]
+            is False
+        )
+
+
+def test_initialize_upgrades_existing_v3_db_with_company_news_links(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy-v3.db"
+    initialize(db_path)
+    # Simulate an older v3 DB before company_news_links existed.
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP TABLE company_news_links")
+        conn.commit()
+    finally:
+        conn.close()
+    # Regression (P1): upsert_news_links must self-heal a v3 DB lacking the table
+    # without requiring an explicit `earnings-watch init`, and normalize URL case/slash.
+    Catalogue(db_path).put_source(
+        Source(
+            key="alphabet",
+            issuer="Alphabet Inc.",
+            ticker="GOOG",
+            name="Alphabet",
+            exchange="XNAS",
+            calendar_url="https://ir.alphabet.example/calendar",
+            fetch=FetchStrategy.PLAIN,
+            period_scheme=PeriodScheme.CALENDAR_Q,
+            fy_end_month=12,
+        )
+    )
+    upserted, skipped = Catalogue(db_path).upsert_news_links(
+        [
+            {
+                "source_key": "alphabet",
+                "canonical_url": "https://News.Example.com/story/1/",
+                "headline": "Story 1",
+                "provider": "ft",
+            },
+            {
+                "source_key": "alphabet",
+                "canonical_url": "https://news.example.com/story/1",
+                "headline": "Story 1 Updated",
+                "provider": "ft",
+            },
+        ]
+    )
+    assert (upserted, skipped) == (2, 0)
+    conn = sqlite3.connect(db_path)
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM company_news_links").fetchone()[0]
+        assert count == 1
+    finally:
+        conn.close()

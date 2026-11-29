@@ -1141,6 +1141,43 @@ mark.hit.current-hit {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.news-article-item-gist {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.5;
+}
+a.news-article-item-external {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+}
+.news-mentions-drawer {
+  margin-top: 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  padding: 8px 12px;
+}
+.news-mentions-drawer > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  list-style: none;
+}
+.news-mentions-drawer > summary::-webkit-details-marker { display: none; }
+.news-mentions-drawer > summary::before {
+  content: "▸";
+  font-size: 11px;
+  color: var(--ink-3);
+  transition: transform 0.14s;
+}
+.news-mentions-drawer[open] > summary::before { transform: rotate(90deg); }
+.news-mentions-drawer[open] > summary { margin-bottom: 10px; }
 .news-article-bar {
   display: flex;
   align-items: center;

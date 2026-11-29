@@ -101,6 +101,43 @@ def initialize(path: Path) -> None:
             stream.write(secrets.token_bytes(32))
 
 
+def _normalize_news_link_url(url: str) -> str:
+    from urllib.parse import urlsplit, urlunsplit
+
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def _ensure_news_links_table(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS company_news_links (
+            source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE,
+            url_hash TEXT NOT NULL,
+            canonical_url TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT '',
+            headline TEXT NOT NULL DEFAULT '',
+            published_at TEXT,
+            gist TEXT NOT NULL DEFAULT '',
+            story_key TEXT NOT NULL DEFAULT '',
+            origin TEXT NOT NULL DEFAULT 'digest',
+            linked_at TEXT NOT NULL,
+            PRIMARY KEY (source_key, url_hash)
+        )
+        """
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_company_news_links_source_pub "
+        "ON company_news_links(source_key, published_at DESC, linked_at DESC)"
+    )
+
+
 def _upgrade(path: Path) -> None:
     """Explicit initialization upgrades candidate databases in one transaction."""
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
@@ -140,6 +177,7 @@ def _upgrade(path: Path) -> None:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS coverage_verdicts (source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, fiscal_period TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL, evidence_url TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL, next_retry_at TEXT NOT NULL, PRIMARY KEY(source_key, fiscal_period, slot))"
             )
+            _ensure_news_links_table(db)
         elif version != SCHEMA:
             raise EarningsError("temporarily_unavailable", "unsupported database schema")
         db.commit()
@@ -248,6 +286,28 @@ class LibraryReader:
                     "SELECT source_key, fiscal_period, slot, status, evidence_url, evidence, checked_at, next_retry_at FROM coverage_verdicts"
                 )
             return [dict(r) for r in rows]
+
+    def news_links(self, source_key: str, limit: int = 50) -> list[Row]:
+        if not source_key:
+            return []
+        bounded = max(1, min(int(limit), 200))
+        with connect(self.path) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='company_news_links'"
+            ).fetchone():
+                return []
+            rows = db.execute(
+                """
+                SELECT source_key, url_hash, canonical_url, provider, headline,
+                       published_at, gist, story_key, origin, linked_at
+                FROM company_news_links
+                WHERE source_key = ?
+                ORDER BY COALESCE(NULLIF(published_at, ''), linked_at) DESC, linked_at DESC, url_hash ASC
+                LIMIT ?
+                """,
+                (source_key, bounded),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def changes(self, seq: int, limit: int) -> list[Row]:
         with connect(self.path) as db:
@@ -638,6 +698,73 @@ class Catalogue(LibraryReader):
     def blob_keys(self) -> set[str]:
         with connect(self.path) as db:
             return {row[0] for row in db.execute("SELECT sha256 FROM blobs")}
+
+    def upsert_news_links(self, links: list[Row]) -> tuple[int, int]:
+        """Upsert verified company news links. Unknown source_keys are skipped cleanly."""
+        if not links:
+            return 0, 0
+        upserted = 0
+        skipped = 0
+        timestamp = now()
+        with connect(self.path, write=True) as db:
+            _ensure_news_links_table(db)
+            known_sources = {str(row[0]) for row in db.execute("SELECT key FROM sources")}
+            for item in links:
+                source_key = str(item.get("source_key") or "").strip()
+                canonical_url = str(item.get("canonical_url") or item.get("url") or "").strip()
+                headline = str(item.get("headline") or "").strip()[:500]
+                if (
+                    not source_key
+                    or source_key not in known_sources
+                    or not canonical_url
+                    or not headline
+                ):
+                    skipped += 1
+                    continue
+                norm_key_url = _normalize_news_link_url(canonical_url)
+                url_hash = hashlib.sha256(norm_key_url.encode("utf-8")).hexdigest()[:32]
+                provider = str(item.get("provider") or "").strip().lower()[:64]
+                raw_pub = item.get("published_at")
+                published_at = (
+                    str(raw_pub).strip()[:64]
+                    if raw_pub is not None and str(raw_pub).strip()
+                    else None
+                )
+                gist = str(item.get("gist") or "").strip()[:1000]
+                story_key = str(item.get("story_key") or "").strip()[:128]
+                origin = str(item.get("origin") or "digest").strip()[:64] or "digest"
+                linked_at = str(item.get("linked_at") or "").strip() or timestamp
+                db.execute(
+                    """
+                    INSERT INTO company_news_links(
+                        source_key, url_hash, canonical_url, provider, headline,
+                        published_at, gist, story_key, origin, linked_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_key, url_hash) DO UPDATE SET
+                        canonical_url=excluded.canonical_url,
+                        provider=CASE WHEN excluded.provider != '' THEN excluded.provider ELSE company_news_links.provider END,
+                        headline=CASE WHEN excluded.headline != '' THEN excluded.headline ELSE company_news_links.headline END,
+                        published_at=COALESCE(NULLIF(excluded.published_at, ''), company_news_links.published_at),
+                        gist=CASE WHEN excluded.gist != '' THEN excluded.gist ELSE company_news_links.gist END,
+                        story_key=CASE WHEN excluded.story_key != '' THEN excluded.story_key ELSE company_news_links.story_key END,
+                        origin=CASE WHEN excluded.origin != '' THEN excluded.origin ELSE company_news_links.origin END,
+                        linked_at=excluded.linked_at
+                    """,
+                    (
+                        source_key,
+                        url_hash,
+                        canonical_url,
+                        provider,
+                        headline,
+                        published_at,
+                        gist,
+                        story_key,
+                        origin,
+                        linked_at,
+                    ),
+                )
+                upserted += 1
+        return upserted, skipped
 
 
 def add_person(path: Path, person: str, *, token: str | None = None) -> None:

@@ -42,6 +42,7 @@ _ALLOWED_CATEGORIES = frozenset(
         "annual_report",
         "interim_report",
         "quarterly_report",
+        "current_report",
     }
 )
 _MAX_SEEN_URLS = 1000
@@ -80,6 +81,7 @@ _ANNOUNCEMENT_PDF_CATEGORIES = frozenset(
         "quarterly_report",
         "financial_statements",
         "databook",
+        "current_report",
     }
 )
 _PRECACHE_CATEGORIES = frozenset(
@@ -92,6 +94,7 @@ _PRECACHE_CATEGORIES = frozenset(
         "interim_report",
         "quarterly_report",
         "financial_statements",
+        "current_report",
     }
 )
 _NON_HTML_EXT_RE = re.compile(
@@ -428,10 +431,15 @@ async def _classify_ir_delta_chunk(
             system=(
                 "Classify newly discovered investor-relations links for this issuer. "
                 "Include only official presentation, transcript, results_release, databook, "
+                "annual_report, interim_report, quarterly_report, current_report, "
                 "audio_replay (direct downloadable .mp3/.m4a/.wav/.ogg/.opus/.mp4 files only), "
                 "or webcast_page (HTML webcast/YouTube/Vimeo/HLS .m3u8 pages) links. "
-                "Ignore navigation, legal, social, upcoming/future event registration links, "
-                "and unrelated links. "
+                "Classify material non-earnings corporate announcements on announcements pages "
+                "(dividends, share buybacks, M&A/acquisitions/disposals, bond/capital issuances, "
+                "credit rating actions, trading updates, board/CEO changes, regulatory disclosures) "
+                "as current_report; keep earnings/results releases as results_release. "
+                "Exclude generic marketing, CSR/ESG blog posts, navigation, legal, social, "
+                "upcoming/future event registration links, and unrelated links. "
                 "Whenever anchor text is generic (e.g. 'PDF', 'Transcript', 'Webcast', "
                 "'Listen', 'Click here'), compose a concise descriptive event or report title "
                 "from context. "
@@ -522,7 +530,31 @@ async def classify_ir_delta(
     return verified, total_calls
 
 
-def _classify_q4_doc(title: str, meta: str, url: str) -> str | None:
+_CURRENT_REPORT_RE = re.compile(
+    r"(?:"
+    r"\bshare\s+(?:buyback|repurchase)\b"
+    r"|\bbuyback(?:\s+program(?:me)?|\s+update|\s+announcement)?\b"
+    r"|\bshare\s+cancellation\b"
+    r"|\b(?:interim|final|special|quarterly|annual|cash)\s+dividend\b"
+    r"|\bdividend\s+(?:declaration|announcement|notice|payment|update|policy)\b"
+    r"|\btrading\s+update\b"
+    r"|\b(?:bond|notes|debt|capital|tier\s*[12]|at1|mrel)\s+(?:issuance|offering|issue|raise|raising|redemption)\b"
+    r"|\bcredit\s+rating\b"
+    r"|\bregulatory\s+announcement\b"
+    r"|\brns\b"
+    r"|\b(?:board|directorate)\s+change\b"
+    r"|\b(?:ceo|cfo|chair(?:man)?|director)\s+(?:appointment|resignation|retirement|succession)\b"
+    r"|\b(?:acquisition\s+of|disposal\s+of|divestiture\s+of|sale\s+of|merger\s+with|proposed\s+acquisition|proposed\s+merger)\b"
+    r"|\bform\s+[68]-k\b"
+    r"|\bcurrent\s+report\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _classify_q4_doc(
+    title: str, meta: str, url: str, *, allow_current_report: bool = False
+) -> str | None:
     lower_meta = f"{title} {meta}".lower()
     path_lower = (urlsplit(url).path or "").lower()
     if (
@@ -591,6 +623,8 @@ def _classify_q4_doc(title: str, meta: str, url: str) -> str | None:
         k in lower_meta for k in ("webcast", "replay", "audio", "video", "broadcast")
     ):
         return "audio_replay" if is_direct_media_url(url) else "webcast_page"
+    if allow_current_report and _CURRENT_REPORT_RE.search(lower_meta):
+        return "current_report"
     return None
 
 
@@ -1072,15 +1106,29 @@ def _infer_date_from_url_or_text(url: str, text: str) -> tuple[str | None, str |
     return None, period
 
 
+def _same_page_url(url_a: str | None, url_b: str | None) -> bool:
+    if not url_a or not url_b:
+        return False
+    a, b = urlsplit(url_a.strip()), urlsplit(url_b.strip())
+    return (
+        a.scheme.lower() == b.scheme.lower()
+        and (a.hostname or "").lower() == (b.hostname or "").lower()
+        and (a.path.rstrip("/") or "/") == (b.path.rstrip("/") or "/")
+    )
+
+
 def _extract_deterministic_html_assets(
     source: Source,
     page_url: str,
     manifest: Sequence[LinkManifestEntry],
     *,
     already_found_urls: set[str],
+    llm_reviewed_urls: set[str] | None = None,
+    is_announcements_page: bool | None = None,
     event_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Deterministically harvest transcripts, prepared remarks, audio, and allowlisted webcasts.
+    """Deterministically harvest transcripts, prepared remarks, audio, allowlisted webcasts,
+    and material corporate/regulatory announcements on ``announcements_url``.
 
     Uses only each anchor's own `text` and `url` (never sibling `context`) so table/card rows
     containing both a transcript and a press release never misclassify the sibling links.
@@ -1088,15 +1136,29 @@ def _extract_deterministic_html_assets(
     now_iso = datetime.now(timezone.utc).isoformat()
     assets: list[dict[str, Any]] = []
     local_seen: set[str] = set()
+    ann_page = (
+        is_announcements_page
+        if is_announcements_page is not None
+        else _same_page_url(page_url, source.announcements_url)
+    )
+    reviewed = llm_reviewed_urls or set()
+    allowed_det_cats = {"transcript", "prepared_remarks", "audio_replay", "webcast_page"}
+    if ann_page:
+        allowed_det_cats.add("current_report")
 
     for entry in manifest:
         if entry.url == page_url or entry.url in already_found_urls or entry.url in local_seen:
             continue
-        cat = _classify_q4_doc(entry.text, "", entry.url)
+        cat = _classify_q4_doc(
+            entry.text,
+            "",
+            entry.url,
+            allow_current_report=ann_page and entry.url not in reviewed,
+        )
         is_allowlisted_wc = bool(_ALLOWLISTED_WEBCAST_URL_RE.match(entry.url))
         if cat is None and is_allowlisted_wc:
             cat = "webcast_page"
-        if cat not in {"transcript", "prepared_remarks", "audio_replay", "webcast_page"}:
+        if cat not in allowed_det_cats:
             continue
         if cat == "webcast_page" and not is_allowlisted_wc:
             continue
@@ -1160,6 +1222,7 @@ async def harvest_ir_assets(
         source.presentations_url,
         source.transcripts_url,
         source.results_url,
+        source.announcements_url,
         source.archive_url,
         source.calendar_url,
     ):
@@ -1169,7 +1232,7 @@ async def harvest_ir_assets(
     new_seen: list[str] = []
     hosts = _source_hosts(source)
     apex_domains = {apex for h in hosts if (apex := apex_domain(h))}
-    for page_url in page_urls[:5]:
+    for page_url in page_urls[:6]:
         html_body = ""
         final_url = page_url
         if source.render_mode == "browser" and browser is not None:
@@ -1231,6 +1294,7 @@ async def harvest_ir_assets(
         if not manifest:
             continue
 
+        llm_reviewed_urls: set[str] = set()
         if runner is not None:
             for start in range(0, len(manifest), _DELTA_CHUNK_SIZE):
                 chunk = manifest[start : start + _DELTA_CHUNK_SIZE]
@@ -1247,16 +1311,22 @@ async def harvest_ir_assets(
                     continue
                 found.extend(classified)
                 for entry in chunk:
+                    llm_reviewed_urls.add(entry.url)
                     if entry.url not in seen_set:
                         seen_set.add(entry.url)
                         new_seen.append(entry.url)
 
         found_urls = {str(a.get("url") or "") for a in found}
+        is_ann_page = _same_page_url(page_url, source.announcements_url) or _same_page_url(
+            final_url, source.announcements_url
+        )
         det_assets = _extract_deterministic_html_assets(
             source,
             final_url,
             manifest,
             already_found_urls=found_urls,
+            llm_reviewed_urls=llm_reviewed_urls,
+            is_announcements_page=is_ann_page,
             event_id=event_id,
         )
         if det_assets:
