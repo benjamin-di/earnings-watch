@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.23.0] - 2026-11-29
+
+### Added
+
+- Add optional read-only `newsclip_archive_path` setting (`[paths]` / `EARNINGS_WATCH_NEWSCLIP_ARCHIVE_PATH`) to query a shared Newsclip SQLite archive for company articles with company name/alias and case-sensitive ticker matching.
+- Show matched Newsclip archived articles and an inline Markdown reader in the Filings workspace Corporate News tab (`GET /api/companies/{source_key}/news`, `GET /api/news-article`) and include compact article summaries in `earnings_company_brief`.
+
+### Upgrade
+
+- Action required: none (`newsclip_archive_path` defaults to unset/off).
+- Rollback: compatible with 0.22.3; SQLite schemas and existing configuration remain unchanged.
+
 ## [0.22.3] - 2026-11-29
 
 ### Fixed
