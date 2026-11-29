@@ -152,8 +152,10 @@ _SEC_TITLE_MAX_LEN = 130
 
 
 def _is_generic_title(title: str | None) -> bool:
+    from earnings_watch.model.documents import is_generic_ir_title
+
     cleaned = re.sub(r"\s+", " ", (title or "").strip()).lower().rstrip(".:!- ")
-    return cleaned in _GENERIC_TITLES
+    return is_generic_ir_title(title) or cleaned in _GENERIC_TITLES
 
 
 def _clean_md_line(line: str) -> str:
