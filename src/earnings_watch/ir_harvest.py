@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlencode, urljoin, urlsplit
 from pydantic import BaseModel, Field
 
 from earnings_watch.llm.runner import AgentRunner, AgentTask
+from earnings_watch.model.documents import is_sec_periodic_ir_mirror, normalize_ir_title
 from earnings_watch.model.sources import Source
 from earnings_watch.model.urls import apex_domain, public_url, same_apex
 from earnings_watch.providers.q4_ir import _parse_q4_datetime, is_q4_source
@@ -429,7 +430,11 @@ async def _classify_ir_delta_chunk(
                 "Include only official presentation, transcript, results_release, databook, "
                 "audio_replay (direct downloadable .mp3/.m4a/.wav/.ogg/.opus/.mp4 files only), "
                 "or webcast_page (HTML webcast/YouTube/Vimeo/HLS .m3u8 pages) links. "
-                "Ignore navigation, legal, social, and unrelated links. "
+                "Ignore navigation, legal, social, upcoming/future event registration links, "
+                "and unrelated links. "
+                "Whenever anchor text is generic (e.g. 'PDF', 'Transcript', 'Webcast', "
+                "'Listen', 'Click here'), compose a concise descriptive event or report title "
+                "from context. "
                 "Quote evidence verbatim from text or context. Never invent URLs."
             ),
             prompt=json.dumps(
@@ -543,11 +548,30 @@ def _classify_q4_doc(title: str, meta: str, url: str) -> str | None:
         )
     ):
         return "databook"
-    if any(k in lower_meta for k in ("annual report", "form 10-k", "10-k", "form 20-f", "20-f")):
+    sec_cat = is_sec_periodic_ir_mirror(url, lower_meta)
+    if sec_cat is not None:
+        return sec_cat
+    if any(
+        k in lower_meta or k in path_lower
+        for k in ("annual report", "annual-report", "annual_report")
+    ):
         return "annual_report"
-    if any(k in lower_meta for k in ("interim report", "half-year report", "half year report")):
+    if any(
+        k in lower_meta or k in path_lower
+        for k in (
+            "interim report",
+            "interim-report",
+            "interim_report",
+            "half-year report",
+            "half year report",
+            "half-year-report",
+        )
+    ):
         return "interim_report"
-    if any(k in lower_meta for k in ("quarterly report", "form 10-q", "10-q")):
+    if any(
+        k in lower_meta or k in path_lower
+        for k in ("quarterly report", "quarterly-report", "quarterly_report")
+    ):
         return "quarterly_report"
     if any(
         k in lower_meta
@@ -622,13 +646,13 @@ async def discover_q4_ir_assets(
                 continue
             ev_title = " ".join(html.unescape(str(item.get("Title") or "")).split())
             dt_info = _parse_q4_datetime(item.get("StartDate"))
-            if not ev_title or dt_info is None or dt_info[0] < cutoff:
+            if not ev_title or dt_info is None or dt_info[0] < cutoff or dt_info[0] > ref_date:
                 continue
             pub_date = dt_info[0].isoformat()
             for att in item.get("Attachments") or []:
                 if not isinstance(att, dict):
                     continue
-                att_title = " ".join(html.unescape(str(att.get("Title") or ev_title)).split())
+                raw_att_title = " ".join(html.unescape(str(att.get("Title") or "")).split())
                 raw_att = str(att.get("Url") or "").strip()
                 if not raw_att:
                     continue
@@ -638,9 +662,17 @@ async def discover_q4_ir_assets(
                     continue
                 if att_url in seen_urls:
                     continue
-                cat = _classify_q4_doc(att_title, str(att.get("Type") or ""), att_url)
+                cat = _classify_q4_doc(
+                    raw_att_title or ev_title, str(att.get("Type") or ""), att_url
+                )
                 if cat is None:
                     continue
+                att_title = normalize_ir_title(
+                    raw_att_title,
+                    context_title=ev_title,
+                    url=att_url,
+                    category=cat,
+                )
                 seen_urls.add(att_url)
                 assets.append(
                     {
@@ -650,10 +682,10 @@ async def discover_q4_ir_assets(
                         "url": att_url,
                         "category": cat,
                         "role": cat,
-                        "title": att_title[:120],
+                        "title": att_title,
                         "published_date": pub_date,
                         "period": None,
-                        "evidence": att_title[:500],
+                        "evidence": (raw_att_title or ev_title)[:500],
                         "evidence_url": ev_url,
                         "first_seen": now_iso,
                     }
@@ -743,12 +775,15 @@ async def discover_q4_ir_assets(
                 html.unescape(str(item.get("ReportTitle") or item.get("Title") or "")).split()
             )
             report_subtype = str(item.get("ReportSubType") or "")
-            dt_info = _parse_q4_datetime(
-                item.get("ReportDate") or item.get("FilingDate") or item.get("DocumentDate")
-            )
+            report_dt_info = _parse_q4_datetime(item.get("ReportDate"))
+            filing_dt_info = _parse_q4_datetime(item.get("FilingDate"))
+            doc_dt_info = _parse_q4_datetime(item.get("DocumentDate"))
+            dt_info = report_dt_info or filing_dt_info or doc_dt_info
             if dt_info is not None and dt_info[0] < cutoff:
                 continue
-            fr_pub_date: str | None = dt_info[0].isoformat() if dt_info is not None else None
+            fr_default_pub_date: str | None = (
+                dt_info[0].isoformat() if dt_info is not None else None
+            )
             raw_docs = list(item.get("Documents") or [])
             if not raw_docs and item.get("DocumentPath"):
                 raw_docs = [
@@ -761,32 +796,60 @@ async def discover_q4_ir_assets(
             for doc in raw_docs:
                 if not isinstance(doc, dict):
                     continue
-                doc_title = " ".join(
-                    html.unescape(
-                        str(doc.get("DocumentTitle") or doc.get("Title") or report_title)
-                    ).split()
+                raw_doc_title = " ".join(
+                    html.unescape(str(doc.get("DocumentTitle") or doc.get("Title") or "")).split()
                 )
                 raw_doc = str(doc.get("DocumentPath") or doc.get("Url") or "").strip()
-                if not doc_title or not raw_doc:
+                if not raw_doc:
                     continue
                 try:
                     doc_url = public_url(urljoin(base, raw_doc))
                 except ValueError:
                     continue
+                doc_host = (urlsplit(doc_url).hostname or "").lower()
+                if source.sec_cik is not None and (
+                    doc_host == "sec.gov" or doc_host.endswith(".sec.gov")
+                ):
+                    continue
                 if doc_url in seen_urls:
                     continue
-                doc_meta = f"{doc.get('DocumentCategory') or ''} {doc.get('DocumentType') or ''} {report_subtype}"
-                cat = _classify_q4_doc(doc_title, doc_meta, doc_url)
+                doc_meta = (
+                    f"{report_title} {doc.get('DocumentCategory') or ''} "
+                    f"{doc.get('DocumentType') or ''} {report_subtype}"
+                )
+                cat = _classify_q4_doc(raw_doc_title, doc_meta, doc_url)
                 if cat is None:
-                    if "annual" in f"{doc_title} {report_title} {report_subtype}".lower():
+                    combined_lower = f"{raw_doc_title} {report_title} {report_subtype}".lower()
+                    if "annual" in combined_lower:
                         cat = "annual_report"
-                    elif any(
-                        k in f"{doc_title} {report_title} {report_subtype}".lower()
-                        for k in ("quarter", "results", "financial")
-                    ):
+                    elif any(k in combined_lower for k in ("quarter", "results", "financial")):
                         cat = "results_release"
                     else:
                         continue
+                doc_title = normalize_ir_title(
+                    raw_doc_title,
+                    context_title=report_title,
+                    url=doc_url,
+                    category=cat,
+                )
+                if not doc_title:
+                    continue
+                is_sec_periodic = (
+                    is_sec_periodic_ir_mirror(doc_url, f"{raw_doc_title} {doc_meta}") is not None
+                )
+                if is_sec_periodic:
+                    fr_period: str | None = (
+                        report_dt_info[0].isoformat() if report_dt_info is not None else None
+                    )
+                    if filing_dt_info is not None and (
+                        report_dt_info is None or filing_dt_info[0] != report_dt_info[0]
+                    ):
+                        fr_pub_date: str | None = filing_dt_info[0].isoformat()
+                    else:
+                        fr_pub_date = None
+                else:
+                    fr_period = None
+                    fr_pub_date = fr_default_pub_date
                 seen_urls.add(doc_url)
                 assets.append(
                     {
@@ -796,10 +859,10 @@ async def discover_q4_ir_assets(
                         "url": doc_url,
                         "category": cat,
                         "role": cat,
-                        "title": doc_title[:120],
+                        "title": doc_title,
                         "published_date": fr_pub_date,
-                        "period": None,
-                        "evidence": doc_title[:500],
+                        "period": fr_period,
+                        "evidence": (raw_doc_title or report_title or doc_title)[:500],
                         "evidence_url": fr_url,
                         "first_seen": now_iso,
                     }
@@ -1040,11 +1103,7 @@ def _extract_deterministic_html_assets(
 
         local_seen.add(entry.url)
         pub_date, period = _infer_date_from_url_or_text(entry.url, entry.text)
-        title = (entry.text.strip() or cat.replace("_", " ").title())[:120]
-        if title.lower() in {"here", "pdf", "download", "view", "click here"}:
-            leaf = unquote(urlsplit(entry.url).path.rsplit("/", 1)[-1]).rsplit(".", 1)[0]
-            cleaned = " ".join(re.split(r"[-_]+", leaf)).strip()
-            title = (cleaned or title)[:120]
+        title = normalize_ir_title(entry.text, url=entry.url, category=cat)
         assets.append(
             {
                 "id": digest([source.key, entry.url])[:24],

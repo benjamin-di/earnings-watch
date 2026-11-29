@@ -6,7 +6,13 @@ import re
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
-from earnings_watch.model.documents import DocumentCategory, normalize_document_category
+from earnings_watch.model.documents import (
+    DocumentCategory,
+    is_generic_ir_title,
+    is_sec_periodic_ir_mirror,
+    normalize_document_category,
+    normalize_ir_title,
+)
 
 from filings_library.adapters import FilingCandidate
 from filings_library.models import CompanyTarget, FormFamily, SourceAdapter
@@ -113,15 +119,21 @@ def _guess_mime(url: str) -> str:
     return ""
 
 
-def _parse_iso_date(raw: str | None, *, today: date | None = None) -> str:
+def _parse_raw_iso_date(raw: str | None) -> date | None:
     if not isinstance(raw, str):
-        return "undated"
+        return None
     prefix = raw.strip()[:10]
     if not _ISO_DATE_RE.match(prefix):
-        return "undated"
+        return None
     try:
-        parsed = date.fromisoformat(prefix)
+        return date.fromisoformat(prefix)
     except ValueError:
+        return None
+
+
+def _parse_iso_date(raw: str | None, *, today: date | None = None) -> str:
+    parsed = _parse_raw_iso_date(raw)
+    if parsed is None:
         return "undated"
     if today is not None and parsed > today + timedelta(days=2):
         return "undated"
@@ -191,6 +203,28 @@ class EarningsWatchAdapter:
                 form_family = FormFamily.WEBCAST
             else:
                 form_type = hint.role or category.value or "results_release"
+
+            if form_family == FormFamily.WEBCAST:
+                raw_pub = _parse_raw_iso_date(hint.published_date)
+                if raw_pub is not None and raw_pub > ref_date:
+                    continue
+                parsed_fdate = _parse_raw_iso_date(fdate)
+                if parsed_fdate is not None and parsed_fdate > ref_date:
+                    fdate = "undated"
+
+            sec_mirror_cat = is_sec_periodic_ir_mirror(safe_url, hint.title or "")
+            if sec_mirror_cat is not None:
+                if company.sec_cik is not None:
+                    continue
+                if category == DocumentCategory.RESULTS_RELEASE:
+                    category = normalize_document_category(sec_mirror_cat)
+                    form_family = _CATEGORY_TO_FAMILY.get(category, form_family)
+                    form_type = sec_mirror_cat
+
+            normalized_title = normalize_ir_title(hint.title, url=safe_url, category=form_type)
+            if not normalized_title or is_generic_ir_title(normalized_title):
+                normalized_title = f"{company.name} {form_type}"
+
             candidates.append(
                 FilingCandidate(
                     source_key=company.source_key,
@@ -198,7 +232,7 @@ class EarningsWatchAdapter:
                     external_id=hint.id,
                     form_type=form_type,
                     form_family=form_family,
-                    title=hint.title or f"{company.name} {form_type}",
+                    title=normalized_title,
                     filing_date=fdate,
                     period_end=hint.period,
                     source_url=safe_url,

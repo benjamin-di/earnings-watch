@@ -788,3 +788,331 @@ async def test_deterministic_html_harvest_without_llm_and_no_sibling_leakage(
     assert by_url["https://ir.example.com/audio/bank261104.mp3"]["category"] == "audio_replay"
     assert by_url["https://ir.example.com/audio/bank261104.mp3"]["published_date"] == "2026-11-04"
     assert by_url["https://edge.media-server.com/mmc/p/abc12345/"]["category"] == "webcast_page"
+
+
+def test_generic_ir_title_and_normalize_ir_title_helpers() -> None:
+    from earnings_watch.model.documents import (
+        is_generic_ir_title,
+        is_sec_periodic_ir_mirror,
+        normalize_ir_title,
+    )
+
+    # Generic tokens & boilerplate phrases
+    for generic in (
+        None,
+        "",
+        "   ",
+        "PDF",
+        "(PDF)",
+        "html",
+        "Transcript",
+        "Webcast",
+        "Listen to Webcast",
+        "Click here",
+        "For a PDF version of the transcript, please click here.",
+        "Please click here",
+        "Earnings Call Transcript",
+        "Financial Results",
+        "News Release",
+        "Document",
+        "Report",
+    ):
+        assert is_generic_ir_title(generic) is True, f"expected generic: {generic!r}"
+
+    for specific in (
+        "2026 Q3 Earnings Call",
+        "GOOG 10-Q Q3 2026",
+        "Investor Day 2026",
+        "Q3 2026 Results Transcript (PDF)",
+    ):
+        assert is_generic_ir_title(specific) is False, f"expected specific: {specific!r}"
+
+    # Preserves context_title (ev_title) over generic raw_title ("Transcript" / boilerplate)
+    assert (
+        normalize_ir_title(
+            "Transcript",
+            context_title="2026 Q3 Earnings Call",
+            url="https://cdn.example.net/files/jqywhtp3.pdf",
+            category="transcript",
+        )
+        == "2026 Q3 Earnings Call"
+    )
+    assert (
+        normalize_ir_title(
+            "For a PDF version of the transcript, please click here.",
+            context_title="2026 Q3 Earnings Call",
+            url="https://cdn.example.net/files/transcript.pdf",
+            category="transcript",
+        )
+        == "2026 Q3 Earnings Call"
+    )
+
+    # Humanizes semantic URL stems and preserves acronyms / SEC form hyphens
+    assert (
+        normalize_ir_title(
+            "PDF",
+            url="https://cdn.example.net/files/GOOG-10-Q-Q3-2026.pdf",
+            category="quarterly_report",
+        )
+        == "GOOG 10-Q Q3 2026"
+    )
+    assert (
+        normalize_ir_title(
+            "Transcript",
+            url="https://cdn.example.net/files/2026_Q3_Earnings_Transcript.pdf",
+            category="transcript",
+        )
+        == "2026 Q3 Earnings Transcript"
+    )
+
+    # Rejects opaque URL stems (starthere.jsp, jqywhtp3, UUIDs, hex, pure digits)
+    for opaque_url in (
+        "https://event.webcasts.com/starthere.jsp?ei=123",
+        "https://cdn.example.net/files/jqywhtp3.pdf",
+        "https://cdn.example.net/files/550e8400-e29b-41d4-a716-446655440000.pdf",
+        "https://cdn.example.net/files/deadbeef01.pdf",
+        "https://cdn.example.net/files/12345678.pdf",
+        "https://cdn.example.net/files/guest_book.html",
+    ):
+        normalized = normalize_ir_title("PDF", url=opaque_url, category="presentation")
+        assert "starthere" not in normalized.lower()
+        assert "jqywhtp3" not in normalized.lower()
+        assert "550e8400" not in normalized.lower()
+        assert "deadbeef01" not in normalized.lower()
+        assert "12345678" not in normalized.lower()
+        assert "guest" not in normalized.lower()
+
+    # SEC periodic IR mirror detection
+    assert (
+        is_sec_periodic_ir_mirror("https://ir.example.com/files/GOOG-10-Q-Q3-2026.pdf", "PDF")
+        == "quarterly_report"
+    )
+    assert (
+        is_sec_periodic_ir_mirror("https://ir.example.com/files/doc.pdf", "Form 10-K Annual Report")
+        == "annual_report"
+    )
+    assert (
+        is_sec_periodic_ir_mirror("https://ir.example.com/files/fy2025-20-f.pdf", "")
+        == "annual_report"
+    )
+    assert (
+        is_sec_periodic_ir_mirror(
+            "https://ir.example.com/files/q3-earnings-release.pdf", "Q3 Release"
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_q4_event_list_skips_future_events_and_preserves_ev_title() -> None:
+    src = _source()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("GetEventList"):
+            return httpx.Response(
+                200,
+                json={
+                    "GetEventListResult": [
+                        {
+                            "Title": "2026 Q3 Earnings Call",
+                            "StartDate": "11/05/2026 14:00:00",
+                            "WebCastLink": "https://events.q4inc.com/attendee/111111",
+                            "Attachments": [
+                                {
+                                    "Title": "For a PDF version of the transcript, please click here.",
+                                    "Type": "Transcript",
+                                    "Url": "https://cdn.example.net/99/transcript.pdf",
+                                }
+                            ],
+                        },
+                        {
+                            "Title": "Upcoming Tech Conference (Dec 1)",
+                            "StartDate": "12/01/2026 09:00:00",
+                            "WebCastLink": "https://events.q4inc.com/attendee/999999",
+                            "Attachments": [
+                                {
+                                    "Title": "Conference Slides",
+                                    "Type": "Presentation",
+                                    "Url": "https://cdn.example.net/99/future-slides.pdf",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"investors.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    assets = await discover_q4_ir_assets(transport, src, today=date(2026, 11, 29))
+    urls = {a["url"] for a in assets}
+    assert "https://events.q4inc.com/attendee/999999" not in urls
+    assert "https://cdn.example.net/99/future-slides.pdf" not in urls
+    tx = [a for a in assets if a["category"] == "transcript"]
+    assert len(tx) == 1
+    assert tx[0]["title"] == "2026 Q3 Earnings Call"
+
+
+@pytest.mark.asyncio
+async def test_q4_financial_report_list_classifies_10q_period_and_normalizes_title() -> None:
+    src = _source()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("GetFinancialReportList"):
+            return httpx.Response(
+                200,
+                json={
+                    "GetFinancialReportListResult": [
+                        {
+                            "ReportTitle": "Q3 2026 Form 10-Q",
+                            "ReportSubType": "Quarterly Report",
+                            "ReportDate": "09/30/2026 00:00:00",
+                            "Documents": [
+                                {
+                                    "DocumentTitle": "PDF",
+                                    "DocumentCategory": "Financials",
+                                    "DocumentPath": "https://cdn.example.net/99/GOOG-10-Q-Q3-2026.pdf",
+                                }
+                            ],
+                        },
+                        {
+                            "ReportTitle": "",
+                            "ReportSubType": "Quarterly",
+                            "ReportDate": "06/30/2026 00:00:00",
+                            "Documents": [
+                                {
+                                    "DocumentTitle": "PDF",
+                                    "DocumentCategory": "",
+                                    "DocumentPath": "https://cdn.example.net/99/GOOG-10-Q-Q2-2026.pdf",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"investors.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    assets = await discover_q4_ir_assets(transport, src, today=date(2026, 11, 29))
+    by_url = {a["url"]: a for a in assets}
+
+    q3 = by_url["https://cdn.example.net/99/GOOG-10-Q-Q3-2026.pdf"]
+    assert q3["category"] == "quarterly_report"
+    assert q3["title"] == "Q3 2026 Form 10-Q"
+    assert q3["period"] == "2026-09-30"
+    assert q3["published_date"] is None
+
+    q2 = by_url["https://cdn.example.net/99/GOOG-10-Q-Q2-2026.pdf"]
+    assert q2["category"] == "quarterly_report"
+    assert q2["title"] == "GOOG 10-Q Q2 2026"
+    assert q2["period"] == "2026-06-30"
+    assert q2["published_date"] is None
+
+
+@pytest.mark.asyncio
+async def test_earnings_watch_adapter_hygiene_future_webcasts_sec_mirrors_and_titles() -> None:
+    from filings_library.adapters.earnings_watch import EarningsWatchAdapter
+    from filings_library.models import CompanyTarget, FormFamily, VerifiedDocumentHint
+
+    def _resolver(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    sec_company = CompanyTarget(
+        source_key="alphabet",
+        ticker="GOOG",
+        exchange="XNAS",
+        name="Alphabet Inc.",
+        sec_cik=1652044,
+        ir_assets=[
+            VerifiedDocumentHint(
+                id="wc-tomorrow",
+                event_id="",
+                url="https://events.q4inc.com/attendee/1001",
+                title="Upcoming Conference (+1d)",
+                category="webcast_page",
+                role="webcast_page",
+                published_date="2026-11-30",
+            ),
+            VerifiedDocumentHint(
+                id="wc-plus2",
+                event_id="",
+                url="https://events.q4inc.com/attendee/1002",
+                title="Upcoming Conference (+2d)",
+                category="webcast_page",
+                role="webcast_page",
+                published_date="2026-12-01",
+            ),
+            VerifiedDocumentHint(
+                id="wc-past",
+                event_id="",
+                url="https://events.q4inc.com/attendee/1003",
+                title="Q3 2026 Earnings Call",
+                category="webcast_page",
+                role="webcast_page",
+                published_date="2026-10-29",
+            ),
+            VerifiedDocumentHint(
+                id="ir-10q-mirror",
+                event_id="",
+                url="https://abc.xyz/assets/GOOG-10-Q-Q3-2026.pdf",
+                title="PDF",
+                category="results_release",
+                role="results_release",
+                published_date="2026-10-29",
+            ),
+            VerifiedDocumentHint(
+                id="ir-transcript",
+                event_id="",
+                url="https://abc.xyz/assets/2026_Q3_Earnings_Transcript.pdf",
+                title="Transcript",
+                category="transcript",
+                role="transcript",
+                published_date="2026-10-29",
+            ),
+        ],
+    )
+    adapter = EarningsWatchAdapter(resolver=_resolver)
+    cands = await adapter.discover(sec_company, today=date(2026, 11, 29))
+    ids = {c.external_id for c in cands}
+    assert "wc-tomorrow" not in ids
+    assert "wc-plus2" not in ids
+    assert "ir-10q-mirror" not in ids
+    assert ids == {"wc-past", "ir-transcript"}
+
+    by_id = {c.external_id: c for c in cands}
+    assert by_id["ir-transcript"].title == "2026 Q3 Earnings Transcript"
+    assert by_id["wc-past"].form_family == FormFamily.WEBCAST
+
+    # Non-SEC company keeps 10-Q IR mirror, reclassified from results_release -> quarterly_report
+    non_sec_company = CompanyTarget(
+        source_key="non-sec-co",
+        ticker="NSEC",
+        exchange="XLON",
+        name="Non SEC Corp",
+        sec_cik=None,
+        ir_assets=[
+            VerifiedDocumentHint(
+                id="ir-10q-nonsec",
+                event_id="",
+                url="https://ir.example.com/files/NSEC-10-Q-Q3-2026.pdf",
+                title="PDF",
+                category="results_release",
+                role="results_release",
+                published_date="2026-10-29",
+            ),
+        ],
+    )
+    non_sec_cands = await adapter.discover(non_sec_company, today=date(2026, 11, 29))
+    assert len(non_sec_cands) == 1
+    assert non_sec_cands[0].form_family == FormFamily.QUARTERLY_REPORT
+    assert non_sec_cands[0].form_type == "quarterly_report"
+    assert non_sec_cands[0].title == "NSEC 10-Q Q3 2026"
