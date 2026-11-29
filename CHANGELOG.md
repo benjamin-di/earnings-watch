@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.1] - 2026-11-29
+
+### Fixed
+- Pin Python 3.12 in `.github/workflows/release.yml` `test` job so `uv sync --extra filings --extra extractor` uses prebuilt binary wheels instead of compiling `lxml` from source on Python 3.14.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.19.0 and 0.18.0.
+
 ## [0.19.0] - 2026-11-29
 
 ### Added
