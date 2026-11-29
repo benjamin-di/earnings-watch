@@ -20,6 +20,20 @@ const FAMILY_LABELS = {
 const FAMILY_ORDER = Object.keys(FAMILY_LABELS);
 const COMPARABLE_FAMILIES = new Set(["annual_report", "quarterly_report", "interim_report"]);
 
+const ADAPTER_LABELS = {
+  earnings_watch: "Issuer IR",
+  sec_edgar: "SEC",
+  hkexnews: "HKEX",
+  asx: "ASX",
+  esef_xbrl: "ESEF",
+};
+
+export function formatAdapterLabel(adapter) {
+  const raw = String(adapter || "").trim();
+  if (!raw) return "";
+  return ADAPTER_LABELS[raw.toLowerCase()] || raw;
+}
+
 const state = {
   me: null,
   companies: [],
@@ -674,7 +688,7 @@ function renderDocumentRow(d, { showCompany = false, companyMap = null } = {}) {
       <td class="mono">${esc(d.filing_date)}</td>
       <td class="mono">${esc(d.period_end || "—")}</td>
       <td>${esc(d.title || d.form_type)}${extMark}</td>
-      <td><span class="badge badge-muted">${esc(d.adapter)}</span></td>
+      <td><span class="badge badge-muted">${esc(formatAdapterLabel(d.adapter))}</span></td>
     </tr>
   `;
 }
@@ -868,6 +882,11 @@ function renderCompaniesView() {
       <aside class="company-list-pane">
         <div class="pane-search">
           <input id="company-filter-input" type="search" placeholder="Filter ${state.companies.length} companies…" value="${esc(filterVal)}" />
+          ${
+            state.me
+              ? `<div class="pane-search-meta"><span>Covered companies</span><span class="badge badge-green" id="coverage-badge">${esc(`${state.me.covered_companies}/${state.me.company_count} live`)}</span></div>`
+              : ""
+          }
         </div>
         <div class="company-list">
           ${renderCompanyListItems(filterVal)}
@@ -1140,7 +1159,7 @@ export function renderCompanyNewsHtml(newsData) {
                   <td class="mono">${esc(d.filing_date || "—")}</td>
                   <td><span class="badge badge-blue">${esc(d.form_type || "")}</span></td>
                   <td>${esc(d.title || d.form_type)}</td>
-                  <td><span class="badge badge-muted">${esc(d.adapter || "")}</span></td>
+                  <td><span class="badge badge-muted">${esc(formatAdapterLabel(d.adapter || ""))}</span></td>
                 </tr>
               `
                 )
@@ -1513,7 +1532,7 @@ function renderReaderView() {
             <span class="badge badge-blue">${esc(doc.display_form_type)}</span>
             <span class="badge badge-muted">${esc(doc.period_end || doc.filing_date)}</span>
           </div>
-          <div class="doc-sub">Filed ${esc(doc.filing_date)} · ${esc(doc.adapter)} · ${outline.length} sections</div>
+          <div class="doc-sub">Filed ${esc(doc.filing_date)} · ${esc(formatAdapterLabel(doc.adapter))} · ${outline.length} sections</div>
         </div>
         <div class="pane-search">
           <input id="in-doc-search" type="search" placeholder="Highlight in filing…" value="${esc(state.activeQuery)}" />
@@ -2150,6 +2169,13 @@ async function init() {
     }
 
     await routeFromLocation({ replaceUrl: true });
+    const initParams = new URLSearchParams(window.location.search);
+    if (initParams.get("search") === "1") {
+      initParams.delete("search");
+      const cleanQs = initParams.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${cleanQs ? `?${cleanQs}` : ""}`);
+      openCmdPalette();
+    }
   } catch (err) {
     const main = document.getElementById("main-content");
     if (main) {

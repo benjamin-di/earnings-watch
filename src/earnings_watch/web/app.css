@@ -5,6 +5,7 @@
   --bg: #f6f5f2;
   --surface: #fff;
   --surface-2: #fbfaf8;
+  --track: #eeece8;
   --text: #17191d;
   --muted: #5d636d;
   --faint: #656b75;
@@ -48,6 +49,7 @@
     --bg: #0d0e10;
     --surface: #17181b;
     --surface-2: #1c1e22;
+    --track: #25272b;
     --text: #eef0f2;
     --muted: #a2a8b1;
     --faint: #8a919b;
@@ -167,13 +169,13 @@ summary:focus-visible {
   left: 10px;
 }
 
-/* Shared Connect suite sticky top bar */
+/* Shared Connect suite sticky top bar (aligned with Filings workspace) */
 .suite-bar {
   position: sticky;
   top: 0;
   z-index: 20;
   border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: saturate(1.4) blur(14px);
   -webkit-backdrop-filter: saturate(1.4) blur(14px);
 }
@@ -181,22 +183,32 @@ summary:focus-visible {
 .suite-inner {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  min-height: 60px;
-  max-width: 68rem;
-  margin: 0 auto;
-  padding: 0.5rem 1.25rem;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 58px;
+  max-width: none;
+  margin: 0;
+  padding: 8px 16px;
+}
+
+.suite-left,
+.suite-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
 .suite-brand {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 0.65rem;
+  gap: 10px;
   min-width: 0;
-  margin-right: auto;
   color: var(--text);
   text-decoration: none;
   border-radius: 10px;
+  white-space: nowrap;
+  flex: none;
 }
 
 a.suite-brand:hover {
@@ -207,20 +219,63 @@ a.suite-brand:hover {
 .suite-title {
   display: grid;
   min-width: 0;
-  line-height: 1.2;
+  line-height: 1.15;
 }
 
 .suite-title b {
   font-weight: 650;
-  letter-spacing: -0.01em;
+  font-size: 14px;
+  letter-spacing: -0.015em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .suite-title small {
-  font-size: 0.75rem;
+  font-size: 11.5px;
   color: var(--faint);
+}
+
+.cmd-trigger {
+  flex: 1 1 200px;
+  max-width: 420px;
+  min-width: 140px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 11px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+  box-shadow: 0 1px 2px rgba(23, 25, 29, 0.03);
+  transition: border-color 0.14s, color 0.14s;
+}
+
+.cmd-trigger:hover {
+  border-color: var(--faint);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.cmd-placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kbd {
+  font: 11px/1 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  flex: none;
 }
 
 .suite-mark {
@@ -302,14 +357,14 @@ details.suite-switch {
 .suite-switch > summary {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  min-height: 40px;
-  padding: 0 0.8rem;
+  gap: 7px;
+  height: 36px;
+  padding: 0 11px;
   border: 1px solid var(--line-strong);
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--surface);
   color: var(--text);
-  font-size: 0.9rem;
+  font-size: 13px;
   font-weight: 550;
   list-style: none;
   user-select: none;
@@ -428,35 +483,36 @@ details.suite-switch {
   white-space: nowrap;
 }
 
-/* Workspace shell & tabs */
+/* Workspace shell & segmented top-bar tabs */
 .app-shell {
   max-width: 68rem;
   margin: 0 auto;
-  padding: 0 1.25rem 3rem;
+  padding: 1.5rem 1.25rem 3rem;
   overflow-wrap: anywhere;
 }
 
 .app-nav {
-  display: flex;
-  gap: 0.25rem;
-  flex-wrap: wrap;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 1.5rem;
-  padding-top: 0.35rem;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--track);
+  gap: 2px;
 }
 
 .app-nav a {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
-  padding: 0.5rem 0.9rem;
-  border-bottom: 2px solid transparent;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
   color: var(--muted);
   font-weight: 550;
-  font-size: 0.94rem;
+  font-size: 13px;
   white-space: nowrap;
   text-decoration: none;
-  transition: color 0.15s, border-color 0.15s;
+  transition: background-color 0.14s, color 0.14s;
 }
 
 .app-nav a:hover {
@@ -465,9 +521,17 @@ details.suite-switch {
 }
 
 .app-nav a[aria-current="page"] {
+  background: var(--surface);
   color: var(--text);
-  font-weight: 650;
-  border-bottom-color: var(--primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(23, 25, 29, 0.12);
+}
+
+.signout-btn {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
 }
 
 main {
@@ -497,11 +561,11 @@ main {
 }
 
 h1 {
-  font-size: clamp(1.6rem, 4.5vw, 1.95rem);
+  font-size: clamp(1.35rem, 3vw, 1.5rem);
   font-weight: 650;
-  line-height: 1.2;
-  letter-spacing: -0.025em;
-  margin: 0 0 0.45rem;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.3rem;
 }
 
 h2 {
@@ -908,14 +972,15 @@ article.panel {
 .filter-pill {
   display: inline-flex;
   align-items: center;
-  min-height: 38px;
-  padding: 0.35rem 0.85rem;
+  min-height: 30px;
+  padding: 4px 11px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: var(--surface);
   color: var(--muted);
-  font-size: 0.875rem;
+  font-size: 12.5px;
   font-weight: 550;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   text-decoration: none;
   transition: border-color 0.15s, background-color 0.15s, color 0.15s;
@@ -1440,17 +1505,41 @@ details.endpoint .address code {
   }
 
   .app-shell {
-    padding: 0 1rem 2.25rem;
+    padding: 1.15rem 1rem 2.25rem;
+  }
+
+  .suite-inner {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .suite-left {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .suite-right {
+    margin-left: auto;
+  }
+
+  .cmd-trigger {
+    order: 3;
+    flex: 1 1 100%;
+    max-width: none;
   }
 
   .app-nav {
-    gap: 0.1rem;
-    margin-bottom: 1.15rem;
+    order: 4;
+    width: 100%;
+    justify-content: space-between;
   }
 
   .app-nav a {
-    padding: 0.45rem 0.52rem;
-    font-size: 0.86rem;
+    flex: 1;
+    padding: 0 6px;
+    font-size: 12.5px;
   }
 
   .panel,

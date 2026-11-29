@@ -1,20 +1,27 @@
 /* Same-origin progressive enhancement for Earnings Watch. Tokens stay server-side. */
 "use strict";
 (() => {
-  // 0. Close the Apps switcher on outside click or Escape.
+  // 0. Close the Apps switcher on outside click or Escape; Cmd/Ctrl+K jumps to Filings search.
   const switcher = document.querySelector("details.suite-switch");
+  const cmdTrigger = document.querySelector("a.cmd-trigger[href]");
   if (switcher) {
     document.addEventListener("click", (event) => {
       if (switcher.open && !switcher.contains(event.target)) {
         switcher.open = false;
       }
     });
-    document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || !switcher.open) return;
+  }
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && switcher?.open) {
       switcher.open = false;
       switcher.querySelector("summary")?.focus();
-    });
-  }
+      return;
+    }
+    if (cmdTrigger && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      window.location.assign(cmdTrigger.href);
+    }
+  });
 
   const statusBanner = document.getElementById("status-banner");
 

@@ -288,3 +288,55 @@ def test_legacy_0_4_17_session_row_survives_0_14_0_upgrade(tmp_path):
     assert loaded is not None
     assert loaded["sub"] == "alice"
     assert loaded["name"] == "Alice Example"
+
+
+def test_unified_single_row_header_and_filings_search_trigger():
+    from signin_window.connections import Suite, SuiteLink
+
+    suite = Suite(
+        name="Connect",
+        account="Alex",
+        links=(
+            SuiteLink(
+                label="Earnings",
+                url="https://earnings.example.com/",
+                section="Workspaces",
+                description="Dates and documents for your companies",
+                current=True,
+            ),
+            SuiteLink(
+                label="Briefs",
+                url="https://briefs.example.com/",
+                section="Workspaces",
+                description="Daily briefs",
+                current=False,
+            ),
+        ),
+    )
+    with_filings = hub_page(
+        "Upcoming",
+        "<p>Body</p>",
+        active_view="upcoming",
+        account_label="Alex",
+        show_filings_tab=True,
+        suite=suite,
+    )
+    header_end = with_filings.index("</header>")
+    header_html = with_filings[:header_end]
+    assert 'class="suite-bar"' in header_html
+    assert 'class="app-nav"' in header_html
+    assert 'href="/filings?search=1"' in header_html
+    assert 'class="cmd-trigger"' in header_html
+    assert "<b>Earnings</b>" in header_html
+    assert "style=" not in with_filings
+
+    without_filings = hub_page(
+        "Upcoming",
+        "<p>Body</p>",
+        active_view="upcoming",
+        account_label="Alex",
+        show_filings_tab=False,
+        suite=suite,
+    )
+    assert 'class="cmd-trigger"' not in without_filings
+    assert 'href="/filings?search=1"' not in without_filings

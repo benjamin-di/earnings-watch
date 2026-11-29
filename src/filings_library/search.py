@@ -68,6 +68,24 @@ def format_display_form_type(form_type: str, adapter: str = "") -> str:
         return "Presentation"
     if lower in {"webcast_replay", "webcast_page", "q4-webcast"}:
         return "Webcast"
+    if lower in {"results_release", "earnings_release"}:
+        return "Results Release"
+    if lower == "databook":
+        return "Databook"
+    if lower == "financial_statements":
+        return "Financial Statements"
+    if lower == "interim_report":
+        return "Interim Report"
+    if lower == "annual_report":
+        return "Annual Report"
+    if lower == "quarterly_report":
+        return "Quarterly Report"
+    if lower == "current_report":
+        return "Current Report"
+    if lower == "proxy":
+        return "Proxy"
+    if lower == "circular":
+        return "Circular"
     cleaned = _WS_RE.sub(" ", _HTML_TAG_RE.sub(" ", html.unescape(raw))).strip()
     if not cleaned:
         return "Filing"

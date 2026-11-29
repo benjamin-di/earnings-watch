@@ -130,7 +130,9 @@ class WebShellConfig:
     nav_links: tuple[tuple[str, str, bool], ...] = ()
 
 
-def _render_spa_shell(template: str, shell_config: WebShellConfig | None) -> str:
+def _render_spa_shell(
+    template: str, shell_config: WebShellConfig | None, *, suite: Suite | None = None
+) -> str:
     if shell_config is None:
         spa_base = "/"
         page_title = "Filings Library"
@@ -151,13 +153,16 @@ def _render_spa_shell(template: str, shell_config: WebShellConfig | None) -> str
     else:
         spa_base = shell_config.spa_base
         page_title = shell_config.page_title
-        label_text = shell_config.brand_label.strip() or "?"
+        current = next((link for link in suite.links if link.current), None) if suite else None
+        resolved_label = current.label if current else shell_config.brand_label
+        resolved_sub = suite.name if suite and suite.name else shell_config.brand_subtitle
+        label_text = resolved_label.strip() or "?"
         hue = sum(label_text.lower().encode()) % 9
         hue_class = f" h{hue}" if hue else ""
         brand_href = html.escape(shell_config.brand_href, quote=True)
         brand_initial = html.escape(label_text[0], quote=True)
-        brand_label_esc = html.escape(shell_config.brand_label, quote=True)
-        brand_sub_esc = html.escape(shell_config.brand_subtitle, quote=True)
+        brand_label_esc = html.escape(resolved_label, quote=True)
+        brand_sub_esc = html.escape(resolved_sub, quote=True)
         brand_html = (
             f'<a href="{brand_href}" class="brand" id="brand-home">'
             f'<span class="suite-mark{hue_class}" aria-hidden="true">{brand_initial}</span>'
@@ -667,7 +672,11 @@ def build_web_routes(
                 headers=PAGE_HEADERS,
             )
         return HTMLResponse(
-            content=_render_spa_shell(index_file.read_text(encoding="utf-8"), shell_config),
+            content=_render_spa_shell(
+                index_file.read_text(encoding="utf-8"),
+                shell_config,
+                suite=browser_auth.suite(request) if browser_auth is not None else None,
+            ),
             headers=PAGE_SECURITY_HEADERS,
         )
 

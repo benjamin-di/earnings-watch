@@ -468,6 +468,17 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
 .pane-search {
   padding: 12px;
   border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pane-search-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-3);
 }
 .pane-search input, .select-input {
   width: 100%;
@@ -591,6 +602,7 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
 .filing-table tbody tr:hover { background: var(--hover); }
 .filing-table tbody tr:last-child td { border-bottom: none; }
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.filing-table td.mono { white-space: nowrap; }
 
 .company-row-latest {
   margin-bottom: 8px;

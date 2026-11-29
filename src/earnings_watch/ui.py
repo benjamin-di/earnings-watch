@@ -57,6 +57,8 @@ def _suite_bar(
     *,
     show_nav: bool,
     suite: Suite | None,
+    nav_html: str = "",
+    show_search: bool = False,
 ) -> str:
     current = next((link for link in suite.links if link.current), None) if suite else None
     label = current.label if current else "Earnings Watch"
@@ -65,12 +67,24 @@ def _suite_bar(
         f'{_mark(label)}<span class="suite-title"><b>{html.escape(label)}</b>'
         f"<small>{html.escape(subtitle)}</small></span>"
     )
-    parts = ['<header class="suite-bar"><div class="suite-inner">']
+    parts = ['<header class="suite-bar"><div class="suite-inner"><div class="suite-left">']
     if show_nav:
         parts.append(f'<a class="suite-brand" href="/">{brand_inner}</a>')
     else:
         parts.append(f'<div class="suite-brand">{brand_inner}</div>')
+    if show_nav and nav_html:
+        parts.append(nav_html)
+    parts.append("</div>")
 
+    if show_nav and show_search:
+        parts.append(
+            '<a class="cmd-trigger" href="/filings?search=1" aria-label="Search filings (Cmd+K)">'
+            '<span class="cmd-placeholder">Search filings, tickers, phrases…</span>'
+            '<kbd class="kbd">⌘K</kbd>'
+            "</a>"
+        )
+
+    parts.append('<div class="suite-right">')
     if show_nav and suite is not None:
         others = [link for link in suite.links if not link.current]
         if others:
@@ -111,11 +125,11 @@ def _suite_bar(
             )
         parts.append(
             '<form class="inline-form" method="post" action="/connections/logout">'
-            '<button type="submit" class="button quiet btn-sm">Sign out</button>'
+            '<button type="submit" class="button quiet btn-sm signout-btn">Sign out</button>'
             "</form>"
         )
 
-    parts.append("</div></header>")
+    parts.append("</div></div></header>")
     return "".join(parts)
 
 
@@ -247,9 +261,8 @@ def hub_page(
         f'<script src="/connections/assets/app.js?v={asset_v}" defer></script>'
         "</head><body>"
         '<a class="skip" href="#main">Skip to content</a>'
-        f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite)}"
+        f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite, nav_html=nav_html, show_search=show_filings_tab)}"
         '<div class="app-shell">'
-        f"{nav_html}"
         '<main id="main" tabindex="-1">'
         f'<div class="page-top">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
         '<div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>'

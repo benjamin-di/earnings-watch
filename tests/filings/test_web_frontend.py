@@ -354,3 +354,20 @@ def test_render_company_news_html_sections_gist_external_and_mentions_drawer() -
         assert.ok(!noMentionsHtml.includes("news-mentions-drawer"));
         """
     )
+
+
+def test_format_adapter_label_and_nowrap_date_column() -> None:
+    _run_node(
+        """
+        assert.equal(app.formatAdapterLabel("earnings_watch"), "Issuer IR");
+        assert.equal(app.formatAdapterLabel("sec_edgar"), "SEC");
+        assert.equal(app.formatAdapterLabel("hkexnews"), "HKEX");
+        assert.equal(app.formatAdapterLabel("asx"), "ASX");
+        assert.equal(app.formatAdapterLabel("esef_xbrl"), "ESEF");
+        assert.equal(app.formatAdapterLabel("custom_source"), "custom_source");
+        assert.equal(app.formatAdapterLabel(""), "");
+        """
+    )
+    css_path = Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
+    css = css_path.read_text(encoding="utf-8")
+    assert ".filing-table td.mono { white-space: nowrap; }" in css

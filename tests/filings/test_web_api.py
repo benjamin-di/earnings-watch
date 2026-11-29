@@ -839,3 +839,41 @@ def test_standalone_spa_shell_and_exclude_family_filter(tmp_path: Path) -> None:
     assert filtered_bob.status_code == 200
     bob_ids = {d["document_id"] for d in filtered_bob.json()["documents"]}
     assert bob_ids == {doc_beta}
+
+
+def test_spa_shell_resolves_suite_brand_and_formats_form_types():
+    from signin_window.connections import Suite, SuiteLink
+
+    from filings_library.search import format_display_form_type
+    from filings_library.web_api import WEB_STATIC_DIR, WebShellConfig, _render_spa_shell
+
+    template = (WEB_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'id="coverage-badge"' not in template
+
+    suite = Suite(
+        name="Connect",
+        account="Ben",
+        links=(
+            SuiteLink(
+                label="Earnings",
+                url="https://earnings.example.com/",
+                section="Workspaces",
+                description="Dates and documents",
+                current=True,
+            ),
+        ),
+    )
+    cfg = WebShellConfig(
+        brand_label="Earnings Watch",
+        brand_subtitle="Connections",
+        nav_links=(("/?view=upcoming", "Upcoming", False), ("/filings", "Filings", True)),
+    )
+    rendered = _render_spa_shell(template, cfg, suite=suite)
+    assert "<b>Earnings</b>" in rendered
+    assert '<small id="brand-sub">Connect</small>' in rendered
+    assert "<b>Earnings Watch</b>" not in rendered
+
+    assert format_display_form_type("results_release") == "Results Release"
+    assert format_display_form_type("databook") == "Databook"
+    assert format_display_form_type("financial_statements") == "Financial Statements"
+    assert format_display_form_type("interim_report") == "Interim Report"

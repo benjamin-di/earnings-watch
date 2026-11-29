@@ -643,6 +643,20 @@ def create_app(
         if note:
             parts.append('<p class="callout info" role="status">' + html.escape(note) + "</p>")
 
+        def _base_visible(ev: dict) -> bool:
+            why = ev.get("why_followed") or []
+            return not (not show_holdings and why == ["holding"])
+
+        base_upcoming = [e for e in current["events"] if _base_visible(e)]
+        counts = {
+            "all": len(base_upcoming),
+            "holdings": sum(1 for e in base_upcoming if "holding" in (e.get("why_followed") or [])),
+            "watchlist": sum(
+                1 for e in base_upcoming if "watchlist" in (e.get("why_followed") or [])
+            ),
+            "earnings": sum(1 for e in base_upcoming if e.get("type") == "earnings"),
+        }
+
         pills = [("all", "All")]
         if show_holdings:
             pills.append(("holdings", "Holdings"))
@@ -652,7 +666,7 @@ def create_app(
             + (f"&filter={key}" if key != "all" else "")
             + '"'
             + (' aria-current="true"' if key == filter_by else "")
-            + f">{html.escape(label)}</a>"
+            + f">{html.escape(label)} ({counts[key]})</a>"
             for key, label in pills
         )
         header_actions = ""
