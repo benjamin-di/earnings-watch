@@ -271,6 +271,65 @@ def test_lease_job_prioritizes_newest_audio_transcribe_first(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_stage_single_file_byterange_hls_rewrites_and_rejects_cross_host(
+    tmp_path: Path,
+) -> None:
+    from filings_library.transcribe import _try_stage_single_file_byterange_hls
+
+    m3u8 = "\n".join(
+        [
+            "#EXTM3U",
+            "#EXT-X-VERSION:4",
+            '#EXT-X-KEY:METHOD=AES-128,URI="call_part1.key"',
+            "#EXTINF:4.0,",
+            "#EXT-X-BYTERANGE:1024@0",
+            "call_audio_part1.ts",
+            "#EXTINF:4.0,",
+            "#EXT-X-BYTERANGE:1024",
+            "call_audio_part1.ts",
+            "#EXT-X-ENDLIST",
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/call_audio_part1.m3u8"):
+            return httpx.Response(200, text=m3u8)
+        if request.url.path.endswith("/call_part1.key"):
+            return httpx.Response(200, content=b"0123456789abcdef")
+        if request.url.path.endswith("/call_audio_part1.ts"):
+            return httpx.Response(200, content=b"\x47" * 2048)
+        return httpx.Response(404)
+
+    staged = await _try_stage_single_file_byterange_hls(
+        "https://media.example.net/abc/call_audio_part1.m3u8",
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+        resolver=_PUBLIC_RESOLVER,
+    )
+    assert staged == tmp_path / "playlist.m3u8"
+    assert (tmp_path / "segment.key").read_bytes() == b"0123456789abcdef"
+    assert (tmp_path / "segment.ts").read_bytes() == b"\x47" * 2048
+    rewritten = staged.read_text(encoding="utf-8")
+    assert 'URI="segment.key"' in rewritten
+    assert "call_audio_part1.ts" not in rewritten
+    assert rewritten.count("segment.ts") == 2
+
+    # Cross-host key URI must be rejected (returns None -> safe fallback).
+    bad_m3u8 = m3u8.replace('URI="call_part1.key"', 'URI="https://evil.example.com/k.key"')
+
+    def bad_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=bad_m3u8)
+
+    rejected = await _try_stage_single_file_byterange_hls(
+        "https://media.example.net/abc/call_audio_part1.m3u8",
+        tmp_path / "bad",
+        transport=httpx.MockTransport(bad_handler),
+        resolver=_PUBLIC_RESOLVER,
+    )
+    assert rejected is None
+
+
+@pytest.mark.asyncio
 async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path: Path) -> None:
     store = FilingsStore(tmp_path / "filings.sqlite3")
     cas = ContentAddressedStore(tmp_path)

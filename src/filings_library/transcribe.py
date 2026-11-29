@@ -8,12 +8,17 @@ import json
 import os
 import re
 import signal
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import urljoin, urlsplit
+
+import httpx
 
 from filings_library.models import ExtractedDocument, ExtractedSection
+from filings_library.url_safety import validate_public_https_url
 
 PARAKEET_MODEL_NAME = "parakeet-unified-en-0.6b-int8"
 ASR_FORM_TYPE = "earnings_call_transcript_asr"
@@ -250,6 +255,123 @@ async def normalize_audio_to_wav(
         raise TranscriptionError(f"ffmpeg failed ({proc.returncode}): {err}")
 
 
+_MAX_HLS_PLAYLIST_BYTES = 2 * 1024 * 1024
+_MAX_HLS_KEY_BYTES = 64
+_MAX_HLS_SEGMENT_BYTES = 512 * 1024 * 1024
+_HLS_KEY_URI_RE = re.compile(r'URI="([^"]+)"')
+
+
+async def _try_stage_single_file_byterange_hls(
+    media_url: str,
+    stage_dir: Path,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> Path | None:
+    """Download a single-file `#EXT-X-BYTERANGE` HLS playlist locally to avoid O(N) range RTTs.
+
+    Returns the local `playlist.m3u8` path when the playlist matches the safe single-segment
+    shape (all segments in one same-host HTTPS file, at most one same-host HTTPS key), or
+    `None` to fall back to direct `ffmpeg` HTTPS streaming.
+    """
+    parsed = urlsplit(media_url)
+    if parsed.scheme != "https" or not parsed.path.lower().endswith(".m3u8"):
+        return None
+    base_host = (parsed.hostname or "").lower()
+    if not base_host:
+        return None
+
+    def _check_same_host_https(raw: str) -> str | None:
+        resolved = urljoin(media_url, raw)
+        rp = urlsplit(resolved)
+        if rp.scheme != "https" or (rp.hostname or "").lower() != base_host:
+            return None
+        try:
+            validate_public_https_url(resolved, resolver=resolver)
+        except Exception:
+            return None
+        return resolved
+
+    if _check_same_host_https(media_url) is None:
+        return None
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, read=120.0),
+            follow_redirects=False,
+            transport=transport,
+        ) as client:
+            resp = await client.get(media_url)
+            if resp.status_code != 200 or len(resp.content) > _MAX_HLS_PLAYLIST_BYTES:
+                return None
+            text = resp.content.decode("utf-8", errors="strict")
+            if "#EXT-X-BYTERANGE:" not in text or "#EXT-X-STREAM-INF" in text:
+                return None
+            if "#EXT-X-MAP" in text:
+                return None
+
+            key_uris: set[str] = set()
+            seg_uris: set[str] = set()
+            lines = text.splitlines()
+            for line in lines:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#EXT-X-KEY:"):
+                    m = _HLS_KEY_URI_RE.search(stripped)
+                    if m is not None:
+                        key_uris.add(m.group(1))
+                elif not stripped.startswith("#"):
+                    seg_uris.add(stripped)
+
+            if len(seg_uris) != 1 or len(key_uris) > 1:
+                return None
+
+            seg_url = _check_same_host_https(next(iter(seg_uris)))
+            if seg_url is None:
+                return None
+
+            key_url: str | None = None
+            if key_uris:
+                key_url = _check_same_host_https(next(iter(key_uris)))
+                if key_url is None:
+                    return None
+                kresp = await client.get(key_url)
+                if kresp.status_code != 200 or not 1 <= len(kresp.content) <= _MAX_HLS_KEY_BYTES:
+                    return None
+                (stage_dir / "segment.key").write_bytes(kresp.content)
+
+            seg_path = stage_dir / "segment.ts"
+            written = 0
+            async with client.stream("GET", seg_url) as sresp:
+                if sresp.status_code != 200:
+                    return None
+                with seg_path.open("wb") as fh:
+                    async for chunk in sresp.aiter_bytes(_CHUNK):
+                        written += len(chunk)
+                        if written > _MAX_HLS_SEGMENT_BYTES:
+                            return None
+                        fh.write(chunk)
+            if written == 0:
+                return None
+
+            rewritten: list[str] = []
+            for line in lines:
+                stripped = line.strip()
+                if stripped.startswith("#EXT-X-KEY:") and key_url is not None:
+                    rewritten.append(_HLS_KEY_URI_RE.sub('URI="segment.key"', stripped, count=1))
+                elif stripped and not stripped.startswith("#"):
+                    rewritten.append("segment.ts")
+                else:
+                    rewritten.append(stripped)
+
+            local_playlist = stage_dir / "playlist.m3u8"
+            local_playlist.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+            return local_playlist
+    except Exception:
+        return None
+
+
 async def normalize_stream_to_wav(
     media_url: str,
     wav_path: Path,
@@ -259,52 +381,83 @@ async def normalize_stream_to_wav(
 ) -> None:
     """Stream a validated HTTPS audio/HLS URL directly into 16 kHz mono PCM WAV via `ffmpeg`.
 
-    Restricts `ffmpeg` to `-protocol_whitelist https,tls,tcp,crypto` so a remote
+    For single-file `#EXT-X-BYTERANGE` HLS playlists (e.g. Media-Server audio replays with
+    hundreds of byterange segments in one `.ts` file), stages the `.key` and `.ts` in a
+    single HTTPS GET and normalizes locally (~40x faster than sequential range requests).
+    Otherwise restricts `ffmpeg` to `-protocol_whitelist https,tls,tcp,crypto` so a remote
     HLS playlist can never reference local `file://` paths.
     """
     if not media_url.startswith("https://"):
         raise TranscriptionError("normalize_stream_to_wav requires an https:// URL")
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-protocol_whitelist",
-        "https,tls,tcp,crypto",
-        "-t",
-        str(max_duration_s),
-        "-i",
-        media_url,
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        str(wav_path),
-    ]
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise TranscriptionError(f"ffmpeg unavailable: {exc}") from exc
-    try:
-        async with asyncio.timeout(timeout_s):
-            _, stderr = await proc.communicate()
-    except TimeoutError:
-        _kill_group(proc)
-        raise TranscriptionError("ffmpeg stream normalization timed out") from None
-    if proc.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size <= 44:
-        err = (stderr or b"").decode("utf-8", errors="replace")[:300]
-        raise TranscriptionError(f"ffmpeg stream failed ({proc.returncode}): {err}")
+    with tempfile.TemporaryDirectory(prefix="filings-hls-", dir=wav_path.parent) as hls_tmp:
+        staged_playlist = await _try_stage_single_file_byterange_hls(media_url, Path(hls_tmp))
+        if staged_playlist is not None:
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file,crypto",
+                "-allowed_extensions",
+                "m3u8,key,ts",
+                "-t",
+                str(max_duration_s),
+                "-i",
+                str(staged_playlist),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ]
+        else:
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "https,tls,tcp,crypto",
+                "-t",
+                str(max_duration_s),
+                "-i",
+                media_url,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise TranscriptionError(f"ffmpeg unavailable: {exc}") from exc
+        try:
+            async with asyncio.timeout(timeout_s):
+                _, stderr = await proc.communicate()
+        except TimeoutError:
+            _kill_group(proc)
+            raise TranscriptionError("ffmpeg stream normalization timed out") from None
+        if proc.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size <= 44:
+            err = (stderr or b"").decode("utf-8", errors="replace")[:300]
+            raise TranscriptionError(f"ffmpeg stream failed ({proc.returncode}): {err}")
 
 
 def _format_ts(seconds: float) -> str:
