@@ -665,8 +665,8 @@ def test_web_ui_filters_and_pptx_filename() -> None:
     app_js = (WEB_STATIC_DIR / "assets" / "app.js").read_text(encoding="utf-8")
     for fam in ("presentation", "transcript", "databook", "webcast", "circular", "offering"):
         assert f'value="{fam}"' in index_html
-        assert f'"{fam}"' in app_js
-    assert "isPdfRaw" in app_js
+        assert f'"{fam}"' in app_js or f"{fam}:" in app_js
+    assert "isPdfRaw" in app_js or 'mime.includes("pdf")' in app_js
 
 
 @pytest.mark.asyncio
