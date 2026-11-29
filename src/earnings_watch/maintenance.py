@@ -1102,22 +1102,31 @@ class Maintenance:
                 and filings_db_path is not None
                 and filings_db_path.is_file()
             ):
-                from .gap_hunt import hunt_overdue_filing_gaps
+                from .gap_hunt import hunt_overdue_filing_gaps, normalize_unmatched_filings_metadata
 
                 try:
                     sweep_keys = {s.key for s in sources}
                     fresh_sources = [s for s in self.catalogue.sources() if s.key in sweep_keys]
-                    gap_res = await hunt_overdue_filing_gaps(
-                        self.catalogue,
+                    await normalize_unmatched_filings_metadata(
+                        filings_db_path,
                         fresh_sources,
                         runner,
-                        filings_db=filings_db_path,
-                        max_hunts=min(5, max(1, runner.remaining // 2)),
+                        max_items=min(8, max(1, runner.remaining // 3)),
                         model=settings.model,
-                        sec_contact=settings.sec_contact,
                         dry_run=dry_run,
                     )
-                    counts["documents"] += int(gap_res.get("assets_added", 0))
+                    if runner.remaining >= 2:
+                        gap_res = await hunt_overdue_filing_gaps(
+                            self.catalogue,
+                            fresh_sources,
+                            runner,
+                            filings_db=filings_db_path,
+                            max_hunts=min(5, max(1, runner.remaining // 2)),
+                            model=settings.model,
+                            sec_contact=settings.sec_contact,
+                            dry_run=dry_run,
+                        )
+                        counts["documents"] += int(gap_res.get("assets_added", 0))
                     counts["calls"] = runner.calls
                 except Exception:
                     pass

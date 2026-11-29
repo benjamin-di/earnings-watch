@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.25.1] - 2026-11-29
+
+### Fixed
+- Wire bounded `normalize_unmatched_filings_metadata` into `Maintenance.sweep()` before `hunt_overdue_filing_gaps`, and read/compact up to 3 leading sections (collapsing `pdftotext -layout` whitespace) so cover-page padding no longer truncates fiscal period-end text.
+- Set `max_turns=10` on `hunt_overdue_filing_gaps` research tasks and instruct `open_page` to retry with `render=true` on JS-rendered IR archives.
+- Run `arm64` GitHub Actions image qualification and release builds natively on `ubuntu-24.04-arm` without QEMU.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.25.0.
+
 ## [0.25.0] - 2026-11-29
 
 ### Added

@@ -89,8 +89,14 @@ async def test_normalize_unmatched_filings_metadata_uses_json_kind_and_respects_
                 locator="page:1",
                 title="Page 1",
                 ordinal=1,
+                markdown=(" " * 2500) + "Table of Contents\n\n",
+            ),
+            ExtractedSection(
+                locator="page:2",
+                title="Page 2",
+                ordinal=2,
                 markdown="Alpha Corp reports Q3 2026 results on October 28, 2026.",
-            )
+            ),
         ],
     )
     store.close()
@@ -103,6 +109,8 @@ async def test_normalize_unmatched_filings_metadata_uses_json_kind_and_respects_
         async def run(self, task, *, research_config=None):
             seen_tasks.append(task)
             self.remaining -= 1
+            payload = json.loads(task.prompt)
+            assert "Q3 2026 results on October 28, 2026" in payload["page_1_excerpt"]
             return SimpleNamespace(parsed={"fiscal_period": "2026Q3", "filing_date": "2026-10-28"})
 
     res = await normalize_unmatched_filings_metadata(

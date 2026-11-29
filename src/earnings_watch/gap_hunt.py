@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
@@ -41,6 +42,8 @@ _GAP_HUNT_SYSTEM = (
     "You are given specific overdue accounting periods and slots (e.g. 2025FY annual_report, "
     "2026Q3 periodic_results). Use web_search and open_page on official issuer investor-relations "
     "pages or official exchange portals to locate direct PDF/XLSX/HTML report URLs. "
+    "If an official IR archive or reporting page appears empty or shows only navigation links, "
+    "retry open_page with render=true to hydrate JavaScript-rendered report lists. "
     "Never return third-party aggregator URLs. Quote verbatim evidence from an opened official page. "
     "If an official page confirms the issuer does not publish a slot (e.g. semi-annual reporter "
     "that does not publish Q1/Q3), record it in not_published with evidence_url and evidence. "
@@ -297,11 +300,15 @@ async def normalize_unmatched_filings_metadata(
             src = source_by_key.get(sk)
             if src is None:
                 continue
-            sec_row = store.conn.execute(
-                "SELECT markdown FROM sections WHERE document_id = ? ORDER BY ordinal ASC LIMIT 1",
+            sec_rows = store.conn.execute(
+                "SELECT markdown FROM sections WHERE document_id = ? ORDER BY ordinal ASC LIMIT 3",
                 (row["document_id"],),
-            ).fetchone()
-            excerpt = str(sec_row["markdown"])[:2000] if sec_row and sec_row["markdown"] else ""
+            ).fetchall()
+            raw_excerpt = "\n\n".join(str(r["markdown"]) for r in sec_rows if r and r["markdown"])
+            # Collapse pdftotext -layout leading spaces & excess blank lines before slicing
+            compact_excerpt = re.sub(r"[ \t]+", " ", raw_excerpt)
+            compact_excerpt = re.sub(r"\n{3,}", "\n\n", compact_excerpt).strip()
+            excerpt = compact_excerpt[:4000]
             prompt = json.dumps(
                 {
                     "issuer": src.name,
@@ -501,6 +508,7 @@ async def hunt_overdue_filing_gaps(
                         system=_GAP_HUNT_SYSTEM,
                         prompt=prompt,
                         schema=GapHuntResult,
+                        max_turns=10,
                         model=model,
                     ),
                     research_config=config,
