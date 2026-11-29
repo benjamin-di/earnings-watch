@@ -40,7 +40,7 @@ jobs:
           overwrite: true
   images:
     name: Images (${{ matrix.arch }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -56,10 +56,6 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Set up arm64 execution
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
       - name: Qualify images
         env:
           ARCH: ${{ matrix.arch }}

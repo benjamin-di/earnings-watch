@@ -396,10 +396,19 @@ def test_public_image_acceptance_checks_candidate_digest_and_source_labels(tmp_p
         "SOURCE_REVISION=${{ github.sha }}",
         "PRODUCT_VERSION=${{ steps.metadata.outputs.version }}",
     ]
-    assert build["push"] == "true" and "candidate-${{ github.sha }}" in build["tags"]
+    assert (
+        "push-by-digest=true" in build["outputs"]
+        and "name-canonical=true" in build["outputs"]
+        and "push=true" in build["outputs"]
+    )
+    assert workflow["jobs"]["images"]["runs-on"] == (
+        "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}"
+    )
+    promote_step = next(step for step in workflow["jobs"]["promote"]["steps"] if "run" in step)
+    assert '"$image@$amd64_digest" "$image@$arm64_digest"' in promote_step["run"]
     step = next(step for step in workflow["jobs"]["smoke"]["steps"] if "run" in step)
     (tmp_path / "digests").mkdir()
-    (tmp_path / "digests/earnings-watch-worker").write_text("sha256:" + "1" * 64)
+    (tmp_path / "digests/earnings-watch-worker.amd64").write_text("sha256:" + "1" * 64)
     calls = tmp_path / "calls.jsonl"
     docker = tmp_path / "docker"
     docker.write_text(f"""#!/usr/bin/env python3
@@ -412,7 +421,14 @@ if sys.argv[1:3] == ['image', 'inspect']:
 """)
     docker.chmod(0o755)
     result = subprocess.run(
-        ["bash", "-e", "-c", step["run"].replace("${{ matrix.image }}", "earnings-watch-worker")],
+        [
+            "bash",
+            "-e",
+            "-c",
+            step["run"]
+            .replace("${{ matrix.image }}", "earnings-watch-worker")
+            .replace("${{ matrix.arch }}", "amd64"),
+        ],
         cwd=tmp_path,
         env=os.environ
         | {

@@ -31,15 +31,19 @@ class PublicCIContract(unittest.TestCase):
                 for step in jobs["images"]["steps"]
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             any(
-                step.get("uses") == "docker/setup-qemu-action@v3"
+                step.get("uses", "").startswith("docker/setup-qemu-action@")
                 for step in jobs["images"]["steps"]
             )
         )
+        self.assertEqual(jobs["source"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            jobs["images"]["runs-on"],
+            "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}",
+        )
         for job in jobs.values():
             self.assertLessEqual(int(job["timeout-minutes"]), 60)
-            self.assertEqual(job["runs-on"], "ubuntu-24.04")
             checkout = next(
                 step
                 for step in job["steps"]

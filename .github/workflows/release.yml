@@ -41,16 +41,17 @@ jobs:
           path: dist/*
   images:
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: write
     strategy:
+      fail-fast: false
       matrix:
         target: [serve, worker, filings]
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
         id: builder
         with:
@@ -77,9 +78,8 @@ jobs:
           build-args: |
             SOURCE_REVISION=${{ github.sha }}
             PRODUCT_VERSION=${{ steps.metadata.outputs.version }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ghcr.io/${{ github.repository_owner }}/${{ steps.metadata.outputs.name }}:candidate-${{ github.sha }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ steps.metadata.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -88,20 +88,20 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p digests
-          printf '%s\n' "$DIGEST" > 'digests/${{ steps.metadata.outputs.name }}'
+          printf '%s\n' "$DIGEST" > 'digests/${{ steps.metadata.outputs.name }}.${{ matrix.arch }}'
       - uses: actions/upload-artifact@v4
         with:
-          name: digest-${{ matrix.target }}
+          name: digest-${{ matrix.target }}-${{ matrix.arch }}
           path: digests/*
   smoke:
     needs: images
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
+      fail-fast: false
       matrix:
         image: [earnings-watch, earnings-watch-worker, earnings-watch-filings]
         arch: [amd64, arm64]
     steps:
-      - uses: docker/setup-qemu-action@v3
       - uses: actions/download-artifact@v4
         with:
           pattern: digest-*
@@ -112,7 +112,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
           EXPECTED_SHA: ${{ github.sha }}
         run: |
-          digest="$(cat 'digests/${{ matrix.image }}')"
+          digest="$(cat 'digests/${{ matrix.image }}.${{ matrix.arch }}')"
           version="${GITHUB_REF_NAME#v}"
           if [ '${{ matrix.image }}' = earnings-watch-filings ]; then
             docker run --rm --platform "linux/$ARCH" --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /data:uid=1000,gid=1000,mode=0700 --tmpfs /tmp --entrypoint sh "$IMAGE@$digest" -c 'filings-library --help >/dev/null && command -v pdftotext >/dev/null && command -v tesseract >/dev/null && command -v ffmpeg >/dev/null && python -I /usr/local/bin/check-build-identity.py --revision "$1" --version "$2"' sh "$EXPECTED_SHA" "$version"
@@ -164,8 +164,9 @@ jobs:
           done
           for name in earnings-watch earnings-watch-worker earnings-watch-filings; do
             image="ghcr.io/$OWNER/$name"
-            digest="$(cat "digests/$name")"
-            docker buildx imagetools create --prefer-index=false --tag "$image:$version" --tag "$image:latest" "$image@$digest"
+            amd64_digest="$(cat "digests/$name.amd64")"
+            arm64_digest="$(cat "digests/$name.arm64")"
+            docker buildx imagetools create --tag "$image:$version" --tag "$image:latest" "$image@$amd64_digest" "$image@$arm64_digest"
           done
   github-release:
     needs: [test, promote]
