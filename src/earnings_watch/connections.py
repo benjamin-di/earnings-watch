@@ -1854,6 +1854,7 @@ def create_app(
         allowed_apex = {a for h in allowed_hosts if (a := apex_domain(h))}
         data: bytes
         raw_content_type: str
+        use_browser_fallback = False
         try:
             if isinstance(shared_asset_transport, Transport):
                 resp = await shared_asset_transport.get(
@@ -1864,39 +1865,53 @@ def create_app(
                 )
             else:
                 resp = await shared_asset_transport.get(asset_url)
-            if resp.status != 200:
+            if resp.status == 200:
+                data = resp.body
+                raw_content_type = resp.content_type
+            elif resp.status in {403, 429} and browser is not None and hasattr(browser, "download"):
+                use_browser_fallback = True
+            else:
                 return JSONResponse(
                     {"error": "asset fetch failed"},
                     status_code=502,
                     headers={"Cache-Control": "no-store"},
                 )
-            data = resp.body
-            raw_content_type = resp.content_type
         except Exception as exc:
             status = getattr(getattr(exc, "response", None), "status_code", 0)
-            if status == 403 and browser is not None and hasattr(browser, "download"):
-                try:
-                    try:
-                        dl = await browser.download(asset_url, max_bytes=MAX_IR_ASSET_BYTES)
-                    except TypeError:
-                        dl = await browser.download(asset_url)
-                    if isinstance(dl, tuple) and len(dl) == 2:
-                        data, raw_content_type = dl[0], str(dl[1] or "")
-                    elif hasattr(dl, "body"):
-                        data = dl.body
-                        raw_content_type = str(getattr(dl, "content_type", "") or "")
-                    elif isinstance(dl, (bytes, bytearray)):
-                        data = bytes(dl)
-                        raw_content_type = ""
-                    else:
-                        raise ValueError("unsupported browser download result")
-                except Exception:
-                    return JSONResponse(
-                        {"error": "asset fetch failed"},
-                        status_code=502,
-                        headers={"Cache-Control": "no-store"},
-                    )
+            is_connect_or_tls = type(exc).__name__ in {
+                "ConnectError",
+                "SSLError",
+                "SSLCertVerificationError",
+            }
+            if (
+                (status in {403, 429} or is_connect_or_tls)
+                and browser is not None
+                and hasattr(browser, "download")
+            ):
+                use_browser_fallback = True
             else:
+                return JSONResponse(
+                    {"error": "asset fetch failed"},
+                    status_code=502,
+                    headers={"Cache-Control": "no-store"},
+                )
+        if use_browser_fallback:
+            try:
+                try:
+                    dl = await browser.download(asset_url, max_bytes=MAX_IR_ASSET_BYTES)
+                except TypeError:
+                    dl = await browser.download(asset_url)
+                if isinstance(dl, tuple) and len(dl) == 2:
+                    data, raw_content_type = dl[0], str(dl[1] or "")
+                elif hasattr(dl, "body"):
+                    data = dl.body
+                    raw_content_type = str(getattr(dl, "content_type", "") or "")
+                elif isinstance(dl, (bytes, bytearray)):
+                    data = bytes(dl)
+                    raw_content_type = ""
+                else:
+                    raise ValueError("unsupported browser download result")
+            except Exception:
                 return JSONResponse(
                     {"error": "asset fetch failed"},
                     status_code=502,

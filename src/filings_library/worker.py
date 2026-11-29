@@ -634,10 +634,14 @@ async def sync_once(
                     allowed_hosts=_ADAPTER_ALLOWED_HOSTS.get(cand.adapter),
                     resolver=url_resolver,
                 )
-            except httpx.HTTPStatusError as exc:
+            except (httpx.HTTPStatusError, httpx.ConnectError) as exc:
                 download_ir_asset = getattr(targets_client, "download_ir_asset", None)
+                should_fallback = isinstance(exc, httpx.ConnectError) or (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code in {403, 429}
+                )
                 if (
-                    exc.response.status_code == 403
+                    should_fallback
                     and cand.adapter == SourceAdapter.EARNINGS_WATCH
                     and cand.ir_asset_id
                     and callable(download_ir_asset)

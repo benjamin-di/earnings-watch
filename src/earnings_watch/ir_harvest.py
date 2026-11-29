@@ -51,6 +51,31 @@ _MAX_PRECACHE_PER_ISSUER = 6
 _MAX_PRECACHE_PER_ISSUER_BACKFILL = 25
 _EVENT_DETAIL_RECHECK_DAYS = 14
 _EVENT_DETAIL_PATH_RE = re.compile(r"/(?:event-details|events|detail)(?:/|$)", re.I)
+_ANNOUNCEMENT_DETAIL_PATH_RE = re.compile(r"/announcements?/[^/]+", re.I)
+_RAW_PDF_URL_RE = re.compile(r"https?://[^\s\"'<>]+\.pdf(?:\?[^\s\"'<>]*)?", re.I)
+_ANNOUNCEMENT_PDF_CATEGORIES = frozenset(
+    {
+        "presentation",
+        "results_release",
+        "annual_report",
+        "interim_report",
+        "quarterly_report",
+        "financial_statements",
+        "databook",
+    }
+)
+_PRECACHE_CATEGORIES = frozenset(
+    {
+        "transcript",
+        "prepared_remarks",
+        "presentation",
+        "results_release",
+        "annual_report",
+        "interim_report",
+        "quarterly_report",
+        "financial_statements",
+    }
+)
 _NON_HTML_EXT_RE = re.compile(
     r"\.(?:pdf|pptx?|xlsx?|csv|docx?|zip|mp3|m4a|wav|ogg|opus|mp4|m3u8|png|jpe?g|gif|svg)$",
     re.I,
@@ -776,6 +801,71 @@ def _is_event_detail_url(source: Source, url: str) -> bool:
     return bool(_EVENT_DETAIL_PATH_RE.search(path))
 
 
+def _is_announcement_detail_url(source: Source, url: str) -> bool:
+    """Return True for official same-apex HTML announcement wrapper pages (e.g. InvestorHub)."""
+    if not _is_official_page(source, url) or _is_exchange_portal(url):
+        return False
+    parsed = urlsplit(url)
+    path = parsed.path or ""
+    if _NON_HTML_EXT_RE.search(path):
+        return False
+    return bool(_ANNOUNCEMENT_DETAIL_PATH_RE.search(path))
+
+
+def _extract_announcement_pdf_assets(
+    source: Source,
+    detail_url: str,
+    html_body: str,
+    *,
+    category: str,
+    event_id: str | None = None,
+    published_date: str | None = None,
+    period: str | None = None,
+    fallback_title: str = "",
+) -> list[dict[str, Any]]:
+    """Extract direct PDF links embedded in an official HTML announcement wrapper page."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    assets: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    cat = category if category in _ALLOWED_CATEGORIES else "results_release"
+
+    candidate_urls: list[tuple[str, str]] = []
+    for entry in extract_link_manifest(detail_url, html_body, max_links=120):
+        if urlsplit(entry.url).path.lower().endswith(".pdf"):
+            candidate_urls.append((entry.url, entry.text.strip()))
+    for raw_url in _RAW_PDF_URL_RE.findall(html_body or ""):
+        try:
+            clean_url = public_url(raw_url)
+        except ValueError:
+            continue
+        candidate_urls.append((clean_url, ""))
+
+    for pdf_url, link_text in candidate_urls:
+        if pdf_url == detail_url or pdf_url in seen_urls:
+            continue
+        seen_urls.add(pdf_url)
+        title = (fallback_title or link_text or cat.replace("_", " ").title())[:120]
+        assets.append(
+            {
+                "id": digest([source.key, pdf_url])[:24],
+                "source_key": source.key,
+                "event_id": event_id,
+                "url": pdf_url,
+                "category": cat,
+                "role": cat,
+                "title": title,
+                "published_date": published_date,
+                "period": period,
+                "evidence": (fallback_title or link_text or title)[:500],
+                "evidence_url": detail_url,
+                "first_seen": now_iso,
+            }
+        )
+        if len(assets) >= 4:
+            break
+    return assets
+
+
 def _within_recheck_window(raw_date: str | None, ref_date: date) -> bool:
     if not isinstance(raw_date, str) or len(raw_date) < 10:
         return False
@@ -985,25 +1075,26 @@ async def harvest_ir_assets(
                         seen_set.add(entry.url)
                         new_seen.append(entry.url)
 
-    # Bounded 2-hop crawl on official same-apex event-detail pages (newly found or within T-1..T+14).
+    # Bounded 2-hop crawl on official same-apex event-detail and announcement wrapper pages.
     detail_candidates: list[dict[str, Any]] = []
     detail_urls_seen: set[str] = set()
     for asset in found:
         aurl = str(asset.get("url") or "")
-        if (
-            aurl
-            and aurl not in detail_urls_seen
-            and asset.get("category") in {"webcast_page", "transcript"}
-            and _is_event_detail_url(source, aurl)
+        cat = str(asset.get("category") or "")
+        if not aurl or aurl in detail_urls_seen:
+            continue
+        if (cat in {"webcast_page", "transcript"} and _is_event_detail_url(source, aurl)) or (
+            cat in _ANNOUNCEMENT_PDF_CATEGORIES and _is_announcement_detail_url(source, aurl)
         ):
             detail_urls_seen.add(aurl)
             detail_candidates.append(asset)
     for existing in catalogue.ir_assets(source.key):
         aurl = str(existing.get("url") or "")
-        if (
-            aurl
-            and aurl not in detail_urls_seen
-            and existing.get("category") in {"webcast_page", "transcript", "prepared_remarks"}
+        cat = str(existing.get("category") or "")
+        if not aurl or aurl in detail_urls_seen:
+            continue
+        is_event_hop = (
+            cat in {"webcast_page", "transcript", "prepared_remarks"}
             and _is_event_detail_url(source, aurl)
             and (
                 backfill_events
@@ -1011,7 +1102,11 @@ async def harvest_ir_assets(
                     existing.get("published_date") or existing.get("first_seen"), ref_date
                 )
             )
-        ):
+        )
+        is_announcement_hop = cat in _ANNOUNCEMENT_PDF_CATEGORIES and _is_announcement_detail_url(
+            source, aurl
+        )
+        if is_event_hop or is_announcement_hop:
             detail_urls_seen.add(aurl)
             detail_candidates.append(existing)
 
@@ -1043,15 +1138,27 @@ async def harvest_ir_assets(
                 continue
         if not detail_html:
             continue
-        sub_assets = _extract_event_detail_assets(
-            source,
-            detail_final,
-            detail_html,
-            event_id=cand.get("event_id") or event_id,
-            published_date=cand.get("published_date"),
-            period=cand.get("period"),
-            fallback_title=str(cand.get("title") or ""),
-        )
+        if _is_announcement_detail_url(source, cand_url):
+            sub_assets = _extract_announcement_pdf_assets(
+                source,
+                detail_final,
+                detail_html,
+                category=str(cand.get("category") or "results_release"),
+                event_id=cand.get("event_id") or event_id,
+                published_date=cand.get("published_date"),
+                period=cand.get("period"),
+                fallback_title=str(cand.get("title") or ""),
+            )
+        else:
+            sub_assets = _extract_event_detail_assets(
+                source,
+                detail_final,
+                detail_html,
+                event_id=cand.get("event_id") or event_id,
+                published_date=cand.get("published_date"),
+                period=cand.get("period"),
+                fallback_title=str(cand.get("title") or ""),
+            )
         found.extend(sub_assets)
 
     if not dry_run:
@@ -1069,7 +1176,7 @@ async def harvest_ir_assets(
                     write_cached_ir_asset(data_dir, aid, body_bytes, ctype)
                     continue
                 if (
-                    asset.get("category") in {"transcript", "prepared_remarks"}
+                    asset.get("category") in _PRECACHE_CATEGORIES
                     and precached < max_precache
                     and read_cached_ir_asset(data_dir, aid) is None
                 ):

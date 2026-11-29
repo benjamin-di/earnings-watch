@@ -321,3 +321,128 @@ async def test_worker_evicts_oldest_current_reports_when_cap_reached_for_annual_
     assert store.get_document("cr-0") is None
     assert store.get_document("cr-1") is not None
     store.close()
+
+
+def test_announcement_wrapper_2hop_extracts_direct_pdf_asset():
+    from earnings_watch.ir_harvest import (
+        _extract_announcement_pdf_assets,
+        _is_announcement_detail_url,
+    )
+    from earnings_watch.model.sources import Source
+
+    source = Source(
+        key="acme-au",
+        issuer="Acme Holdings",
+        name="Acme Holdings",
+        ticker="ACM",
+        exchange="XASX",
+        fetch="websearch",
+        period_scheme="half-year",
+        fy_end_month=6,
+        calendar_url="https://investors.example.com/key-dates",
+        presentations_url="https://investors.example.com/investor-presentations",
+    )
+    detail_url = "https://investors.example.com/announcements/abc123-fy26-results-presentation"
+    assert _is_announcement_detail_url(source, detail_url) is True
+    assert (
+        _is_announcement_detail_url(source, "https://investors.example.com/announcements") is False
+    )
+
+    html_body = (
+        "<html><body><main><h1>FY26 Results Presentation</h1>"
+        '<script>window.__DATA__={"pdfUrl":"https://cdn.example.com/announcement-pdfs/asx/7692162.pdf"};</script>'
+        "</main></body></html>"
+    )
+    extracted = _extract_announcement_pdf_assets(
+        source,
+        detail_url,
+        html_body,
+        category="presentation",
+        published_date="2026-08-20",
+        fallback_title="FY26 Results Presentation",
+    )
+    assert len(extracted) == 1
+    assert extracted[0]["url"] == "https://cdn.example.com/announcement-pdfs/asx/7692162.pdf"
+    assert extracted[0]["category"] == "presentation"
+    assert extracted[0]["published_date"] == "2026-08-20"
+    assert extracted[0]["title"] == "FY26 Results Presentation"
+
+
+@pytest.mark.asyncio
+async def test_worker_falls_back_to_ir_asset_on_429_and_connect_error(tmp_path: Path):
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    company = CompanyTarget(source_key="acme", ticker="ACME", name="Acme Corp")
+    store.upsert_company(company)
+
+    cands = [
+        FilingCandidate(
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="ir-429",
+            form_type="presentation",
+            form_family=FormFamily.PRESENTATION,
+            title="FY26 Results Presentation",
+            filing_date="2026-08-20",
+            period_end=None,
+            source_url="https://investors.example.com/announcements/fy26-results",
+            source_mime="application/pdf",
+            language="en",
+            refetchable=False,
+            is_amendment=False,
+            ir_asset_id="asset429",
+        ),
+        FilingCandidate(
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="ir-tls",
+            form_type="results_release",
+            form_family=FormFamily.RESULTS_RELEASE,
+            title="Q3 2026 Interim Report",
+            filing_date="2026-11-05",
+            period_end=None,
+            source_url="https://ir.example.com/quarterly-results/q3-2026.pdf",
+            source_mime="application/pdf",
+            language="en",
+            refetchable=False,
+            is_amendment=False,
+            ir_asset_id="assettls",
+        ),
+    ]
+
+    class _FallbackTargetsClient(_FakeTargetsClient):
+        def __init__(self, companies: list[CompanyTarget]) -> None:
+            super().__init__(companies)
+            self.downloaded: list[str] = []
+
+        async def download_ir_asset(
+            self, asset_id: str, *, max_bytes: int = 0, timeout: float | None = None
+        ) -> tuple[bytes, str]:
+            del max_bytes, timeout
+            self.downloaded.append(asset_id)
+            return f"%PDF-1.4 fake {asset_id}".encode(), "application/pdf"
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if "fy26-results" in str(req.url):
+            return httpx.Response(429, request=req)
+        raise httpx.ConnectError("SSL: CERTIFICATE_VERIFY_FAILED", request=req)
+
+    targets_client = _FallbackTargetsClient([company])
+    res = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=targets_client,  # type: ignore[arg-type]
+        extractor_client=_FakeExtractorClient(),  # type: ignore[arg-type]
+        config=SyncConfig(),
+        sec_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        hkex_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        esef_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        asx_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        earnings_watch_adapter=_FakeAdapter(cands),  # type: ignore[arg-type]
+        download_transport=httpx.MockTransport(_handler),
+        url_resolver=lambda _h, _p: ["93.184.216.34"],
+        today=date(2026, 11, 29),
+    )
+    assert res.documents_ingested == 2
+    assert set(targets_client.downloaded) == {"asset429", "assettls"}
+    store.close()
