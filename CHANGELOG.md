@@ -16,6 +16,7 @@
 - Classify material non-earnings corporate announcements on `announcements_url` as `current_report` in `ir_harvest` (with word-boundary matching and LLM-exclusion guard) so non-SEC issuers populate Regulatory & IR Announcements.
 
 ### Fixed
+- Upgrade `signin-window[oidc]` to `>=0.17.1,<0.18` for 12-hour browser sessions and OIDC Back-Channel Logout (`/connections/backchannel-logout`).
 - Skip future Q4 `GetEventList` items (`> ref_date`) and future `FormFamily.WEBCAST` candidates, treat Q4 `ReportDate` on `10-K`/`10-Q`/`20-F` rows as `period` rather than `published_date`, and skip redundant IR `10-K`/`10-Q`/`20-F` mirrors when `sec_cik` is set so `filings_diff` compares canonical periodic reports.
 - Adopt resolved webcast titles over generic placeholders (`Listen to webcast`) during ASR transcription and supersede duplicate `webcast_replay` stubs once transcribed.
 - Default MCP `filings_list_documents` to exclude `webcast` rows when `form_family` is omitted and exclude `webcast` rows from `FilingsService.status()` `latest_filing_date`.

@@ -524,7 +524,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.20,<1" },
     { name = "python-pptx", marker = "extra == 'extractor'", specifier = ">=1.0,<2" },
     { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "signin-window", extras = ["oidc"], specifier = ">=0.16.1,<0.17" },
+    { name = "signin-window", extras = ["oidc"], specifier = ">=0.17.1,<0.18" },
     { name = "starlette", marker = "extra == 'filings'", specifier = ">=1.0,<2" },
     { name = "tzdata", specifier = ">=2024.1" },
     { name = "uvicorn", marker = "extra == 'filings'", specifier = ">=0.30,<1" },
@@ -1886,22 +1886,23 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.16.1"
+version = "0.17.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "starlette" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8f/cb/2e0fa1c7a4a47849033abfad835e185b152ea4945c343475519c722daa25/signin_window-0.16.1.tar.gz", hash = "sha256:0e4b2ab9f6a60d3ef15977094447f99a343ce0f362b63647a1a85352fc9d3c83", size = 397231, upload-time = "2026-11-29T09:11:37.617Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/ea/b459ea79618de5c18aef07aab7396a0829af8beba5fccc873c7e3f775f72/signin_window-0.17.1.tar.gz", hash = "sha256:96ee2aa7e1f58917c3477ac06d4e3eae29c380b3914bd9fcdda732c592743c79", size = 402840, upload-time = "2026-11-29T11:18:03.184Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/00/60e9e69b61d174e8fe875ec55c7a75dff29e25d6dbfad22da387d6caea90/signin_window-0.16.1-py3-none-any.whl", hash = "sha256:02403f0ac110b7e1998912cdb6d308d320811fe46f5df631603a94583a434019", size = 186107, upload-time = "2026-11-29T09:11:36.502Z" },
+    { url = "https://files.pythonhosted.org/packages/36/44/59328e644b785a7203f66b05a61dc69a8fa1c61ae36fc252d50ae6ba39c5/signin_window-0.17.1-py3-none-any.whl", hash = "sha256:6aff0bbc8f016caf6028faaf45292edef3336db4bf31e6c4f67db311cae176c0", size = 188876, upload-time = "2026-11-29T11:18:01.995Z" },
 ]
 
 [package.optional-dependencies]
 oidc = [
     { name = "authlib" },
     { name = "httpx2" },
+    { name = "joserfc" },
 ]
 
 [[package]]
