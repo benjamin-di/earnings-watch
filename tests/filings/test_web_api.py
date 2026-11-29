@@ -852,7 +852,7 @@ def test_spa_shell_resolves_suite_brand_and_formats_form_types():
 
     suite = Suite(
         name="Connect",
-        account="Ben",
+        account="Alice",
         links=(
             SuiteLink(
                 label="Earnings",
