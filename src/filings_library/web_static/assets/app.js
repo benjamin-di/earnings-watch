@@ -1,17 +1,41 @@
 // Filings Library — Read-Only Institutional Research Workspace (zero external runtime deps).
 
+const FAMILY_LABELS = {
+  annual_report: "Annual",
+  quarterly_report: "Quarterly",
+  interim_report: "Interim",
+  results_release: "Results",
+  financial_statements: "Financials",
+  current_report: "Current",
+  proxy: "Proxy",
+  transcript: "Transcript",
+  presentation: "Presentation",
+  databook: "Databook",
+  webcast: "Webcast",
+  offering: "Offering",
+  circular: "Circular",
+  other: "Other",
+};
+
+const FAMILY_ORDER = Object.keys(FAMILY_LABELS);
+const COMPARABLE_FAMILIES = new Set(["annual_report", "quarterly_report", "interim_report"]);
+
 const state = {
   me: null,
   companies: [],
   view: "companies", // "companies" | "reader" | "xbrl"
   selectedCompany: null,
-  companyTab: "filings", // "calendar" | "filings" | "news"
+  unknownCompany: null,
+  companyTab: "filings", // "filings" | "financials" | "calendar" | "news"
   companyCalendar: null,
   companyNews: null,
   activeArticle: null,
   articleLoading: false,
   familyFilter: "",
   companyDocs: [],
+  companyDocsSourceKey: null,
+  latestDocs: [],
+  latestLoading: false,
   // Reader state
   docId: null,
   docDetail: null,
@@ -19,11 +43,15 @@ const state = {
   activeQuery: "",
   sectionData: null,
   readerMode: "structured", // "structured" | "raw"
+  drawerOpen: false,
   drawerTab: "redline", // "redline" | "xbrl"
   diffTargetId: null,
   diffChangesOnly: true,
   diffData: null,
+  diffLoading: false,
   companyFacts: null,
+  companyFactsSourceKey: null,
+  companyFactsLoading: false,
   hitIndex: -1,
   // Command palette state
   cmdOpen: false,
@@ -33,9 +61,105 @@ const state = {
   // Async request sequence guards
   cmdSearchSeq: 0,
   companySeq: 0,
+  latestSeq: 0,
+  factsSeq: 0,
   openDocSeq: 0,
   articleSeq: 0,
 };
+
+export function resolveSpaBase(datasetBase, pathname = "/") {
+  const raw = typeof datasetBase === "string" ? datasetBase.trim() : "";
+  if (raw && raw !== "{{SPA_BASE}}") {
+    if (raw === "/") return "/";
+    return raw.replace(/\/+$/, "") || "/";
+  }
+  const path = typeof pathname === "string" ? pathname : "/";
+  return path.startsWith("/filings") ? "/filings" : "/";
+}
+
+let SPA_BASE =
+  typeof document !== "undefined" && typeof window !== "undefined"
+    ? resolveSpaBase(document.documentElement?.dataset?.spaBase, window.location.pathname)
+    : "/";
+
+export function isSafeHttpsUrl(value) {
+  if (typeof value !== "string" || !value.startsWith("https://") || value.includes("#")) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 32 || code === 127 || value[i] === "\\") return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function formatFamilyLabel(family) {
+  const key = String(family || "").trim();
+  if (FAMILY_LABELS[key]) return FAMILY_LABELS[key];
+  if (!key) return "Other";
+  return key
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+export function buildFamilyPills(docs) {
+  const list = Array.isArray(docs) ? docs : [];
+  const counts = new Map();
+  for (const d of list) {
+    const fam = String(d?.form_family || "other").trim() || "other";
+    counts.set(fam, (counts.get(fam) || 0) + 1);
+  }
+  const sorted = [...counts.entries()].sort((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    const ia = FAMILY_ORDER.indexOf(a[0]);
+    const ib = FAMILY_ORDER.indexOf(b[0]);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a[0].localeCompare(b[0]);
+  });
+  return [
+    { key: "", label: "All", count: list.length },
+    ...sorted.map(([key, count]) => ({
+      key,
+      label: formatFamilyLabel(key),
+      count,
+    })),
+  ];
+}
+
+export function isComparableFamily(formFamily) {
+  return COMPARABLE_FAMILIES.has(String(formFamily || ""));
+}
+
+function isUntitledDocumentSection(o) {
+  return Boolean(o && o.locator === "section:document" && (!o.title || o.title === "section:document"));
+}
+
+function formatOutlineTitle(o) {
+  if (!o) return "";
+  if (isUntitledDocumentSection(o)) return "Cover page";
+  return o.title || o.locator || "";
+}
+
+export function chooseInitialSection(outline, query = "") {
+  if (!Array.isArray(outline) || !outline.length) return "";
+  if (query) {
+    const withHit = outline.find((o) => Number(o?.hit_count || 0) > 0);
+    if (withHit) return withHit.locator;
+  }
+  if (isUntitledDocumentSection(outline[0]) && outline.length > 1) {
+    return outline[1].locator;
+  }
+  return outline[0].locator;
+}
 
 function esc(str) {
   return String(str ?? "")
@@ -48,6 +172,7 @@ function esc(str) {
 
 function showToast(msg) {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
@@ -127,15 +252,29 @@ function splitMarkdownRow(rowLine) {
   return cells;
 }
 
+function normalizeHeadingText(text) {
+  return String(text || "")
+    .replace(/\*\*|__/g, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 // Safe Markdown -> HTML renderer with copyable financial table cards.
-function renderMarkdown(md, query) {
-  const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+export function renderMarkdown(md, query = "", sectionTitle = "") {
+  const stripped = String(md || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/<!--\s*page:[^>]*-->/gi, "");
+  const lines = stripped.split("\n");
   const out = [];
   let i = 0;
   let tableIdx = 0;
+  let firstBlockChecked = false;
+  const normSectionTitle = normalizeHeadingText(sectionTitle);
 
   const inline = (text) => {
-    const tokens = String(text ?? "").split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+    const tokens = String(text ?? "").split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g);
     return tokens
       .map((tok) => {
         if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
@@ -143,6 +282,15 @@ function renderMarkdown(md, query) {
         }
         if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
           return `<code class="mono">${highlightRaw(tok.slice(1, -1), query)}</code>`;
+        }
+        const lm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
+        if (lm) {
+          const label = lm[1];
+          const url = lm[2].trim();
+          if (isSafeHttpsUrl(url)) {
+            return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${highlightRaw(label, query)}</a>`;
+          }
+          return highlightRaw(label, query);
         }
         return highlightRaw(tok, query);
       })
@@ -157,6 +305,7 @@ function renderMarkdown(md, query) {
     }
     // Markdown table block
     if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      firstBlockChecked = true;
       const headers = splitMarkdownRow(line);
       i += 2;
       const rows = [];
@@ -185,16 +334,25 @@ function renderMarkdown(md, query) {
       `);
       continue;
     }
-    // Headings
-    const hm = /^(#{1,3})\s+(.+)$/.exec(line);
+    // Headings (h1-h6)
+    const hm = /^(#{1,6})\s+(.+)$/.exec(line);
     if (hm) {
+      const headingText = hm[2].trim();
+      if (!firstBlockChecked) {
+        firstBlockChecked = true;
+        if (normSectionTitle && normalizeHeadingText(headingText) === normSectionTitle) {
+          i += 1;
+          continue;
+        }
+      }
       const lvl = hm[1].length;
-      out.push(`<h${lvl}>${inline(hm[2])}</h${lvl}>`);
+      out.push(`<h${lvl}>${inline(headingText)}</h${lvl}>`);
       i += 1;
       continue;
     }
     // Bullet list
     if (/^\s*[-*]\s+/.test(line)) {
+      firstBlockChecked = true;
       const items = [];
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
         items.push(`<li>${inline(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
@@ -203,13 +361,26 @@ function renderMarkdown(md, query) {
       out.push(`<ul>${items.join("")}</ul>`);
       continue;
     }
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      firstBlockChecked = true;
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${inline(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        i += 1;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
     // Paragraph
+    firstBlockChecked = true;
     const para = [];
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^#{1,3}\s+/.test(lines[i]) &&
+      !/^#{1,6}\s+/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
       !(lines[i].includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
     ) {
       para.push(lines[i]);
@@ -237,8 +408,6 @@ function tableToDelimited(tableEl, delim) {
     .join("\n");
 }
 
-const SPA_BASE = window.location.pathname.startsWith("/filings") ? "/filings" : "/";
-
 function updateUrl(replace = false) {
   let url = SPA_BASE;
   if (state.view === "reader" && state.docId) {
@@ -249,24 +418,35 @@ function updateUrl(replace = false) {
     url = `/d/${encodeURIComponent(state.docId)}${qs ? `?${qs}` : ""}`;
   } else if (state.view === "xbrl") {
     url = `${SPA_BASE}?view=xbrl${state.selectedCompany ? `&company=${encodeURIComponent(state.selectedCompany)}` : ""}`;
+  } else if (state.unknownCompany) {
+    url = `${SPA_BASE}?company=${encodeURIComponent(state.unknownCompany)}`;
   } else if (state.selectedCompany) {
     const params = new URLSearchParams({ company: state.selectedCompany });
     if (state.companyTab && state.companyTab !== "filings") {
       params.set("tab", state.companyTab);
     }
+    if (state.familyFilter) {
+      params.set("family", state.familyFilter);
+    }
     url = `${SPA_BASE}?${params.toString()}`;
+  } else {
+    const params = new URLSearchParams();
+    if (state.familyFilter) params.set("family", state.familyFilter);
+    const qs = params.toString();
+    url = qs ? `${SPA_BASE}?${qs}` : SPA_BASE;
   }
   if (replace) history.replaceState(null, "", url);
   else history.pushState(null, "", url);
 }
 
 function syncNavTabs() {
-  document.querySelectorAll(".nav-tab").forEach((btn) => {
+  document.querySelectorAll("button.nav-tab[data-view]").forEach((btn) => {
     const active = btn.dataset.view === state.view;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
   });
   const label = document.getElementById("cmd-trigger-label");
+  if (!label) return;
   if (state.activeQuery) {
     label.innerHTML = `Search: <strong class="cmd-query-active">${esc(state.activeQuery)}</strong>`;
   } else {
@@ -275,22 +455,6 @@ function syncNavTabs() {
 }
 
 /* ==================== SUITE SWITCHER ==================== */
-function isSafeHttpsUrl(value) {
-  if (typeof value !== "string" || !value.startsWith("https://") || value.includes("#")) {
-    return false;
-  }
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 32 || code === 127 || value[i] === "\\") return false;
-  }
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" && !parsed.username && !parsed.password && Boolean(parsed.hostname);
-  } catch {
-    return false;
-  }
-}
-
 function createSuiteMark(label, small = false) {
   const text = String(label || "").trim() || "?";
   const bytes = new TextEncoder().encode(text.toLowerCase());
@@ -370,24 +534,71 @@ function renderSuiteSwitcher(suite) {
   nav.hidden = false;
 }
 
-/* ==================== COMPANIES MATRIX VIEW ==================== */
-async function selectCompany(sourceKey, { replaceUrl = true } = {}) {
+/* ==================== COMPANIES MATRIX & LATEST FEED ==================== */
+function maxAllowedFilingDateIso() {
+  return new Date(Date.now() + 86400 * 1000).toISOString().slice(0, 10);
+}
+
+async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
+  const reqId = ++state.latestSeq;
+  state.view = "companies";
+  state.selectedCompany = null;
+  state.unknownCompany = null;
+  state.activeArticle = null;
+  state.articleLoading = false;
+  if (!keepFamily) state.familyFilter = "";
+  state.latestLoading = true;
+  updateUrl(replaceUrl);
+  renderCompaniesView();
+  try {
+    const data = await apiGet("/api/documents?exclude_family=webcast&limit=100");
+    if (reqId !== state.latestSeq) return;
+    const cutoff = maxAllowedFilingDateIso();
+    state.latestDocs = (data.documents || []).filter((d) => {
+      const fdate = String(d?.filing_date || "").slice(0, 10);
+      return !fdate || fdate <= cutoff;
+    });
+  } catch (err) {
+    if (reqId !== state.latestSeq) return;
+    state.latestDocs = [];
+    showToast(`Failed to load latest filings: ${err.message}`);
+  } finally {
+    if (reqId === state.latestSeq) {
+      state.latestLoading = false;
+      renderCompaniesView();
+    }
+  }
+}
+
+async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false } = {}) {
   const reqId = ++state.companySeq;
+  const switchingCompany = state.selectedCompany !== sourceKey;
+  state.view = "companies";
   state.selectedCompany = sourceKey;
+  state.unknownCompany = null;
+  if (!keepFamily && switchingCompany) {
+    state.familyFilter = "";
+  }
+  const activeComp = state.companies.find((c) => c.source_key === sourceKey);
+  if (state.companyTab === "financials" && !activeComp?.has_company_facts) {
+    state.companyTab = "filings";
+  }
   state.companyCalendar = null;
   state.companyNews = null;
   state.activeArticle = null;
   state.articleLoading = false;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
-  if (state.familyFilter) qs.set("form_family", state.familyFilter);
   const data = await apiGet(`/api/documents?${qs}`);
   if (reqId !== state.companySeq) return;
   state.companyDocs = data.documents || [];
+  state.companyDocsSourceKey = sourceKey;
   if (state.companyTab === "calendar") {
     loadCompanyCalendar(sourceKey);
   } else if (state.companyTab === "news") {
     loadCompanyNews(sourceKey);
+  } else if (state.companyTab === "financials") {
+    loadCompanyFactsForTab(sourceKey);
   } else {
     renderCompaniesView();
   }
@@ -401,8 +612,25 @@ function renderCompanyListItems(filterVal) {
       c.ticker.toLowerCase().includes(filterVal) ||
       c.source_key.toLowerCase().includes(filterVal)
   );
-  const activeComp = state.companies.find((c) => c.source_key === state.selectedCompany) || filtered[0];
-  return filtered
+  const isLatestActive = state.selectedCompany === null && !state.unknownCompany;
+  const showLatestRow = !filterVal || "latest all companies".includes(filterVal);
+  const latestRow = showLatestRow
+    ? `
+      <div class="company-row company-row-latest ${isLatestActive ? "active" : ""}" data-select-latest="1">
+        <div>
+          <div class="company-row-title">Latest</div>
+          <div class="company-row-sub">Latest · All companies</div>
+        </div>
+        <div class="company-row-right">
+          <span class="badge badge-muted">Feed</span>
+        </div>
+      </div>
+    `
+    : "";
+  const activeComp = state.selectedCompany
+    ? state.companies.find((c) => c.source_key === state.selectedCompany)
+    : null;
+  const companyRows = filtered
     .map(
       (c) => `
     <div class="company-row ${activeComp && c.source_key === activeComp.source_key ? "active" : ""}" data-select-company="${esc(c.source_key)}">
@@ -418,36 +646,217 @@ function renderCompanyListItems(filterVal) {
   `
     )
     .join("");
+  return latestRow + companyRows;
+}
+
+function renderDocumentRow(d, { showCompany = false, companyMap = null } = {}) {
+  const isWebcast = d.form_family === "webcast";
+  const safeExternalUrl = isWebcast && isSafeHttpsUrl(d.source_url) ? d.source_url : "";
+  const rowAttr = isWebcast
+    ? safeExternalUrl
+      ? `data-open-external="${esc(safeExternalUrl)}"`
+      : `data-webcast-unavailable="1"`
+    : `data-open-doc="${esc(d.document_id)}"`;
+  const extMark = isWebcast && safeExternalUrl ? ` <span class="ext-indicator" aria-label="Opens in new tab">↗</span>` : "";
+  const comp = showCompany && companyMap ? companyMap.get(d.source_key) : null;
+  const companyCell = showCompany
+    ? `<td><div class="latest-comp-ticker">${esc(comp?.ticker || d.source_key)}</div><div class="latest-comp-name">${esc(comp?.name || "")}</div></td>`
+    : "";
+  return `
+    <tr ${rowAttr}>
+      ${companyCell}
+      <td><span class="badge badge-blue">${esc(d.display_form_type || d.form_type)}</span></td>
+      <td class="mono">${esc(d.filing_date)}</td>
+      <td class="mono">${esc(d.period_end || "—")}</td>
+      <td>${esc(d.title || d.form_type)}${extMark}</td>
+      <td><span class="badge badge-muted">${esc(d.adapter)}</span></td>
+    </tr>
+  `;
+}
+
+function renderLatestFeedPane() {
+  const pills = buildFamilyPills(state.latestDocs);
+  const visibleDocs = state.familyFilter
+    ? state.latestDocs.filter((d) => (d.form_family || "other") === state.familyFilter)
+    : state.latestDocs;
+  const companyMap = new Map(state.companies.map((c) => [c.source_key, c]));
+
+  return `
+    <div class="matrix-head">
+      <div>
+        <h1 class="matrix-title">Latest Filings <span class="badge badge-muted">All companies</span></h1>
+        <div class="doc-sub">Newest disclosures across ${state.companies.length} covered companies (webcasts excluded)</div>
+      </div>
+    </div>
+    ${
+      state.latestLoading
+        ? `<div class="empty-state">Loading latest filings…</div>`
+        : `
+      <div class="filter-pills">
+        ${pills
+          .map(
+            (p) =>
+              `<button type="button" class="pill ${state.familyFilter === p.key ? "active" : ""}" data-family="${esc(p.key)}">${esc(p.label)} (${p.count})</button>`
+          )
+          .join("")}
+      </div>
+      ${
+        visibleDocs.length
+          ? `
+        <div class="filing-table-wrap">
+          <table class="filing-table">
+            <thead>
+              <tr><th>Company</th><th>Form</th><th>Filed</th><th>Period</th><th>Title</th><th>Source</th></tr>
+            </thead>
+            <tbody>
+              ${visibleDocs.map((d) => renderDocumentRow(d, { showCompany: true, companyMap })).join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+          : `<div class="empty-state">No filings match this filter yet.</div>`
+      }
+    `
+    }
+  `;
+}
+
+function renderCompanyFinancialsPane() {
+  if (state.companyFactsLoading) {
+    return `<div class="empty-state">Loading XBRL financials…</div>`;
+  }
+  const f = state.companyFactsSourceKey === state.selectedCompany ? state.companyFacts : null;
+  if (!f || !f.has_facts || !f.rows?.length) {
+    return `<div class="empty-state">No standardized annual facts found for this issuer.</div>`;
+  }
+  const periods = f.periods || [];
+  const rows = f.rows || [];
+  return `
+    <div class="xbrl-inline-bar">
+      <div class="doc-sub">Annual US-GAAP / IFRS facts from SEC companyfacts · Click any figure to open its source filing</div>
+      <div class="toolbar-actions">
+        <button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
+        <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
+      </div>
+    </div>
+    <div class="table-card">
+      <div class="table-scroll">
+        <table class="fin-table" id="company-xbrl-table">
+          <thead>
+            <tr><th>Metric</th>${periods.map((p) => `<th>${esc(p)}</th>`).join("")}</tr>
+          </thead>
+          <tbody>
+            ${rows
+              .map(
+                (r) => `
+              <tr>
+                <td><strong>${esc(r.label)}</strong><div class="xbrl-sub">${esc(r.concept || "")}</div></td>
+                ${periods
+                  .map((p) => {
+                    const cell = r.values[p];
+                    if (!cell) return `<td>—</td>`;
+                    const txt = formatNumber(cell.val, cell.unit);
+                    return cell.document_id
+                      ? `<td><button type="button" class="xbrl-link" data-jump-doc="${esc(cell.document_id)}">${esc(txt)} ↗</button></td>`
+                      : `<td>${esc(txt)}</td>`;
+                  })
+                  .join("")}
+              </tr>
+            `
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
 }
 
 function renderCompaniesView() {
   syncNavTabs();
   const main = document.getElementById("main-content");
   const filterVal = (document.getElementById("company-filter-input")?.value || "").toLowerCase();
-  const filtered = state.companies.filter(
-    (c) =>
-      !filterVal ||
-      c.name.toLowerCase().includes(filterVal) ||
-      c.ticker.toLowerCase().includes(filterVal) ||
-      c.source_key.toLowerCase().includes(filterVal)
-  );
-  const activeComp = state.companies.find((c) => c.source_key === state.selectedCompany) || filtered[0];
+  const activeComp = state.selectedCompany
+    ? state.companies.find((c) => c.source_key === state.selectedCompany)
+    : null;
 
-  const families = [
-    ["", "All"],
-    ["annual_report", "Annual"],
-    ["quarterly_report", "Quarterly"],
-    ["interim_report", "Interim"],
-    ["results_release", "Results"],
-    ["presentation", "Presentations"],
-    ["transcript", "Transcripts"],
-    ["databook", "Databooks"],
-    ["webcast", "Webcasts"],
-    ["current_report", "Current"],
-    ["proxy", "Proxy"],
-    ["circular", "Circulars"],
-    ["offering", "Offerings"],
-  ];
+  let rightPaneHtml = "";
+  if (state.unknownCompany) {
+    rightPaneHtml = `
+      <div class="empty-state">
+        <p><strong>${esc(state.unknownCompany)}</strong> is not in your filings coverage.</p>
+        <button type="button" class="btn" id="unknown-back-latest">View Latest filings</button>
+      </div>
+    `;
+  } else if (!activeComp) {
+    rightPaneHtml = renderLatestFeedPane();
+  } else {
+    const pills = buildFamilyPills(state.companyDocs);
+    const visibleDocs = state.familyFilter
+      ? state.companyDocs.filter((d) => (d.form_family || "other") === state.familyFilter)
+      : state.companyDocs;
+    const truncatedNote =
+      activeComp.document_count > state.companyDocs.length
+        ? `<div class="doc-sub">Showing ${state.companyDocs.length} of ${activeComp.document_count} filings</div>`
+        : "";
+
+    rightPaneHtml = `
+      <div class="matrix-head">
+        <div>
+          <h1 class="matrix-title">${esc(activeComp.name)} <span class="badge badge-blue">${esc(activeComp.ticker)}</span></h1>
+          <div class="doc-sub">
+            ${activeComp.document_count} filings · Sources: ${esc((activeComp.adapters || []).join(", ") || "none")}
+            ${activeComp.latest_filing_date ? ` · Latest: ${esc(activeComp.latest_filing_date)}` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="filter-pills" role="tablist" aria-label="Company sections">
+        <button type="button" class="pill ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
+        ${
+          activeComp.has_company_facts
+            ? `<button type="button" class="pill ${state.companyTab === "financials" ? "active" : ""}" data-company-tab="financials">Financials (XBRL)</button>`
+            : ""
+        }
+        <button type="button" class="pill ${state.companyTab === "calendar" ? "active" : ""}" data-company-tab="calendar">Corporate Calendar</button>
+        <button type="button" class="pill ${state.companyTab === "news" ? "active" : ""}" data-company-tab="news">Corporate News</button>
+      </div>
+      ${
+        state.companyTab === "calendar"
+          ? renderCompanyCalendarPane()
+          : state.companyTab === "news"
+            ? renderCompanyNewsPane()
+            : state.companyTab === "financials"
+              ? renderCompanyFinancialsPane()
+              : `
+      <div class="filter-pills">
+        ${pills
+          .map(
+            (p) =>
+              `<button type="button" class="pill ${state.familyFilter === p.key ? "active" : ""}" data-family="${esc(p.key)}">${esc(p.label)} (${p.count})</button>`
+          )
+          .join("")}
+      </div>
+      ${truncatedNote}
+      ${
+        visibleDocs.length
+          ? `
+        <div class="filing-table-wrap">
+          <table class="filing-table">
+            <thead>
+              <tr><th>Form</th><th>Filed</th><th>Period</th><th>Title</th><th>Source</th></tr>
+            </thead>
+            <tbody>
+              ${visibleDocs.map((d) => renderDocumentRow(d)).join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+          : `<div class="empty-state">No filings stored for this filter yet.</div>`
+      }
+      `
+      }
+    `;
+  }
 
   main.innerHTML = `
     <div class="companies-layout">
@@ -456,94 +865,11 @@ function renderCompaniesView() {
           <input id="company-filter-input" type="search" placeholder="Filter ${state.companies.length} companies…" value="${esc(filterVal)}" />
         </div>
         <div class="company-list">
-          ${filtered
-            .map(
-              (c) => `
-            <div class="company-row ${activeComp && c.source_key === activeComp.source_key ? "active" : ""}" data-select-company="${esc(c.source_key)}">
-              <div>
-                <div class="company-row-title">${esc(c.ticker || c.source_key)}</div>
-                <div class="company-row-sub">${esc(c.name)}</div>
-              </div>
-              <div class="company-row-right">
-                <span class="badge ${c.document_count > 0 ? "badge-blue" : "badge-muted"}">${c.document_count}</span>
-                ${c.has_company_facts ? '<span class="badge badge-green">XBRL</span>' : ""}
-              </div>
-            </div>
-          `
-            )
-            .join("")}
+          ${renderCompanyListItems(filterVal)}
         </div>
       </aside>
       <section class="matrix-pane">
-        ${
-          activeComp
-            ? `
-          <div class="matrix-head">
-            <div>
-              <h1 class="matrix-title">${esc(activeComp.name)} <span class="badge badge-blue">${esc(activeComp.ticker)}</span></h1>
-              <div class="doc-sub">
-                ${activeComp.document_count} filings · Sources: ${esc((activeComp.adapters || []).join(", ") || "none")}
-                ${activeComp.latest_filing_date ? ` · Latest: ${esc(activeComp.latest_filing_date)}` : ""}
-              </div>
-            </div>
-            ${
-              activeComp.has_company_facts
-                ? `<button type="button" class="btn btn-accent" id="open-company-xbrl">View XBRL Statements ↗</button>`
-                : ""
-            }
-          </div>
-          <div class="filter-pills" role="tablist" aria-label="Company sections">
-            <button type="button" class="pill ${state.companyTab === "calendar" ? "active" : ""}" data-company-tab="calendar">Corporate Calendar</button>
-            <button type="button" class="pill ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
-            <button type="button" class="pill ${state.companyTab === "news" ? "active" : ""}" data-company-tab="news">Corporate News</button>
-          </div>
-          ${
-            state.companyTab === "calendar"
-              ? renderCompanyCalendarPane()
-              : state.companyTab === "news"
-                ? renderCompanyNewsPane()
-                : `
-          <div class="filter-pills">
-            ${families
-              .map(
-                ([k, lbl]) =>
-                  `<button type="button" class="pill ${state.familyFilter === k ? "active" : ""}" data-family="${k}">${lbl}</button>`
-              )
-              .join("")}
-          </div>
-          ${
-            state.companyDocs.length
-              ? `
-            <div class="filing-table-wrap">
-              <table class="filing-table">
-                <thead>
-                  <tr><th>Form</th><th>Filed</th><th>Period</th><th>Title</th><th>Source</th></tr>
-                </thead>
-                <tbody>
-                  ${state.companyDocs
-                    .map(
-                      (d) => `
-                    <tr data-open-doc="${esc(d.document_id)}">
-                      <td><span class="badge badge-blue">${esc(d.display_form_type || d.form_type)}</span></td>
-                      <td class="mono">${esc(d.filing_date)}</td>
-                      <td class="mono">${esc(d.period_end || "—")}</td>
-                      <td>${esc(d.title || d.form_type)}</td>
-                      <td><span class="badge badge-muted">${esc(d.adapter)}</span></td>
-                    </tr>
-                  `
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>
-          `
-              : `<div class="empty-state">No filings stored for this filter yet.</div>`
-          }
-          `
-          }
-        `
-            : `<div class="empty-state">Select a company to inspect its filing matrix.</div>`
-        }
+        ${rightPaneHtml}
       </section>
     </div>
   `;
@@ -551,8 +877,11 @@ function renderCompaniesView() {
   const inp = document.getElementById("company-filter-input");
   const listEl = main.querySelector(".company-list");
   const bindCompanyRowClicks = () => {
+    main.querySelectorAll("[data-select-latest]").forEach((el) => {
+      el.addEventListener("click", () => loadLatestFeed({ replaceUrl: false }));
+    });
     main.querySelectorAll("[data-select-company]").forEach((el) => {
-      el.addEventListener("click", () => selectCompany(el.dataset.selectCompany));
+      el.addEventListener("click", () => selectCompany(el.dataset.selectCompany, { replaceUrl: false }));
     });
   };
   if (inp && listEl) {
@@ -562,6 +891,11 @@ function renderCompaniesView() {
     });
   }
   bindCompanyRowClicks();
+
+  document.getElementById("unknown-back-latest")?.addEventListener("click", () => {
+    loadLatestFeed({ replaceUrl: false });
+  });
+
   main.querySelectorAll("[data-company-tab]").forEach((el) => {
     el.addEventListener("click", () => {
       state.companyTab = el.dataset.companyTab;
@@ -572,20 +906,43 @@ function renderCompaniesView() {
         loadCompanyCalendar(state.selectedCompany);
       } else if (state.selectedCompany && state.companyTab === "news" && !state.companyNews) {
         loadCompanyNews(state.selectedCompany);
+      } else if (
+        state.selectedCompany &&
+        state.companyTab === "financials" &&
+        state.companyFactsSourceKey !== state.selectedCompany
+      ) {
+        loadCompanyFactsForTab(state.selectedCompany);
       } else {
         renderCompaniesView();
       }
     });
   });
+
   main.querySelectorAll("[data-family]").forEach((el) => {
     el.addEventListener("click", () => {
       state.familyFilter = el.dataset.family;
-      if (state.selectedCompany) selectCompany(state.selectedCompany);
+      updateUrl(true);
+      renderCompaniesView();
     });
   });
+
   main.querySelectorAll("[data-open-doc]").forEach((el) => {
     el.addEventListener("click", () => openDocument(el.dataset.openDoc));
   });
+  main.querySelectorAll("[data-open-external]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const url = el.dataset.openExternal;
+      if (isSafeHttpsUrl(url)) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    });
+  });
+  main.querySelectorAll("[data-webcast-unavailable]").forEach((el) => {
+    el.addEventListener("click", () => {
+      showToast("External webcast link unavailable");
+    });
+  });
+
   main.querySelectorAll("[data-open-article]").forEach((el) => {
     el.addEventListener("click", () => openNewsArticle(el.dataset.openArticle));
     el.addEventListener("keydown", (e) => {
@@ -603,9 +960,23 @@ function renderCompaniesView() {
     state.articleLoading = false;
     renderCompaniesView();
   });
-  document.getElementById("open-company-xbrl")?.addEventListener("click", () => {
-    state.view = "xbrl";
-    loadXbrlView();
+
+  document.getElementById("company-xbrl-copy-csv")?.addEventListener("click", async () => {
+    const tbl = document.getElementById("company-xbrl-table");
+    if (tbl) {
+      await navigator.clipboard.writeText(tableToDelimited(tbl, ","));
+      showToast("XBRL table copied as CSV");
+    }
+  });
+  document.getElementById("company-xbrl-copy-tsv")?.addEventListener("click", async () => {
+    const tbl = document.getElementById("company-xbrl-table");
+    if (tbl) {
+      await navigator.clipboard.writeText(tableToDelimited(tbl, "\t"));
+      showToast("XBRL table copied for Excel");
+    }
+  });
+  main.querySelectorAll("[data-jump-doc]").forEach((btn) => {
+    btn.addEventListener("click", () => openDocument(btn.dataset.jumpDoc));
   });
 }
 
@@ -823,14 +1194,62 @@ async function loadCompanyNews(sourceKey) {
   renderCompaniesView();
 }
 
-/* ==================== 3-PANE READER VIEW ==================== */
+async function loadCompanyFactsForTab(sourceKey) {
+  const reqId = ++state.factsSeq;
+  state.companyFactsLoading = true;
+  renderCompaniesView();
+  try {
+    await loadCompanyFacts(sourceKey);
+  } catch {
+    if (reqId !== state.factsSeq) return;
+    state.companyFacts = null;
+  } finally {
+    if (reqId === state.factsSeq) {
+      state.companyFactsLoading = false;
+      renderCompaniesView();
+    }
+  }
+}
+
+/* ==================== CONTEXTUAL DOCUMENT READER VIEW ==================== */
+async function ensureCompanyDocsForSwitcher(sourceKey, reqId) {
+  if (!sourceKey || state.companyDocsSourceKey === sourceKey) return;
+  try {
+    const data = await apiGet(`/api/documents?source_key=${encodeURIComponent(sourceKey)}&limit=100`);
+    if (reqId !== state.openDocSeq || state.view !== "reader") return;
+    state.companyDocs = data.documents || [];
+    state.companyDocsSourceKey = sourceKey;
+    const sel = document.getElementById("reader-doc-select");
+    if (sel && state.docDetail?.document) {
+      sel.innerHTML = renderDocSwitcherOptions(state.docDetail.document);
+    }
+  } catch {
+    // Non-fatal: switcher keeps current document option.
+  }
+}
+
+function renderDocSwitcherOptions(currentDoc) {
+  const nonWebcast = (state.companyDocsSourceKey === currentDoc.source_key ? state.companyDocs : []).filter(
+    (d) => d.form_family !== "webcast"
+  );
+  const hasCurrent = nonWebcast.some((d) => d.document_id === currentDoc.document_id);
+  const items = hasCurrent ? nonWebcast : [currentDoc, ...nonWebcast];
+  return items
+    .map((d) => {
+      const label = `${d.display_form_type || d.form_type} · ${d.filing_date || ""}${d.period_end ? ` (${d.period_end})` : ""}`;
+      return `<option value="${esc(d.document_id)}" ${d.document_id === currentDoc.document_id ? "selected" : ""}>${esc(label)}</option>`;
+    })
+    .join("");
+}
+
 async function openDocument(documentId, { locator = "", query = "", replaceUrl = false } = {}) {
   const reqId = ++state.openDocSeq;
   state.view = "reader";
   state.docId = documentId;
   state.activeQuery = query || "";
-  state.readerMode = "structured";
+  state.drawerOpen = false;
   state.diffData = null;
+  state.diffLoading = false;
   syncNavTabs();
 
   const qs = query ? `?q=${encodeURIComponent(query)}` : "";
@@ -838,24 +1257,21 @@ async function openDocument(documentId, { locator = "", query = "", replaceUrl =
   if (reqId !== state.openDocSeq) return;
   state.docDetail = detail;
   state.selectedCompany = detail.document.source_key;
+  state.unknownCompany = null;
   state.diffTargetId =
     detail.document.prev_document_id || detail.document.peer_documents?.[0]?.document_id || null;
 
-  let chosenLoc = locator;
-  if (!chosenLoc && detail.outline.length) {
-    const withHit = query ? detail.outline.find((o) => o.hit_count > 0) : null;
-    chosenLoc = (withHit || detail.outline[0]).locator;
-  }
+  const isPdf = (detail.document.source_mime || "").toLowerCase().includes("pdf");
+  state.readerMode = detail.document.has_raw_artifact && isPdf && !query ? "raw" : "structured";
+
+  const chosenLoc = locator || chooseInitialSection(detail.outline || [], query);
   state.activeLocator = chosenLoc;
   updateUrl(replaceUrl);
 
-  await Promise.all([loadActiveSection(), loadCompanyFacts(detail.document.source_key)]);
+  await loadActiveSection();
   if (reqId !== state.openDocSeq) return;
-  if (state.drawerTab === "redline" && state.diffTargetId) {
-    await loadDiff();
-    if (reqId !== state.openDocSeq) return;
-  }
   renderReaderView();
+  ensureCompanyDocsForSwitcher(detail.document.source_key, reqId);
 }
 
 async function loadActiveSection() {
@@ -873,28 +1289,94 @@ async function loadDiff() {
     state.diffData = null;
     return;
   }
+  state.diffLoading = true;
   const qs = new URLSearchParams({
     locator: state.activeLocator || "",
     changes_only: state.diffChangesOnly ? "1" : "0",
   });
-  state.diffData = await apiGet(
-    `/api/documents/${encodeURIComponent(state.docId)}/diff/${encodeURIComponent(state.diffTargetId)}?${qs}`
-  );
+  try {
+    state.diffData = await apiGet(
+      `/api/documents/${encodeURIComponent(state.docId)}/diff/${encodeURIComponent(state.diffTargetId)}?${qs}`
+    );
+  } finally {
+    state.diffLoading = false;
+  }
 }
 
 async function loadCompanyFacts(sourceKey) {
   if (!sourceKey) return;
   state.companyFacts = await apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/facts`);
+  state.companyFactsSourceKey = sourceKey;
 }
 
-function jumpHit(delta) {
+function updateHitCounterUi() {
+  const el = document.getElementById("hit-counter");
+  if (!el) return;
+  const hits = document.querySelectorAll(".md-content mark.hit").length;
+  if (state.hitIndex >= 0 && hits > 0) {
+    el.textContent = `${state.hitIndex + 1}/${hits}`;
+  } else {
+    el.textContent = `${state.docDetail?.total_hits || 0} hits`;
+  }
+}
+
+async function selectReaderSection(locator) {
+  state.activeLocator = locator;
+  state.readerMode = "structured";
+  updateUrl(true);
+  await loadActiveSection();
+  if (state.drawerOpen && state.drawerTab === "redline" && state.diffTargetId) {
+    await loadDiff();
+  }
+  renderReaderView();
+  const body = document.querySelector(".reader-body");
+  if (body) body.scrollTop = 0;
+}
+
+async function jumpHit(delta) {
+  if (!state.docDetail) return;
+  if (state.readerMode !== "structured") {
+    state.readerMode = "structured";
+    renderReaderView();
+  }
   const hits = [...document.querySelectorAll(".md-content mark.hit")];
-  if (!hits.length) return;
-  hits.forEach((h) => h.classList.remove("current-hit"));
-  state.hitIndex = (state.hitIndex + delta + hits.length) % hits.length;
-  const target = hits[state.hitIndex];
+  if (hits.length) {
+    const nextIdx = state.hitIndex === -1 ? (delta > 0 ? 0 : hits.length - 1) : state.hitIndex + delta;
+    if (nextIdx >= 0 && nextIdx < hits.length) {
+      hits.forEach((h) => h.classList.remove("current-hit"));
+      state.hitIndex = nextIdx;
+      const target = hits[state.hitIndex];
+      target.classList.add("current-hit");
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      updateHitCounterUi();
+      return;
+    }
+  }
+
+  // Step across sections that contain hits
+  const outline = state.docDetail.outline || [];
+  const hitSections = outline.filter((o) => Number(o.hit_count || 0) > 0);
+  if (!hitSections.length) return;
+
+  const curSecIdx = hitSections.findIndex((o) => o.locator === state.activeLocator);
+  let targetSec;
+  if (curSecIdx === -1) {
+    targetSec = delta > 0 ? hitSections[0] : hitSections[hitSections.length - 1];
+  } else {
+    targetSec = hitSections[(curSecIdx + delta + hitSections.length) % hitSections.length];
+  }
+
+  if (targetSec.locator !== state.activeLocator) {
+    await selectReaderSection(targetSec.locator);
+  }
+  const newHits = [...document.querySelectorAll(".md-content mark.hit")];
+  if (!newHits.length) return;
+  newHits.forEach((h) => h.classList.remove("current-hit"));
+  state.hitIndex = delta > 0 ? 0 : newHits.length - 1;
+  const target = newHits[state.hitIndex];
   target.classList.add("current-hit");
   target.scrollIntoView({ behavior: "smooth", block: "center" });
+  updateHitCounterUi();
 }
 
 function renderReaderView() {
@@ -907,18 +1389,71 @@ function renderReaderView() {
   const doc = state.docDetail.document;
   const outline = state.docDetail.outline || [];
   const sec = state.sectionData;
-  const rawMime = (doc.source_mime || "").toLowerCase();
-  const isHtmlRaw = rawMime.includes("html");
-  const isPdfRaw = rawMime.includes("pdf");
+  const mime = (doc.source_mime || "").toLowerCase();
+  const isPdf = mime.includes("pdf");
+  const isHtmlRaw = mime.includes("html");
+  const inlineHtmlDisallowed = state.me?.allow_inline_html === false;
   const rawUrl = `/api/documents/${encodeURIComponent(doc.document_id)}/raw`;
+  const safeSourceUrl = isSafeHttpsUrl(doc.source_url) ? doc.source_url : "";
+  const activeComp = state.companies.find((c) => c.source_key === doc.source_key);
+  const canRedline = isComparableFamily(doc.form_family) && (doc.peer_documents || []).length > 0;
+  const canXbrl = Boolean(activeComp?.has_company_facts);
 
-  const drawerContent =
-    state.drawerTab === "redline"
+  if (state.drawerOpen) {
+    if (state.drawerTab === "redline" && !canRedline) {
+      if (canXbrl) state.drawerTab = "xbrl";
+      else state.drawerOpen = false;
+    } else if (state.drawerTab === "xbrl" && !canXbrl) {
+      if (canRedline) state.drawerTab = "redline";
+      else state.drawerOpen = false;
+    }
+  }
+
+  const drawerContent = !state.drawerOpen
+    ? ""
+    : state.drawerTab === "redline"
       ? renderRedlineDrawer(doc)
-      : renderXbrlDrawer(state.companyFacts);
+      : renderXbrlDrawer(
+          state.companyFactsSourceKey === doc.source_key ? state.companyFacts : null,
+          state.companyFactsLoading
+        );
+
+  const curOutlineIdx = outline.findIndex((o) => o.locator === state.activeLocator);
+  const prevSection = curOutlineIdx > 0 ? outline[curOutlineIdx - 1] : null;
+  const nextSection = curOutlineIdx >= 0 && curOutlineIdx < outline.length - 1 ? outline[curOutlineIdx + 1] : null;
+  const secDisplayTitle =
+    sec && sec.locator === "section:document" && (!sec.title || sec.title === "section:document")
+      ? doc.title || "Cover page"
+      : sec?.title || doc.title;
+
+  let modeControlsHtml = "";
+  if (doc.has_raw_artifact && isPdf) {
+    modeControlsHtml = `
+      <div class="segmented" role="group" aria-label="Document view mode">
+        <button type="button" class="seg-btn ${state.readerMode === "raw" ? "active" : ""}" data-mode="raw">Original PDF</button>
+        <button type="button" class="seg-btn ${state.readerMode === "structured" ? "active" : ""}" data-mode="structured">Extracted Text</button>
+      </div>
+      <a href="${rawUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open PDF ↗</a>
+    `;
+  } else if (isHtmlRaw && inlineHtmlDisallowed) {
+    modeControlsHtml = `
+      ${safeSourceUrl ? `<a href="${esc(safeSourceUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-accent btn-xs">View at source ↗</a>` : ""}
+      ${doc.has_raw_artifact ? `<a href="${rawUrl}" download class="btn btn-xs">Download HTML ↓</a>` : ""}
+    `;
+  } else if (doc.has_raw_artifact) {
+    modeControlsHtml = `
+      <div class="segmented" role="group" aria-label="Document view mode">
+        <button type="button" class="seg-btn ${state.readerMode === "structured" ? "active" : ""}" data-mode="structured">Extracted Text</button>
+        <button type="button" class="seg-btn ${state.readerMode === "raw" ? "active" : ""}" data-mode="raw">Original HTML</button>
+      </div>
+      ${safeSourceUrl ? `<a href="${esc(safeSourceUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">View at source ↗</a>` : ""}
+    `;
+  } else if (safeSourceUrl) {
+    modeControlsHtml = `<a href="${esc(safeSourceUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">View at source ↗</a>`;
+  }
 
   main.innerHTML = `
-    <div class="reader-layout">
+    <div class="reader-layout ${state.drawerOpen ? "drawer-open" : ""}">
       <aside class="pane pane-left">
         <div class="doc-meta-box">
           <div class="doc-ticker">
@@ -932,15 +1467,25 @@ function renderReaderView() {
           <input id="in-doc-search" type="search" placeholder="Highlight in filing…" value="${esc(state.activeQuery)}" />
         </div>
         <div class="pane-header">
-          <span class="pane-title">Outline${state.activeQuery ? ` · ${state.docDetail.total_hits} hits` : ""}</span>
-          ${state.activeQuery ? '<span class="kbd">n / p</span>' : ""}
+          <span class="pane-title">Outline</span>
+          ${
+            state.activeQuery
+              ? `
+            <div class="hit-stepper">
+              <span class="hit-counter" id="hit-counter">${state.docDetail.total_hits} hits</span>
+              <button type="button" class="btn btn-xs" id="hit-prev-btn" aria-label="Previous hit" title="Previous hit (p)">‹</button>
+              <button type="button" class="btn btn-xs" id="hit-next-btn" aria-label="Next hit" title="Next hit (n)">›</button>
+            </div>
+          `
+              : ""
+          }
         </div>
         <div class="outline-list">
           ${outline
             .map(
               (o) => `
-            <div class="outline-item ${o.locator === state.activeLocator ? "active" : ""}" data-select-loc="${esc(o.locator)}" title="${esc(o.title)}">
-              <span class="outline-label">${esc(o.title || o.locator)}</span>
+            <div class="outline-item ${o.locator === state.activeLocator ? "active" : ""}" data-select-loc="${esc(o.locator)}" title="${esc(formatOutlineTitle(o))}">
+              <span class="outline-label">${esc(formatOutlineTitle(o))}</span>
               ${o.hit_count > 0 ? `<span class="badge badge-amber">${o.hit_count}</span>` : ""}
             </div>
           `
@@ -950,60 +1495,91 @@ function renderReaderView() {
       </aside>
 
       <section class="pane pane-center">
-        <div class="reader-toolbar">
-          <div class="segmented">
-            <button type="button" class="seg-btn ${state.readerMode === "structured" ? "active" : ""}" data-mode="structured">Structured</button>
-            <button type="button" class="seg-btn ${state.readerMode === "raw" ? "active" : ""}" data-mode="raw" ${doc.has_raw_artifact ? "" : "disabled"}>Original (Sandboxed)</button>
+        <div class="reader-toolbar reader-header">
+          <div class="reader-nav-group">
+            <button type="button" class="btn btn-ghost btn-xs" id="reader-back-btn">← ${esc(doc.ticker || doc.company_name || doc.source_key)} / Filings</button>
+            <select id="reader-doc-select" class="select-input reader-doc-select" aria-label="Switch filing">
+              ${renderDocSwitcherOptions(doc)}
+            </select>
           </div>
           <div class="toolbar-actions">
-            <button type="button" class="btn" id="copy-citation-btn">Copy Citation</button>
+            ${modeControlsHtml}
+            <button type="button" class="btn btn-xs" id="copy-citation-btn">Copy Citation</button>
             ${
-              doc.prev_document_id
-                ? `<button type="button" class="btn btn-accent" id="quick-diff-btn">Diff vs Prior</button>`
+              canRedline
+                ? `<button type="button" class="btn btn-xs ${state.drawerOpen && state.drawerTab === "redline" ? "btn-accent" : ""}" id="toggle-redline-btn">YoY Redline</button>`
+                : ""
+            }
+            ${
+              canXbrl
+                ? `<button type="button" class="btn btn-xs ${state.drawerOpen && state.drawerTab === "xbrl" ? "btn-accent" : ""}" id="toggle-xbrl-btn">XBRL Audit</button>`
                 : ""
             }
           </div>
         </div>
         ${
-          state.readerMode === "raw"
+          state.readerMode === "raw" && !(isHtmlRaw && inlineHtmlDisallowed)
             ? `
           <div class="raw-viewer-wrap">
             ${
-              !isPdfRaw && (!isHtmlRaw || state.me?.allow_inline_html === false)
+              !isPdf && (!isHtmlRaw || inlineHtmlDisallowed)
                 ? `
               <div class="raw-notice">
                 <span>${isHtmlRaw ? "Original HTML is download-only on this origin to isolate untrusted markup." : "Original file is download-only (not directly previewable inline)."}</span>
                 <a href="${rawUrl}" download class="btn btn-xs">Download original ↓</a>
               </div>
-              <div class="empty-state">Use the Structured tab to read inline, or download the original file above.</div>
+              <div class="empty-state">Use Extracted Text to read inline, or download the original file above.</div>
             `
-                : `
-              <div class="raw-notice">
-                <span>Sandboxed original ${isHtmlRaw ? "HTML (scripts disabled via CSP + iframe sandbox)" : "PDF"} from immutable CAS.</span>
-                <a href="${rawUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open in new tab ↗</a>
-              </div>
-              <iframe class="raw-frame" ${isHtmlRaw ? 'sandbox=""' : ""} src="${rawUrl}" title="Original filing"></iframe>
-            `
+                : `<iframe class="raw-frame" ${isHtmlRaw ? 'sandbox=""' : ""} src="${rawUrl}" title="Original filing"></iframe>`
             }
           </div>
         `
             : `
           <div class="reader-body">
-            <h1 class="reader-h1">${esc(sec?.title || doc.title)}</h1>
+            <h1 class="reader-h1">${esc(secDisplayTitle)}</h1>
             <div class="cite-bar">
               <span>${esc(sec?.citation || "")}</span>
               ${sec?.ocr_used ? '<span class="badge badge-amber">OCR</span>' : ""}
             </div>
-            <div class="md-content">${renderMarkdown(sec?.markdown || "", state.activeQuery)}</div>
+            <div class="md-content">${renderMarkdown(sec?.markdown || "", state.activeQuery, secDisplayTitle)}</div>
+            ${
+              outline.length > 1
+                ? `
+              <div class="section-nav-footer">
+                ${
+                  prevSection
+                    ? `<button type="button" class="btn" id="section-prev-btn" data-select-loc="${esc(prevSection.locator)}">← Previous section</button>`
+                    : `<span></span>`
+                }
+                ${
+                  nextSection
+                    ? `<button type="button" class="btn" id="section-next-btn" data-select-loc="${esc(nextSection.locator)}">Next section →</button>`
+                    : `<span></span>`
+                }
+              </div>
+            `
+                : ""
+            }
           </div>
         `
         }
       </section>
 
-      <aside class="pane pane-right">
+      <aside class="pane pane-right" aria-label="Inspector drawer">
         <div class="drawer-tabs">
-          <button type="button" class="drawer-tab ${state.drawerTab === "redline" ? "active" : ""}" data-drawer="redline">YoY Redline</button>
-          <button type="button" class="drawer-tab ${state.drawerTab === "xbrl" ? "active" : ""}" data-drawer="xbrl">XBRL Audit</button>
+          <div class="drawer-tab-group">
+            ${
+              canRedline
+                ? `<button type="button" class="drawer-tab ${state.drawerTab === "redline" ? "active" : ""}" data-drawer="redline">YoY Redline</button>`
+                : ""
+            }
+            ${
+              canXbrl
+                ? `<button type="button" class="drawer-tab ${state.drawerTab === "xbrl" ? "active" : ""}" data-drawer="xbrl">XBRL Audit</button>`
+                : ""
+            }
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs drawer-close-btn" id="close-drawer-btn" aria-label="Close inspector drawer">×</button>
         </div>
         <div class="drawer-body">${drawerContent}</div>
       </aside>
@@ -1011,14 +1587,17 @@ function renderReaderView() {
   `;
 
   // Wire reader events
+  document.getElementById("reader-back-btn")?.addEventListener("click", () => {
+    state.companyTab = "filings";
+    selectCompany(doc.source_key, { replaceUrl: false, keepFamily: true });
+  });
+  document.getElementById("reader-doc-select")?.addEventListener("change", (e) => {
+    if (e.target.value && e.target.value !== state.docId) {
+      openDocument(e.target.value);
+    }
+  });
   main.querySelectorAll("[data-select-loc]").forEach((el) => {
-    el.addEventListener("click", async () => {
-      state.activeLocator = el.dataset.selectLoc;
-      updateUrl(true);
-      await loadActiveSection();
-      if (state.drawerTab === "redline" && state.diffTargetId) await loadDiff();
-      renderReaderView();
-    });
+    el.addEventListener("click", () => selectReaderSection(el.dataset.selectLoc));
   });
   main.querySelectorAll("[data-mode]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -1026,25 +1605,66 @@ function renderReaderView() {
       renderReaderView();
     });
   });
+
+  const openOrToggleDrawer = async (tab) => {
+    if (state.drawerOpen && state.drawerTab === tab) {
+      state.drawerOpen = false;
+      renderReaderView();
+      return;
+    }
+    state.drawerOpen = true;
+    state.drawerTab = tab;
+    renderReaderView();
+    if (tab === "redline" && state.diffTargetId && !state.diffData) {
+      await loadDiff();
+      renderReaderView();
+    } else if (tab === "xbrl" && state.companyFactsSourceKey !== doc.source_key) {
+      state.companyFactsLoading = true;
+      renderReaderView();
+      try {
+        await loadCompanyFacts(doc.source_key);
+      } finally {
+        state.companyFactsLoading = false;
+        renderReaderView();
+      }
+    }
+  };
+
+  document.getElementById("toggle-redline-btn")?.addEventListener("click", () => openOrToggleDrawer("redline"));
+  document.getElementById("toggle-xbrl-btn")?.addEventListener("click", () => openOrToggleDrawer("xbrl"));
+  document.getElementById("close-drawer-btn")?.addEventListener("click", () => {
+    state.drawerOpen = false;
+    renderReaderView();
+  });
   main.querySelectorAll("[data-drawer]").forEach((el) => {
     el.addEventListener("click", async () => {
-      state.drawerTab = el.dataset.drawer;
-      if (state.drawerTab === "redline" && state.diffTargetId && !state.diffData) {
-        await loadDiff();
-      }
+      const tab = el.dataset.drawer;
+      state.drawerTab = tab;
+      state.drawerOpen = true;
       renderReaderView();
+      if (tab === "redline" && state.diffTargetId && !state.diffData) {
+        await loadDiff();
+        renderReaderView();
+      } else if (tab === "xbrl" && state.companyFactsSourceKey !== doc.source_key) {
+        state.companyFactsLoading = true;
+        renderReaderView();
+        try {
+          await loadCompanyFacts(doc.source_key);
+        } finally {
+          state.companyFactsLoading = false;
+          renderReaderView();
+        }
+      }
     });
   });
+
+  document.getElementById("hit-prev-btn")?.addEventListener("click", () => jumpHit(-1));
+  document.getElementById("hit-next-btn")?.addEventListener("click", () => jumpHit(1));
+
   document.getElementById("copy-citation-btn")?.addEventListener("click", async () => {
     const text = [sec?.citation, sec?.viewer_url || window.location.href].filter(Boolean).join(" ");
     await navigator.clipboard.writeText(text);
     showToast("Citation copied to clipboard");
-  });
-  document.getElementById("quick-diff-btn")?.addEventListener("click", async () => {
-    state.drawerTab = "redline";
-    state.diffTargetId = doc.prev_document_id;
-    await loadDiff();
-    renderReaderView();
   });
   main.querySelectorAll("[data-copy-table]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1103,6 +1723,9 @@ function renderRedlineDrawer(doc) {
       }
     </div>
   `;
+  if (state.diffLoading) {
+    return `${controls}<div class="empty-state">Computing redline…</div>`;
+  }
   if (!state.diffData) {
     return `${controls}<div class="empty-state">Select a prior filing to compute word-level redline.</div>`;
   }
@@ -1125,7 +1748,10 @@ function renderRedlineDrawer(doc) {
   return controls + hunksHtml;
 }
 
-function renderXbrlDrawer(facts) {
+function renderXbrlDrawer(facts, loading = false) {
+  if (loading) {
+    return `<div class="empty-state">Loading XBRL facts…</div>`;
+  }
   if (!facts || !facts.has_facts || !facts.rows?.length) {
     return `<div class="empty-state">No SEC XBRL companyfacts cached for this issuer.</div>`;
   }
@@ -1265,8 +1891,9 @@ function renderXbrlView(xbrlCompanies) {
 /* ==================== GLOBAL CMD+K PALETTE ==================== */
 function openCmdPalette() {
   state.cmdOpen = true;
-  document.getElementById("cmd-backdrop").classList.remove("hidden");
+  document.getElementById("cmd-backdrop")?.classList.remove("hidden");
   const inp = document.getElementById("cmd-input");
+  if (!inp) return;
   inp.value = state.activeQuery || "";
   inp.focus();
   inp.select();
@@ -1275,7 +1902,7 @@ function openCmdPalette() {
 
 function closeCmdPalette() {
   state.cmdOpen = false;
-  document.getElementById("cmd-backdrop").classList.add("hidden");
+  document.getElementById("cmd-backdrop")?.classList.add("hidden");
 }
 
 async function runCmdSearch() {
@@ -1376,7 +2003,8 @@ async function activateCmdItem(idx) {
   closeCmdPalette();
   if (item.kind === "company") {
     state.view = "companies";
-    await selectCompany(item.source_key);
+    state.companyTab = "filings";
+    await selectCompany(item.source_key, { replaceUrl: false });
   } else {
     await openDocument(item.document_id, { locator: item.locator, query: item.query });
   }
@@ -1398,12 +2026,36 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
   } else {
     state.view = "companies";
     const tabParam = params.get("tab");
-    if (tabParam === "calendar" || tabParam === "filings" || tabParam === "news") {
+    if (
+      tabParam === "calendar" ||
+      tabParam === "filings" ||
+      tabParam === "news" ||
+      tabParam === "financials"
+    ) {
       state.companyTab = tabParam;
+    } else {
+      state.companyTab = "filings";
     }
-    const initialComp = params.get("company") || state.companies[0]?.source_key;
-    if (initialComp) await selectCompany(initialComp, { replaceUrl });
-    else renderCompaniesView();
+    const familyParam = params.get("family") || "";
+    const companyParam = params.get("company");
+    if (companyParam) {
+      const exists = state.companies.some((c) => c.source_key === companyParam);
+      if (!exists) {
+        state.selectedCompany = null;
+        state.unknownCompany = companyParam;
+        state.companyDocs = [];
+        state.companyDocsSourceKey = null;
+        state.familyFilter = "";
+        updateUrl(replaceUrl);
+        renderCompaniesView();
+        return;
+      }
+      state.familyFilter = familyParam;
+      await selectCompany(companyParam, { replaceUrl, keepFamily: true });
+    } else {
+      state.familyFilter = familyParam;
+      await loadLatestFeed({ replaceUrl, keepFamily: true });
+    }
   }
 }
 
@@ -1412,111 +2064,124 @@ async function init() {
     const [me, compData] = await Promise.all([apiGet("/api/me"), apiGet("/api/companies")]);
     state.me = me;
     state.companies = compData.companies || [];
+    SPA_BASE = resolveSpaBase(
+      me.spa_base || document.documentElement?.dataset?.spaBase,
+      window.location.pathname
+    );
 
-    document.getElementById("coverage-badge").textContent = `${me.covered_companies}/${me.company_count} live`;
+    const coverageBadge = document.getElementById("coverage-badge");
+    if (coverageBadge) coverageBadge.textContent = `${me.covered_companies}/${me.company_count} live`;
     const accountLabel = (me.suite && me.suite.account) || me.person_id || me.name || "";
-    document.getElementById("user-label").textContent = accountLabel;
+    const userLabelEl = document.getElementById("user-label");
+    if (userLabelEl) userLabelEl.textContent = accountLabel;
     const avatarEl = document.getElementById("user-avatar");
     if (avatarEl) avatarEl.textContent = accountLabel.trim() ? accountLabel.trim()[0] : "";
     renderSuiteSwitcher(me.suite);
     if (me.has_logout) {
-      document.getElementById("logout-form").classList.remove("hidden");
+      document.getElementById("logout-form")?.classList.remove("hidden");
     }
 
     const compSel = document.getElementById("cmd-company-filter");
-    state.companies.forEach((c) => {
-      const opt = document.createElement("option");
-      opt.value = c.source_key;
-      opt.textContent = `${c.ticker || c.source_key} — ${c.name}`;
-      compSel.appendChild(opt);
-    });
+    if (compSel) {
+      state.companies.forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c.source_key;
+        opt.textContent = `${c.ticker || c.source_key} — ${c.name}`;
+        compSel.appendChild(opt);
+      });
+    }
 
     await routeFromLocation({ replaceUrl: true });
   } catch (err) {
-    document.getElementById("main-content").innerHTML = `<div class="empty-state">Failed to load workspace: ${esc(err.message)}</div>`;
+    const main = document.getElementById("main-content");
+    if (main) {
+      main.innerHTML = `<div class="empty-state">Failed to load workspace: ${esc(err.message)}</div>`;
+    }
   }
 }
 
-window.addEventListener("popstate", () => {
-  routeFromLocation({ replaceUrl: true }).catch(() => {});
-});
+if (typeof document !== "undefined" && typeof window !== "undefined") {
+  window.addEventListener("popstate", () => {
+    routeFromLocation({ replaceUrl: true }).catch(() => {});
+  });
 
-// Global listeners
-document.getElementById("cmd-trigger").addEventListener("click", openCmdPalette);
-document.getElementById("cmd-backdrop").addEventListener("click", (e) => {
-  if (e.target.id === "cmd-backdrop") closeCmdPalette();
-});
-document.getElementById("cmd-input").addEventListener("input", () => {
-  clearTimeout(state.cmdTimer);
-  state.cmdTimer = setTimeout(runCmdSearch, 140);
-});
-document.getElementById("cmd-company-filter").addEventListener("change", runCmdSearch);
-document.getElementById("cmd-family-filter").addEventListener("change", runCmdSearch);
+  // Global listeners
+  document.getElementById("cmd-trigger")?.addEventListener("click", openCmdPalette);
+  document.getElementById("cmd-backdrop")?.addEventListener("click", (e) => {
+    if (e.target.id === "cmd-backdrop") closeCmdPalette();
+  });
+  document.getElementById("cmd-input")?.addEventListener("input", () => {
+    clearTimeout(state.cmdTimer);
+    state.cmdTimer = setTimeout(runCmdSearch, 140);
+  });
+  document.getElementById("cmd-company-filter")?.addEventListener("change", runCmdSearch);
+  document.getElementById("cmd-family-filter")?.addEventListener("change", runCmdSearch);
 
-document.querySelectorAll(".nav-tab").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const target = btn.dataset.view;
-    if (target === "companies") {
-      state.view = "companies";
-      if (state.selectedCompany) await selectCompany(state.selectedCompany);
-      else renderCompaniesView();
-    } else if (target === "reader") {
-      state.view = "reader";
-      renderReaderView();
-    } else if (target === "xbrl") {
-      await loadXbrlView();
+  document.querySelectorAll("button.nav-tab[data-view]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const target = btn.dataset.view;
+      if (target === "companies") {
+        state.view = "companies";
+        if (state.selectedCompany) await selectCompany(state.selectedCompany, { replaceUrl: false, keepFamily: true });
+        else await loadLatestFeed({ replaceUrl: false, keepFamily: true });
+      } else if (target === "reader") {
+        state.view = "reader";
+        renderReaderView();
+      } else if (target === "xbrl") {
+        await loadXbrlView();
+      }
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    const switcher = document.getElementById("suite-switch");
+    if (switcher && switcher.open && !switcher.contains(e.target)) {
+      switcher.open = false;
     }
   });
-});
 
-document.addEventListener("click", (e) => {
-  const switcher = document.getElementById("suite-switch");
-  if (switcher && switcher.open && !switcher.contains(e.target)) {
-    switcher.open = false;
-  }
-});
-
-document.addEventListener("keydown", (e) => {
-  const switcher = document.getElementById("suite-switch");
-  if (e.key === "Escape" && switcher && switcher.open) {
-    e.preventDefault();
-    switcher.open = false;
-    switcher.querySelector("summary")?.focus();
-    return;
-  }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    if (state.cmdOpen) closeCmdPalette();
-    else openCmdPalette();
-    return;
-  }
-  if (state.cmdOpen) {
-    if (e.key === "Escape") {
-      closeCmdPalette();
-    } else if (e.key === "ArrowDown") {
+  document.addEventListener("keydown", (e) => {
+    const switcher = document.getElementById("suite-switch");
+    if (e.key === "Escape" && switcher && switcher.open) {
       e.preventDefault();
-      state.cmdSelected = Math.min(state.cmdSelected + 1, Math.max(0, state.cmdItems.length - 1));
-      renderCmdResults();
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      state.cmdSelected = Math.max(state.cmdSelected - 1, 0);
-      renderCmdResults();
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      activateCmdItem(state.cmdSelected);
+      switcher.open = false;
+      switcher.querySelector("summary")?.focus();
+      return;
     }
-    return;
-  }
-  const tag = (document.activeElement?.tagName || "").toLowerCase();
-  if (tag === "input" || tag === "textarea" || tag === "select") return;
-  if (e.key === "/") {
-    e.preventDefault();
-    openCmdPalette();
-  } else if (state.view === "reader" && e.key === "n") {
-    jumpHit(1);
-  } else if (state.view === "reader" && e.key === "p") {
-    jumpHit(-1);
-  }
-});
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (state.cmdOpen) closeCmdPalette();
+      else openCmdPalette();
+      return;
+    }
+    if (state.cmdOpen) {
+      if (e.key === "Escape") {
+        closeCmdPalette();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.cmdSelected = Math.min(state.cmdSelected + 1, Math.max(0, state.cmdItems.length - 1));
+        renderCmdResults();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.cmdSelected = Math.max(state.cmdSelected - 1, 0);
+        renderCmdResults();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        activateCmdItem(state.cmdSelected);
+      }
+      return;
+    }
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "/") {
+      e.preventDefault();
+      openCmdPalette();
+    } else if (state.view === "reader" && e.key === "n") {
+      jumpHit(1);
+    } else if (state.view === "reader" && e.key === "p") {
+      jumpHit(-1);
+    }
+  });
 
-init();
+  init();
+}

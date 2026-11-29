@@ -1,0 +1,213 @@
+"""Node.js unit tests for pure frontend helpers exported by filings_library/web_static/assets/app.js."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+APP_JS = (
+    Path(__file__).resolve().parents[2]
+    / "src"
+    / "filings_library"
+    / "web_static"
+    / "assets"
+    / "app.js"
+)
+
+
+def _run_node(script: str) -> str:
+    wrapped = (
+        f"import * as app from {json.dumps(APP_JS.as_uri())};\n"
+        "import assert from 'node:assert/strict';\n"
+        f"{script}\n"
+    )
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", wrapped],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    return proc.stdout
+
+
+def test_app_js_syntax_check() -> None:
+    proc = subprocess.run(
+        ["node", "--check", str(APP_JS)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_render_markdown_headings_lists_links_and_comments() -> None:
+    _run_node(
+        """
+        const md = [
+          "<!-- page: 1 -->",
+          "## Item 1A. Risk Factors",
+          "",
+          "#### Sub-heading Level 4",
+          "##### Sub-heading Level 5",
+          "###### Sub-heading Level 6",
+          "",
+          "1. First ordered item with [SEC Filing](https://www.sec.gov/ix?doc=/a.htm)",
+          "2. Second item with [Bad JS](javascript:alert(1)) and [Insecure](http://example.com)",
+          "",
+          "<!-- page: 2 -->",
+          "- Bullet **bold** and `code`",
+        ].join("\\n");
+
+        const html = app.renderMarkdown(md, "ordered", "Item 1A. Risk Factors");
+
+        // HTML page comments stripped
+        assert.ok(!html.includes("<!--"), "page comments should be stripped");
+        assert.ok(!html.includes("page: 1"), "page comment text should be stripped");
+
+        // Duplicate leading heading matching sectionTitle suppressed
+        assert.ok(!html.includes("<h2>Item 1A. Risk Factors</h2>"), "duplicate leading heading should be suppressed");
+
+        // h4-h6 rendered
+        assert.ok(html.includes("<h4>Sub-heading Level 4</h4>"));
+        assert.ok(html.includes("<h5>Sub-heading Level 5</h5>"));
+        assert.ok(html.includes("<h6>Sub-heading Level 6</h6>"));
+
+        // Ordered list + query highlight
+        assert.ok(html.includes("<ol><li>"));
+        assert.ok(html.includes('<mark class="hit">ordered</mark>'));
+
+        // Safe https link rendered, javascript: and http: links rejected to plain escaped text
+        assert.ok(
+          html.includes('<a href="https://www.sec.gov/ix?doc=/a.htm" target="_blank" rel="noopener noreferrer">SEC Filing</a>')
+        );
+        assert.ok(!html.includes("javascript:"), "javascript: URL must never appear");
+        assert.ok(!html.includes("http://example.com"), "non-https URL must not become an anchor");
+        assert.ok(html.includes("Bad JS"), "rejected link label should remain as plain text");
+        assert.ok(html.includes("Insecure"), "rejected http link label should remain as plain text");
+
+        // Bullet list + inline bold/code preserved
+        assert.ok(html.includes("<ul><li>Bullet <strong>bold</strong> and <code class=\\"mono\\">code</code></li></ul>"));
+        """
+    )
+
+
+def test_render_markdown_keeps_non_matching_leading_heading() -> None:
+    _run_node(
+        """
+        const html = app.renderMarkdown("## Executive Summary\\n\\nParagraph text.", "", "Item 7. MD&A");
+        assert.ok(html.includes("<h2>Executive Summary</h2>"));
+        assert.ok(html.includes("<p>Paragraph text.</p>"));
+        """
+    )
+
+
+def test_choose_initial_section_skips_untitled_cover_page() -> None:
+    _run_node(
+        """
+        const outline = [
+          { locator: "section:document", title: "", hit_count: 0 },
+          { locator: "item:1", title: "Item 1. Business", hit_count: 0 },
+          { locator: "item:1a", title: "Item 1A. Risk Factors", hit_count: 4 },
+        ];
+        assert.equal(app.chooseInitialSection(outline, ""), "item:1");
+        assert.equal(app.chooseInitialSection(outline, "risk"), "item:1a");
+
+        // Untitled with title === "section:document" also skipped
+        const outline2 = [
+          { locator: "section:document", title: "section:document", hit_count: 0 },
+          { locator: "page:2", title: "Page 2", hit_count: 0 },
+        ];
+        assert.equal(app.chooseInitialSection(outline2, ""), "page:2");
+
+        // Single section or titled section:document is kept
+        assert.equal(app.chooseInitialSection([{ locator: "section:document", title: "", hit_count: 0 }], ""), "section:document");
+        assert.equal(
+          app.chooseInitialSection([
+            { locator: "section:document", title: "Annual Report", hit_count: 0 },
+            { locator: "page:2", title: "Page 2", hit_count: 0 },
+          ], ""),
+          "section:document"
+        );
+        assert.equal(app.chooseInitialSection([], ""), "");
+        """
+    )
+
+
+def test_resolve_spa_base_on_document_routes_and_placeholders() -> None:
+    _run_node(
+        """
+        assert.equal(app.resolveSpaBase("/filings", "/d/doc-123"), "/filings");
+        assert.equal(app.resolveSpaBase("/filings/", "/d/doc-123"), "/filings");
+        assert.equal(app.resolveSpaBase("/", "/d/doc-123"), "/");
+        assert.equal(app.resolveSpaBase("{{SPA_BASE}}", "/filings"), "/filings");
+        assert.equal(app.resolveSpaBase("{{SPA_BASE}}", "/d/doc-123"), "/");
+        assert.equal(app.resolveSpaBase("", "/filings?company=nvda"), "/filings");
+        assert.equal(app.resolveSpaBase(undefined, "/"), "/");
+        """
+    )
+
+
+def test_is_safe_https_url() -> None:
+    _run_node(
+        """
+        assert.equal(app.isSafeHttpsUrl("https://www.sec.gov/Archives/edgar/data/1/a.htm"), true);
+        assert.equal(app.isSafeHttpsUrl("http://www.sec.gov/a.htm"), false);
+        assert.equal(app.isSafeHttpsUrl("javascript:alert(1)"), false);
+        assert.equal(app.isSafeHttpsUrl("https://example.com/a#frag"), false);
+        assert.equal(app.isSafeHttpsUrl("https://user:pass@example.com/a"), false);
+        assert.equal(app.isSafeHttpsUrl("https://example.com/a b"), false);
+        assert.equal(app.isSafeHttpsUrl(null), false);
+        """
+    )
+
+
+def test_build_family_pills_and_labels_and_comparable() -> None:
+    _run_node(
+        """
+        const all14 = [
+          "annual_report",
+          "quarterly_report",
+          "interim_report",
+          "results_release",
+          "financial_statements",
+          "current_report",
+          "proxy",
+          "transcript",
+          "presentation",
+          "databook",
+          "webcast",
+          "offering",
+          "circular",
+          "other",
+        ];
+        for (const fam of all14) {
+          const lbl = app.formatFamilyLabel(fam);
+          assert.ok(lbl && lbl.length > 0, `missing label for ${fam}`);
+        }
+
+        const docs = [
+          { form_family: "current_report" },
+          { form_family: "current_report" },
+          { form_family: "current_report" },
+          { form_family: "transcript" },
+          { form_family: "transcript" },
+          { form_family: "webcast" },
+        ];
+        const pills = app.buildFamilyPills(docs);
+        assert.deepEqual(pills, [
+          { key: "", label: "All", count: 6 },
+          { key: "current_report", label: "Current", count: 3 },
+          { key: "transcript", label: "Transcript", count: 2 },
+          { key: "webcast", label: "Webcast", count: 1 },
+        ]);
+
+        assert.equal(app.isComparableFamily("annual_report"), true);
+        assert.equal(app.isComparableFamily("quarterly_report"), true);
+        assert.equal(app.isComparableFamily("interim_report"), true);
+        assert.equal(app.isComparableFamily("current_report"), false);
+        assert.equal(app.isComparableFamily("transcript"), false);
+        assert.equal(app.isComparableFamily("webcast"), false);
+        """
+    )
