@@ -352,6 +352,41 @@ def create(settings: Settings) -> FastMCP:
                         source_key,
                         exc,
                     )
+        if settings.newsclip_archive_path is not None:
+            from .store.newsclip_archive import search_company_articles
+
+            comp = brief.get("company") or {}
+            nc_ok, nc_articles = search_company_articles(
+                settings.newsclip_archive_path,
+                name=str(comp.get("name") or source_key),
+                issuer=str(comp.get("issuer") or ""),
+                ticker=str(comp.get("ticker") or ""),
+                source_key=source_key,
+                limit=10,
+            )
+            if nc_ok:
+                if not news_section.get("available"):
+                    news_section = {
+                        "available": True,
+                        "mode": "newsclip_and_regulatory",
+                        "digests_url": settings.digests_external_url or None,
+                        "items": [],
+                    }
+                else:
+                    news_section["mode"] = "newsclip_and_regulatory"
+                news_section["newsclip_available"] = True
+                news_section["articles"] = [
+                    {
+                        "id": a["id"],
+                        "provider": a["provider"],
+                        "headline": a["headline"],
+                        "published": a["published"],
+                        "url": a["url"],
+                        "word_count": a["word_count"],
+                        "headline_match": a["headline_match"],
+                    }
+                    for a in nc_articles
+                ]
         brief["filings"] = filings_section
         brief["news"] = news_section
         return brief

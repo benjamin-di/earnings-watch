@@ -8,6 +8,8 @@ const state = {
   companyTab: "filings", // "calendar" | "filings" | "news"
   companyCalendar: null,
   companyNews: null,
+  activeArticle: null,
+  articleLoading: false,
   familyFilter: "",
   companyDocs: [],
   // Reader state
@@ -32,6 +34,7 @@ const state = {
   cmdSearchSeq: 0,
   companySeq: 0,
   openDocSeq: 0,
+  articleSeq: 0,
 };
 
 function esc(str) {
@@ -247,7 +250,11 @@ function updateUrl(replace = false) {
   } else if (state.view === "xbrl") {
     url = `${SPA_BASE}?view=xbrl${state.selectedCompany ? `&company=${encodeURIComponent(state.selectedCompany)}` : ""}`;
   } else if (state.selectedCompany) {
-    url = `${SPA_BASE}?company=${encodeURIComponent(state.selectedCompany)}`;
+    const params = new URLSearchParams({ company: state.selectedCompany });
+    if (state.companyTab && state.companyTab !== "filings") {
+      params.set("tab", state.companyTab);
+    }
+    url = `${SPA_BASE}?${params.toString()}`;
   }
   if (replace) history.replaceState(null, "", url);
   else history.pushState(null, "", url);
@@ -369,6 +376,8 @@ async function selectCompany(sourceKey, { replaceUrl = true } = {}) {
   state.selectedCompany = sourceKey;
   state.companyCalendar = null;
   state.companyNews = null;
+  state.activeArticle = null;
+  state.articleLoading = false;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
   if (state.familyFilter) qs.set("form_family", state.familyFilter);
@@ -550,6 +559,9 @@ function renderCompaniesView() {
   main.querySelectorAll("[data-company-tab]").forEach((el) => {
     el.addEventListener("click", () => {
       state.companyTab = el.dataset.companyTab;
+      state.activeArticle = null;
+      state.articleLoading = false;
+      updateUrl(true);
       if (state.selectedCompany && state.companyTab === "calendar" && !state.companyCalendar) {
         loadCompanyCalendar(state.selectedCompany);
       } else if (state.selectedCompany && state.companyTab === "news" && !state.companyNews) {
@@ -567,6 +579,23 @@ function renderCompaniesView() {
   });
   main.querySelectorAll("[data-open-doc]").forEach((el) => {
     el.addEventListener("click", () => openDocument(el.dataset.openDoc));
+  });
+  main.querySelectorAll("[data-open-article]").forEach((el) => {
+    el.addEventListener("click", () => openNewsArticle(el.dataset.openArticle));
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openNewsArticle(el.dataset.openArticle);
+      }
+    });
+  });
+  main.querySelectorAll("[data-ext-link]").forEach((el) => {
+    el.addEventListener("click", (e) => e.stopPropagation());
+  });
+  document.getElementById("news-article-back")?.addEventListener("click", () => {
+    state.activeArticle = null;
+    state.articleLoading = false;
+    renderCompaniesView();
   });
   document.getElementById("open-company-xbrl")?.addEventListener("click", () => {
     state.view = "xbrl";
@@ -614,6 +643,12 @@ function renderCompanyCalendarPane() {
   `;
 }
 
+function formatShortDate(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return "—";
+  return raw.length >= 10 ? raw.slice(0, 10) : raw;
+}
+
 function renderCompanyNewsPane() {
   if (!state.companyNews) {
     return `<div class="empty-state">Loading corporate news…</div>`;
@@ -621,38 +656,139 @@ function renderCompanyNewsPane() {
   if (state.companyNews.unavailable) {
     return `<div class="empty-state">Corporate news is available on the unified Earnings Watch origin.</div>`;
   }
+  if (state.articleLoading) {
+    return `<div class="empty-state">Loading archived article…</div>`;
+  }
+  if (state.activeArticle) {
+    const a = state.activeArticle;
+    const pubDate = formatShortDate(a.published || a.retrieved_at);
+    const authors = Array.isArray(a.authors) && a.authors.length ? a.authors.join(", ") : "";
+    const safeUrl = isSafeHttpsUrl(a.url) ? a.url : "";
+    return `
+      <div class="news-article-reader">
+        <div class="news-article-bar">
+          <button type="button" class="btn btn-xs" id="news-article-back">← Back to Corporate News</button>
+          ${
+            safeUrl
+              ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open original ↗</a>`
+              : ""
+          }
+        </div>
+        <article class="news-article-card">
+          <div class="news-article-meta">
+            <span class="badge badge-blue">${esc((a.provider || "news").toUpperCase())}</span>
+            <span class="mono">${esc(pubDate)}</span>
+            ${a.section ? `<span class="badge badge-muted">${esc(a.section)}</span>` : ""}
+            ${a.word_count ? `<span class="doc-sub">${a.word_count.toLocaleString()} words</span>` : ""}
+          </div>
+          <h2 class="news-article-title">${esc(a.headline || a.id)}</h2>
+          ${authors ? `<div class="doc-sub news-article-authors">By ${esc(authors)}</div>` : ""}
+          <div class="md-content">${renderMarkdown(a.body_markdown || "", "")}</div>
+        </article>
+      </div>
+    `;
+  }
+
+  const articles = state.companyNews.articles || [];
+  const newsclipAvailable = Boolean(state.companyNews.newsclip_available);
   const items = state.companyNews.items || [];
   const digestsUrl = state.companyNews.digests_url;
   const header = digestsUrl
-    ? `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX) · <a href="${esc(digestsUrl)}" target="_blank" rel="noopener noreferrer">Open Signal Briefs digests ↗</a></div>`
-    : `<div class="doc-sub" style="margin-bottom:0.75rem">Regulatory announcements (6-K / 8-K / HKEX / ASX)</div>`;
-  if (!items.length) {
-    return `${header}<div class="empty-state">No regulatory announcements stored for this company yet.</div>`;
-  }
-  return `
-    ${header}
-    <div class="filing-table-wrap">
-      <table class="filing-table">
-        <thead>
-          <tr><th>Date</th><th>Form</th><th>Title</th><th>Source</th></tr>
-        </thead>
-        <tbody>
-          ${items
-            .map(
-              (d) => `
-            <tr data-open-doc="${esc(d.document_id)}">
-              <td class="mono">${esc(d.filing_date || "—")}</td>
-              <td><span class="badge badge-blue">${esc(d.form_type || "")}</span></td>
-              <td>${esc(d.title || d.form_type)}</td>
-              <td><span class="badge badge-muted">${esc(d.adapter || "")}</span></td>
-            </tr>
-          `
-            )
+    ? `<div class="doc-sub" style="margin-bottom:0.75rem"><a href="${esc(digestsUrl)}" target="_blank" rel="noopener noreferrer">Open Signal Briefs digests ↗</a></div>`
+    : "";
+
+  let articlesSection = "";
+  if (newsclipAvailable || articles.length) {
+    const cards = articles.length
+      ? `<div class="news-article-list">
+          ${articles
+            .map((a) => {
+              const pubDate = formatShortDate(a.published || a.retrieved_at);
+              const safeUrl = isSafeHttpsUrl(a.url) ? a.url : "";
+              return `
+                <div class="news-article-item" data-open-article="${esc(a.id)}" role="button" tabindex="0">
+                  <div class="news-article-item-head">
+                    <span class="badge badge-blue">${esc((a.provider || "news").toUpperCase())}</span>
+                    <span class="mono news-article-date">${esc(pubDate)}</span>
+                    ${a.section ? `<span class="badge badge-muted">${esc(a.section)}</span>` : ""}
+                    ${a.word_count ? `<span class="news-article-words">${a.word_count.toLocaleString()} words</span>` : ""}
+                    ${
+                      safeUrl
+                        ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="news-article-ext" data-ext-link="1" title="Open original article">Original ↗</a>`
+                        : ""
+                    }
+                  </div>
+                  <div class="news-article-item-title">${esc(a.headline || a.id)}</div>
+                  ${a.snippet ? `<div class="news-article-item-snippet">${esc(a.snippet)}</div>` : ""}
+                </div>
+              `;
+            })
             .join("")}
-        </tbody>
-      </table>
+        </div>`
+      : `<div class="empty-state">No archived Newsclip articles match this company yet.</div>`;
+    articlesSection = `
+      <div class="news-section">
+        <div class="news-section-head">Newsclip Archive <span class="badge badge-muted">${articles.length}</span></div>
+        ${cards}
+      </div>
+    `;
+  }
+
+  const regulatorySection = `
+    <div class="news-section">
+      <div class="news-section-head">Regulatory Announcements (6-K / 8-K / HKEX / ASX) <span class="badge badge-muted">${items.length}</span></div>
+      ${
+        items.length
+          ? `
+        <div class="filing-table-wrap">
+          <table class="filing-table">
+            <thead>
+              <tr><th>Date</th><th>Form</th><th>Title</th><th>Source</th></tr>
+            </thead>
+            <tbody>
+              ${items
+                .map(
+                  (d) => `
+                <tr data-open-doc="${esc(d.document_id)}">
+                  <td class="mono">${esc(d.filing_date || "—")}</td>
+                  <td><span class="badge badge-blue">${esc(d.form_type || "")}</span></td>
+                  <td>${esc(d.title || d.form_type)}</td>
+                  <td><span class="badge badge-muted">${esc(d.adapter || "")}</span></td>
+                </tr>
+              `
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+          : `<div class="empty-state">No regulatory announcements stored for this company yet.</div>`
+      }
     </div>
   `;
+
+  return `${header}${articlesSection}${regulatorySection}`;
+}
+
+async function openNewsArticle(articleId) {
+  const reqId = ++state.articleSeq;
+  state.articleLoading = true;
+  state.activeArticle = null;
+  renderCompaniesView();
+  try {
+    const data = await apiGet(`/api/news-article?id=${encodeURIComponent(articleId)}`);
+    if (reqId !== state.articleSeq) return;
+    state.activeArticle = data;
+  } catch (err) {
+    if (reqId !== state.articleSeq) return;
+    showToast(`Failed to load article: ${err.message}`);
+    state.activeArticle = null;
+  } finally {
+    if (reqId === state.articleSeq) {
+      state.articleLoading = false;
+      renderCompaniesView();
+    }
+  }
 }
 
 async function loadCompanyCalendar(sourceKey) {
@@ -1253,6 +1389,10 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
     await loadXbrlView();
   } else {
     state.view = "companies";
+    const tabParam = params.get("tab");
+    if (tabParam === "calendar" || tabParam === "filings" || tabParam === "news") {
+      state.companyTab = tabParam;
+    }
     const initialComp = params.get("company") || state.companies[0]?.source_key;
     if (initialComp) await selectCompany(initialComp, { replaceUrl });
     else renderCompaniesView();

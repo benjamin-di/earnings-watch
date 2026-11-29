@@ -2109,7 +2109,16 @@ def create_app(
             source_key = str(request.path_params["source_key"]).strip()
             from filings_library.targets_client import HubUnavailableError
 
+            from .store.newsclip_archive import search_company_articles
+
             try:
+                allowed = await filings_svc._allowed_keys(subject)
+                if source_key not in allowed:
+                    return JSONResponse(
+                        {"error": "not_found", "detail": "Company not accessible"},
+                        status_code=404,
+                        headers=API_SECURITY_HEADERS,
+                    )
                 docs = await filings_svc.list_documents(
                     subject, source_key=source_key, form_family="current_report", limit=25
                 )
@@ -2119,16 +2128,76 @@ def create_app(
                     status_code=503,
                     headers=API_SECURITY_HEADERS,
                 )
+
+            def _load_articles() -> tuple[bool, list[dict]]:
+                if settings.newsclip_archive_path is None:
+                    return False, []
+                src = None
+                try:
+                    for candidate in LibraryReader(settings.db).sources():
+                        if candidate.key == source_key:
+                            src = candidate
+                            break
+                except Exception:
+                    src = None
+                comp = filings_svc.store.get_company(source_key) if src is None else None
+                company_name = src.name if src is not None else (comp.name if comp else source_key)
+                company_issuer = src.issuer if src is not None else ""
+                company_ticker = src.ticker if src is not None else (comp.ticker if comp else "")
+                return search_company_articles(
+                    settings.newsclip_archive_path,
+                    name=company_name,
+                    issuer=company_issuer,
+                    ticker=company_ticker,
+                    source_key=source_key,
+                    limit=25,
+                )
+
+            newsclip_available, articles = await asyncio.to_thread(_load_articles)
             return JSONResponse(
                 {
                     "source_key": source_key,
-                    "mode": "regulatory_v0",
+                    "mode": "newsclip_and_regulatory" if newsclip_available else "regulatory_v0",
+                    "newsclip_available": newsclip_available,
                     "digests_url": settings.digests_external_url or None,
+                    "articles": articles,
                     "items": docs,
                 },
                 status_code=200,
                 headers=API_SECURITY_HEADERS,
             )
+
+        async def api_news_article(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            if settings.newsclip_archive_path is None:
+                return JSONResponse(
+                    {"error": "unavailable", "detail": "Newsclip archive is not configured"},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+            article_id = (request.query_params.get("id") or "").strip()
+            if not article_id or len(article_id) > 512:
+                return JSONResponse(
+                    {"error": "invalid_argument", "detail": "Article id is required"},
+                    status_code=400,
+                    headers=API_SECURITY_HEADERS,
+                )
+            from .store.newsclip_archive import get_archived_article
+
+            article = await asyncio.to_thread(
+                get_archived_article, settings.newsclip_archive_path, article_id
+            )
+            if article is None:
+                return JSONResponse(
+                    {"error": "not_found", "detail": "Article not found"},
+                    status_code=404,
+                    headers=API_SECURITY_HEADERS,
+                )
+            return JSONResponse(article, status_code=200, headers=API_SECURITY_HEADERS)
 
         async def _web_admission_check(request):
             _, _, err = await _resolve_web_subject(request)
@@ -2137,6 +2206,7 @@ def create_app(
         routes += [
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
+            Route("/api/news-article", api_news_article, methods=["GET"]),
             *build_web_routes(
                 filings_svc,
                 browser_auth=auth,
