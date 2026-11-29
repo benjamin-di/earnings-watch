@@ -28,7 +28,9 @@ def _run_node(script: str) -> str:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"node failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 0, (
+        f"node failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
     return proc.stdout
 
 

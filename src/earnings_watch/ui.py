@@ -219,7 +219,11 @@ def hub_page(
         ("/?view=upcoming", "Upcoming", active_view == "upcoming"),
         *(("/filings", "Filings", False) for _ in (1,) if show_filings_tab),
         ("/?view=companies", "Watchlist", active_view == "companies"),
-        *(("/?view=digests", "Digests & alerts", active_view == "digests") for _ in (1,) if show_digests_tab),
+        *(
+            ("/?view=digests", "Digests & alerts", active_view == "digests")
+            for _ in (1,)
+            if show_digests_tab
+        ),
         ("/?view=calendar", "Calendar", active_view == "calendar"),
     ]
     nav_links = "".join(

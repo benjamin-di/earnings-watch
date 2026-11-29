@@ -574,9 +574,7 @@ def create_app(
             lead_hint = f'<span class="muted small">Usually confirms ~{days} days prior</span>'
         issuer_key = str(event_row.get("issuer_key") or "")
         if filings_enabled and issuer_key:
-            company_href = html.escape(
-                f"/filings?company={quote(issuer_key, safe='')}", quote=True
-            )
+            company_href = html.escape(f"/filings?company={quote(issuer_key, safe='')}", quote=True)
             company_inner = (
                 f'<a class="event-company-link" href="{company_href}">'
                 f"{html.escape(company_name)}</a>"
@@ -2266,11 +2264,7 @@ def create_app(
                 ("/?view=upcoming", "Upcoming", False),
                 ("/filings", "Filings", True),
                 ("/?view=companies", "Watchlist", False),
-                *(
-                    (("/?view=digests", "Digests & alerts", False),)
-                    if settings.digests_tab
-                    else ()
-                ),
+                *((("/?view=digests", "Digests & alerts", False),) if settings.digests_tab else ()),
                 ("/?view=calendar", "Calendar", False),
             ),
         )

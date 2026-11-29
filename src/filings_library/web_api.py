@@ -7,8 +7,10 @@ Zero write/upload endpoints; raw HTML responses are strictly sandboxed via CSP.
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlencode

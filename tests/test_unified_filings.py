@@ -544,7 +544,7 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
             < up_html.index('href="/?view=companies"')
             < up_html.index('href="/?view=calendar"')
         )
-        assert '>Watchlist</a>' in up_html
+        assert ">Watchlist</a>" in up_html
 
         # 4. SSR Watchlist tab: cross-link for registered source_key, plain span for queued company
         watchlist = await client.get("/?view=companies")
