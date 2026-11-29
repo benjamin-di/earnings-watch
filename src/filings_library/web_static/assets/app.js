@@ -179,10 +179,15 @@ function showToast(msg) {
   showToast._t = setTimeout(() => el.classList.add("hidden"), 2200);
 }
 
-async function apiGet(path) {
+let redirectingToLogin = false;
+
+export async function apiGet(path) {
   const res = await fetch(path, { credentials: "same-origin" });
   if (res.status === 401) {
-    window.location.href = `/connections/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+    if (!redirectingToLogin) {
+      redirectingToLogin = true;
+      window.location.href = `/connections/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+    }
     throw new Error("Unauthorized");
   }
   if (!res.ok) {

@@ -524,7 +524,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.20,<1" },
     { name = "python-pptx", marker = "extra == 'extractor'", specifier = ">=1.0,<2" },
     { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "signin-window", extras = ["oidc"], specifier = ">=0.15.0,<0.16" },
+    { name = "signin-window", extras = ["oidc"], specifier = ">=0.16.1,<0.17" },
     { name = "starlette", marker = "extra == 'filings'", specifier = ">=1.0,<2" },
     { name = "tzdata", specifier = ">=2024.1" },
     { name = "uvicorn", marker = "extra == 'filings'", specifier = ">=0.30,<1" },
@@ -1886,16 +1886,16 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.15.0"
+version = "0.16.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "starlette" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c4/a2/baf01f0349ea8f45ed65be6ce4fafe214316e7c2b32673d79c9350bf6b56/signin_window-0.15.0.tar.gz", hash = "sha256:036a1c59872fd5f045064fdf5e4ac2684d22cf0df8f92d3eff8148fb84f6577b", size = 392259, upload-time = "2026-11-27T07:33:33.089Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8f/cb/2e0fa1c7a4a47849033abfad835e185b152ea4945c343475519c722daa25/signin_window-0.16.1.tar.gz", hash = "sha256:0e4b2ab9f6a60d3ef15977094447f99a343ce0f362b63647a1a85352fc9d3c83", size = 397231, upload-time = "2026-11-29T09:11:37.617Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/f8/9c0ba2e614297df5eb9fd9b55d16f472272ea8ff5e88e0a0b1b37fa8b58e/signin_window-0.15.0-py3-none-any.whl", hash = "sha256:90697744d62d18f3d2ecd05f3225ba8ef99d665dfb56f7c1694fdb730f0ee057", size = 183759, upload-time = "2026-11-27T07:33:31.949Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/00/60e9e69b61d174e8fe875ec55c7a75dff29e25d6dbfad22da387d6caea90/signin_window-0.16.1-py3-none-any.whl", hash = "sha256:02403f0ac110b7e1998912cdb6d308d320811fe46f5df631603a94583a434019", size = 186107, upload-time = "2026-11-29T09:11:36.502Z" },
 ]
 
 [package.optional-dependencies]

@@ -227,3 +227,26 @@ def test_mobile_css_unlocks_page_scroll_for_matrix_and_reader() -> None:
     )
     assert ".matrix-pane, .xbrl-page { overflow-y: visible;" in mobile_block
     assert ".filing-table-wrap { overflow-x: auto;" in mobile_block
+
+
+def test_api_get_deduplicates_concurrent_401_login_redirects() -> None:
+    _run_node(
+        """
+        const navigations = [];
+        globalThis.window = {
+          location: {
+            pathname: "/filings",
+            search: "?company=AAPL",
+            set href(val) { navigations.push(val); },
+          },
+        };
+        globalThis.fetch = async () => ({ status: 401, ok: false });
+
+        const results = await Promise.allSettled([
+          app.apiGet("/api/me"),
+          app.apiGet("/api/companies"),
+        ]);
+        assert.equal(results.every((r) => r.status === "rejected"), true);
+        assert.deepEqual(navigations, ["/connections/login?next=%2Ffilings%3Fcompany%3DAAPL"]);
+        """
+    )
