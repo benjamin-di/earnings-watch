@@ -34,13 +34,56 @@ export function formatAdapterLabel(adapter) {
   return ADAPTER_LABELS[raw.toLowerCase()] || raw;
 }
 
+export function formatAdaptersSummary(adapters) {
+  if (!Array.isArray(adapters) || !adapters.length) return "none";
+  const seen = new Set();
+  const labels = [];
+  for (const raw of adapters) {
+    const lbl = formatAdapterLabel(raw);
+    if (lbl && !seen.has(lbl)) {
+      seen.add(lbl);
+      labels.push(lbl);
+    }
+  }
+  return labels.length ? labels.join(", ") : "none";
+}
+
+export function normalizeCompanyTab(rawTab) {
+  const key = String(rawTab || "").trim().toLowerCase();
+  if (key === "calendar" || key === "events") return "events";
+  if (key === "filings" || key === "financials" || key === "news") return key;
+  return "filings";
+}
+
+export function defaultCompanyTab(company, explicitTab = "") {
+  const raw = String(explicitTab || "").trim();
+  const hasDocs = Number(company?.document_count || 0) > 0;
+  if (raw) {
+    const normalized = normalizeCompanyTab(raw);
+    if (normalized === "financials" && !company?.has_company_facts) {
+      return hasDocs ? "filings" : "events";
+    }
+    return normalized;
+  }
+  return hasDocs ? "filings" : "events";
+}
+
+export function formatCompanyCoverage(companies) {
+  const list = Array.isArray(companies) ? companies : [];
+  const total = list.length;
+  const covered = list.filter((c) => Number(c?.document_count || 0) > 0).length;
+  return { covered, total, label: `${covered}/${total} indexed` };
+}
+
 const state = {
   me: null,
   companies: [],
   view: "companies", // "companies" | "reader" | "xbrl"
   selectedCompany: null,
   unknownCompany: null,
-  companyTab: "filings", // "filings" | "financials" | "calendar" | "news"
+  companyTab: "filings", // "filings" | "financials" | "events" | "news"
+  railScope: "all", // "all" | "holdings" | "watchlist"
+  mobileShowList: false,
   companyCalendar: null,
   companyNews: null,
   activeArticle: null,
@@ -563,6 +606,7 @@ async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
   state.view = "companies";
   state.selectedCompany = null;
   state.unknownCompany = null;
+  state.mobileShowList = false;
   state.activeArticle = null;
   state.articleLoading = false;
   if (!keepFamily) state.familyFilter = "";
@@ -589,17 +633,25 @@ async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
   }
 }
 
-async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false } = {}) {
+async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false, explicitTab = "" } = {}) {
   const reqId = ++state.companySeq;
   const switchingCompany = state.selectedCompany !== sourceKey;
   state.view = "companies";
   state.selectedCompany = sourceKey;
   state.unknownCompany = null;
+  state.mobileShowList = false;
   if (!keepFamily && switchingCompany) {
     state.familyFilter = "";
   }
   const activeComp = state.companies.find((c) => c.source_key === sourceKey);
-  if (state.companyTab === "financials" && !activeComp?.has_company_facts) {
+  const hasDocs = Number(activeComp?.document_count || 0) > 0;
+  if (explicitTab) {
+    state.companyTab = defaultCompanyTab(activeComp, explicitTab);
+  } else if (!hasDocs) {
+    if (switchingCompany || state.companyTab === "filings" || state.companyTab === "financials") {
+      state.companyTab = "events";
+    }
+  } else if (state.companyTab === "financials" && !activeComp?.has_company_facts) {
     state.companyTab = "filings";
   }
   state.companyCalendar = null;
@@ -608,13 +660,15 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false 
   state.articleLoading = false;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
-  const data = await apiGet(`/api/documents?${qs}`);
+  const [docsData, calData] = await Promise.all([
+    apiGet(`/api/documents?${qs}`).catch(() => ({ documents: [] })),
+    apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`).catch(() => ({ unavailable: true })),
+  ]);
   if (reqId !== state.companySeq) return;
-  state.companyDocs = data.documents || [];
+  state.companyDocs = docsData.documents || [];
   state.companyDocsSourceKey = sourceKey;
-  if (state.companyTab === "calendar") {
-    loadCompanyCalendar(sourceKey);
-  } else if (state.companyTab === "news") {
+  state.companyCalendar = calData;
+  if (state.companyTab === "news") {
     loadCompanyNews(sourceKey);
   } else if (state.companyTab === "financials") {
     loadCompanyFactsForTab(sourceKey);
@@ -624,15 +678,20 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false 
 }
 
 function renderCompanyListItems(filterVal) {
-  const filtered = state.companies.filter(
+  const scopeFiltered = state.companies.filter((c) => {
+    if (state.railScope === "holdings") return Boolean(c.is_holding);
+    if (state.railScope === "watchlist") return Boolean(c.is_watchlist);
+    return true;
+  });
+  const filtered = scopeFiltered.filter(
     (c) =>
       !filterVal ||
-      c.name.toLowerCase().includes(filterVal) ||
-      c.ticker.toLowerCase().includes(filterVal) ||
-      c.source_key.toLowerCase().includes(filterVal)
+      String(c.name || "").toLowerCase().includes(filterVal) ||
+      String(c.ticker || "").toLowerCase().includes(filterVal) ||
+      String(c.source_key || "").toLowerCase().includes(filterVal)
   );
   const isLatestActive = state.selectedCompany === null && !state.unknownCompany;
-  const showLatestRow = !filterVal || "latest all companies".includes(filterVal);
+  const showLatestRow = state.railScope === "all" && (!filterVal || "latest all companies".includes(filterVal));
   const latestRow = showLatestRow
     ? `
       <div class="company-row company-row-latest ${isLatestActive ? "active" : ""}" data-select-latest="1">
@@ -658,7 +717,11 @@ function renderCompanyListItems(filterVal) {
         <div class="company-row-sub">${esc(c.name)}</div>
       </div>
       <div class="company-row-right">
-        <span class="badge ${c.document_count > 0 ? "badge-blue" : "badge-muted"}">${c.document_count}</span>
+        ${
+          Number(c.document_count || 0) > 0
+            ? `<span class="badge badge-blue">${c.document_count}</span>`
+            : `<span class="badge badge-muted">Events</span>`
+        }
         ${c.has_company_facts ? '<span class="badge badge-green">XBRL</span>' : ""}
       </div>
     </div>
@@ -791,6 +854,38 @@ function renderCompanyFinancialsPane() {
   `;
 }
 
+export function renderCompanyHeaderHtml(activeComp, { nextEvent = null, embedded = false } = {}) {
+  const docCount = Number(activeComp?.document_count || 0);
+  const sourcesLabel = formatAdaptersSummary(activeComp?.adapters);
+  const nextEv = nextEvent || activeComp?.next_event || null;
+  const nextLabelParts = [];
+  if (nextEv?.date) nextLabelParts.push(nextEv.date);
+  if (nextEv?.summary) nextLabelParts.push(nextEv.summary);
+  else if (nextEv?.type) nextLabelParts.push(formatEventType(nextEv.type));
+  const nextPillHtml = nextLabelParts.length
+    ? `<button type="button" class="next-event-pill" data-jump-events="1" title="View upcoming events">Next: ${esc(nextLabelParts.join(" · "))}</button>`
+    : "";
+  const manageLinkHtml = embedded
+    ? `<a href="/?view=companies" class="btn btn-ghost btn-xs manage-alerts-link">Manage alerts →</a>`
+    : "";
+  const actionsHtml =
+    nextPillHtml || manageLinkHtml
+      ? `<div class="matrix-head-actions">${nextPillHtml}${manageLinkHtml}</div>`
+      : "";
+  return `
+    <div class="matrix-head">
+      <div>
+        <h1 class="matrix-title">${esc(activeComp?.name || "")} <span class="badge badge-blue">${esc(activeComp?.ticker || activeComp?.source_key || "")}</span></h1>
+        <div class="doc-sub">
+          ${docCount} filings · Sources: ${esc(sourcesLabel)}
+          ${activeComp?.latest_filing_date ? ` · Latest: ${esc(activeComp.latest_filing_date)}` : ""}
+        </div>
+      </div>
+      ${actionsHtml}
+    </div>
+  `;
+}
+
 function renderCompaniesView() {
   syncNavTabs();
   const main = document.getElementById("main-content");
@@ -798,6 +893,12 @@ function renderCompaniesView() {
   const activeComp = state.selectedCompany
     ? state.companies.find((c) => c.source_key === state.selectedCompany)
     : null;
+  const coverage = formatCompanyCoverage(state.companies);
+  const hasScopeFlags = state.companies.some(
+    (c) => c.is_holding !== undefined || c.is_watchlist !== undefined
+  );
+  const holdingsCount = hasScopeFlags ? state.companies.filter((c) => Boolean(c.is_holding)).length : 0;
+  const watchlistCount = hasScopeFlags ? state.companies.filter((c) => Boolean(c.is_watchlist)).length : 0;
 
   let rightPaneHtml = "";
   if (state.unknownCompany) {
@@ -818,29 +919,26 @@ function renderCompaniesView() {
       activeComp.document_count > state.companyDocs.length
         ? `<div class="doc-sub">Showing ${state.companyDocs.length} of ${activeComp.document_count} filings</div>`
         : "";
+    const preloadedNext =
+      state.companyCalendar && !state.companyCalendar.unavailable
+        ? state.companyCalendar.calendar?.upcoming?.[0] || null
+        : null;
+    const nextEvent = preloadedNext || activeComp.next_event || null;
 
     rightPaneHtml = `
-      <div class="matrix-head">
-        <div>
-          <h1 class="matrix-title">${esc(activeComp.name)} <span class="badge badge-blue">${esc(activeComp.ticker)}</span></h1>
-          <div class="doc-sub">
-            ${activeComp.document_count} filings · Sources: ${esc((activeComp.adapters || []).join(", ") || "none")}
-            ${activeComp.latest_filing_date ? ` · Latest: ${esc(activeComp.latest_filing_date)}` : ""}
-          </div>
-        </div>
-      </div>
-      <div class="filter-pills" role="tablist" aria-label="Company sections">
-        <button type="button" class="pill ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
+      ${renderCompanyHeaderHtml(activeComp, { nextEvent, embedded: Boolean(state.me?.embedded) })}
+      <div class="dossier-tabs" role="tablist" aria-label="Company sections">
+        <button type="button" role="tab" aria-selected="${state.companyTab === "filings" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
         ${
           activeComp.has_company_facts
-            ? `<button type="button" class="pill ${state.companyTab === "financials" ? "active" : ""}" data-company-tab="financials">Financials (XBRL)</button>`
+            ? `<button type="button" role="tab" aria-selected="${state.companyTab === "financials" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "financials" ? "active" : ""}" data-company-tab="financials">Financials</button>`
             : ""
         }
-        <button type="button" class="pill ${state.companyTab === "calendar" ? "active" : ""}" data-company-tab="calendar">Corporate Calendar</button>
-        <button type="button" class="pill ${state.companyTab === "news" ? "active" : ""}" data-company-tab="news">Corporate News</button>
+        <button type="button" role="tab" aria-selected="${state.companyTab === "events" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "events" ? "active" : ""}" data-company-tab="events">Events</button>
+        <button type="button" role="tab" aria-selected="${state.companyTab === "news" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "news" ? "active" : ""}" data-company-tab="news">News</button>
       </div>
       ${
-        state.companyTab === "calendar"
+        state.companyTab === "events"
           ? renderCompanyCalendarPane()
           : state.companyTab === "news"
             ? renderCompanyNewsPane()
@@ -877,22 +975,32 @@ function renderCompaniesView() {
     `;
   }
 
+  const scopeFilterHtml = hasScopeFlags
+    ? `
+      <div class="rail-scope-tabs" role="group" aria-label="Filter companies by scope">
+        <button type="button" class="rail-scope-btn ${state.railScope === "all" ? "active" : ""}" data-rail-scope="all">All (${state.companies.length})</button>
+        <button type="button" class="rail-scope-btn ${state.railScope === "holdings" ? "active" : ""}" data-rail-scope="holdings">Holdings (${holdingsCount})</button>
+        <button type="button" class="rail-scope-btn ${state.railScope === "watchlist" ? "active" : ""}" data-rail-scope="watchlist">Watchlist (${watchlistCount})</button>
+      </div>
+    `
+    : "";
+
   main.innerHTML = `
-    <div class="companies-layout">
+    <div class="companies-layout ${state.mobileShowList ? "mobile-show-list" : ""}">
       <aside class="company-list-pane">
         <div class="pane-search">
           <input id="company-filter-input" type="search" placeholder="Filter ${state.companies.length} companies…" value="${esc(filterVal)}" />
-          ${
-            state.me
-              ? `<div class="pane-search-meta"><span>Covered companies</span><span class="badge badge-green" id="coverage-badge">${esc(`${state.me.covered_companies}/${state.me.company_count} live`)}</span></div>`
-              : ""
-          }
+          <div class="pane-search-meta"><span>Companies</span><span class="badge badge-green" id="coverage-badge">${esc(coverage.label)}</span></div>
+          ${scopeFilterHtml}
         </div>
         <div class="company-list">
           ${renderCompanyListItems(filterVal)}
         </div>
       </aside>
       <section class="matrix-pane">
+        <div class="mobile-rail-bar">
+          <button type="button" class="btn btn-xs mobile-rail-toggle" id="mobile-show-list-btn">← All ${state.companies.length} companies</button>
+        </div>
         ${rightPaneHtml}
       </section>
     </div>
@@ -916,30 +1024,53 @@ function renderCompaniesView() {
   }
   bindCompanyRowClicks();
 
+  main.querySelectorAll("[data-rail-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.railScope = btn.dataset.railScope || "all";
+      main.querySelectorAll("[data-rail-scope]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.railScope === state.railScope);
+      });
+      if (listEl) {
+        listEl.innerHTML = renderCompanyListItems((inp?.value || "").toLowerCase());
+        bindCompanyRowClicks();
+      }
+    });
+  });
+
+  document.getElementById("mobile-show-list-btn")?.addEventListener("click", () => {
+    state.mobileShowList = true;
+    renderCompaniesView();
+  });
+
   document.getElementById("unknown-back-latest")?.addEventListener("click", () => {
     loadLatestFeed({ replaceUrl: false });
   });
 
+  const switchCompanyTab = (tab) => {
+    state.companyTab = normalizeCompanyTab(tab);
+    state.activeArticle = null;
+    state.articleLoading = false;
+    updateUrl(true);
+    if (state.selectedCompany && state.companyTab === "events" && !state.companyCalendar) {
+      loadCompanyCalendar(state.selectedCompany);
+    } else if (state.selectedCompany && state.companyTab === "news" && !state.companyNews) {
+      loadCompanyNews(state.selectedCompany);
+    } else if (
+      state.selectedCompany &&
+      state.companyTab === "financials" &&
+      state.companyFactsSourceKey !== state.selectedCompany
+    ) {
+      loadCompanyFactsForTab(state.selectedCompany);
+    } else {
+      renderCompaniesView();
+    }
+  };
+
   main.querySelectorAll("[data-company-tab]").forEach((el) => {
-    el.addEventListener("click", () => {
-      state.companyTab = el.dataset.companyTab;
-      state.activeArticle = null;
-      state.articleLoading = false;
-      updateUrl(true);
-      if (state.selectedCompany && state.companyTab === "calendar" && !state.companyCalendar) {
-        loadCompanyCalendar(state.selectedCompany);
-      } else if (state.selectedCompany && state.companyTab === "news" && !state.companyNews) {
-        loadCompanyNews(state.selectedCompany);
-      } else if (
-        state.selectedCompany &&
-        state.companyTab === "financials" &&
-        state.companyFactsSourceKey !== state.selectedCompany
-      ) {
-        loadCompanyFactsForTab(state.selectedCompany);
-      } else {
-        renderCompaniesView();
-      }
-    });
+    el.addEventListener("click", () => switchCompanyTab(el.dataset.companyTab));
+  });
+  main.querySelectorAll("[data-jump-events]").forEach((el) => {
+    el.addEventListener("click", () => switchCompanyTab("events"));
   });
 
   main.querySelectorAll("[data-family]").forEach((el) => {
@@ -1004,25 +1135,108 @@ function renderCompaniesView() {
   });
 }
 
-function renderCompanyCalendarPane() {
-  if (!state.companyCalendar) {
-    return `<div class="empty-state">Loading corporate calendar…</div>`;
+const EVENT_TYPE_LABELS = {
+  earnings: "Earnings",
+  earnings_release: "Earnings Release",
+  earnings_call: "Earnings Call",
+  agm: "AGM",
+  investor_day: "Investor Day",
+  cmd: "Capital Markets Day",
+  dividend: "Dividend",
+  ex_dividend: "Ex-Dividend",
+  trading_update: "Trading Update",
+  sales: "Sales Update",
+  conference: "Conference",
+};
+
+const TIME_HINT_LABELS = {
+  before_open: "Before open",
+  pre_market: "Before open",
+  after_close: "After close",
+  post_market: "After close",
+  during_market: "During market",
+  intraday: "During market",
+};
+
+function formatEventType(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (!key) return "Event";
+  if (EVENT_TYPE_LABELS[key]) return EVENT_TYPE_LABELS[key];
+  return key
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((p) => p[0].toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+function formatEventSummary(ev) {
+  const summary = String(ev?.summary || "").trim();
+  if (summary) return summary;
+  const typeLabel = formatEventType(ev?.type);
+  const period = String(ev?.period || "").trim();
+  return period ? `${typeLabel} · ${period}` : typeLabel;
+}
+
+function formatEventTiming(ev) {
+  const when = String(ev?.when || "").trim();
+  if (when) return when;
+  const relTime = String(ev?.release_time || "").trim();
+  if (relTime) {
+    const relTz = String(ev?.release_tz || "").trim();
+    return relTz ? `${relTime} ${relTz}` : relTime;
   }
-  if (state.companyCalendar.unavailable) {
-    return `<div class="empty-state">Corporate calendar is available on the unified Earnings Watch origin.</div>`;
+  const legacyTime = String(ev?.time || "").trim();
+  if (legacyTime) {
+    const legacyTz = String(ev?.timezone || "").trim();
+    return legacyTz ? `${legacyTime} ${legacyTz}` : legacyTime;
   }
-  const cal = state.companyCalendar.calendar || {};
-  const upcoming = cal.upcoming || [];
-  const past = cal.recent_past || [];
-  const rows = [...upcoming, ...past];
-  if (!rows.length) {
-    return `<div class="empty-state">No verified calendar milestones recorded for this company yet.</div>`;
+  const hint = String(ev?.time_hint || "").trim().toLowerCase();
+  if (hint) {
+    return TIME_HINT_LABELS[hint] || hint.replace(/_/g, " ");
   }
+  const bucket = String(ev?.timing_bucket || "").trim();
+  if (bucket) return bucket;
+  return "—";
+}
+
+function renderEventCertaintyBadge(ev, isPast = false) {
+  const status = String(ev?.status || "").trim().toLowerCase();
+  const certainty = String(ev?.certainty || "").trim().toLowerCase();
+  if (isPast || status === "past") {
+    return `<span class="badge badge-muted">Past</span>`;
+  }
+  if (certainty === "ir-confirmed" || status === "confirmed") {
+    return `<span class="badge badge-green">Confirmed</span>`;
+  }
+  return `<span class="badge badge-muted">Expected</span>`;
+}
+
+function renderEventLinks(ev) {
+  const links = [];
+  const sourceUrl = ev?.source_url || ev?.evidence_url || "";
+  if (isSafeHttpsUrl(sourceUrl)) {
+    links.push(
+      `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer" class="event-link">Source ↗</a>`
+    );
+  }
+  const docs = Array.isArray(ev?.documents) ? ev.documents : [];
+  for (const doc of docs) {
+    if (doc && isSafeHttpsUrl(doc.url)) {
+      const label = String(doc.title || doc.role || "Document").trim() || "Document";
+      links.push(
+        `<a href="${esc(doc.url)}" target="_blank" rel="noopener noreferrer" class="event-doc-link">${esc(label)} ↗</a>`
+      );
+    }
+  }
+  return links.length ? `<div class="event-links">${links.join("")}</div>` : `<span class="doc-sub">—</span>`;
+}
+
+function renderEventsTable(rows, isPast) {
   return `
     <div class="filing-table-wrap">
-      <table class="filing-table">
+      <table class="filing-table events-table">
         <thead>
-          <tr><th>Date</th><th>Type</th><th>Period</th><th>Timing</th><th>Status</th></tr>
+          <tr><th>Date</th><th>Event</th><th>Timing</th><th>Status</th><th>Links</th></tr>
         </thead>
         <tbody>
           ${rows
@@ -1030,10 +1244,10 @@ function renderCompanyCalendarPane() {
               (ev) => `
             <tr>
               <td class="mono">${esc(ev.date || "—")}</td>
-              <td><span class="badge badge-blue">${esc(ev.type || "event")}</span></td>
-              <td class="mono">${esc(ev.period || "—")}</td>
-              <td>${esc(ev.time ? `${ev.time} ${ev.timezone || ""}`.trim() : ev.timing_bucket || "All-day")}</td>
-              <td><span class="badge badge-muted">${esc(ev.status || "")}</span></td>
+              <td><strong>${esc(formatEventSummary(ev))}</strong></td>
+              <td>${esc(formatEventTiming(ev))}</td>
+              <td>${renderEventCertaintyBadge(ev, isPast)}</td>
+              <td>${renderEventLinks(ev)}</td>
             </tr>
           `
             )
@@ -1042,6 +1256,84 @@ function renderCompanyCalendarPane() {
       </table>
     </div>
   `;
+}
+
+function formatIrAssetCategory(category) {
+  const raw = String(category || "").trim();
+  if (!raw) return "Resource";
+  return raw
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((p) => p[0].toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+export function renderCompanyEventsHtml(calendarData) {
+  const cal = calendarData?.calendar || calendarData || {};
+  const upcoming = Array.isArray(cal.upcoming) ? cal.upcoming : [];
+  const past = Array.isArray(cal.recent_past) ? cal.recent_past : [];
+  const irAssets = Array.isArray(cal.ir_assets) ? cal.ir_assets : [];
+
+  if (!upcoming.length && !past.length && !irAssets.length) {
+    return `<div class="empty-state">No verified events or IR resources recorded for this company yet.</div>`;
+  }
+
+  const sections = [];
+  if (upcoming.length) {
+    sections.push(`
+      <div class="events-section">
+        <div class="events-section-head">Upcoming <span class="badge badge-muted">${upcoming.length}</span></div>
+        ${renderEventsTable(upcoming, false)}
+      </div>
+    `);
+  }
+  if (past.length) {
+    sections.push(`
+      <div class="events-section">
+        <div class="events-section-head">Past <span class="badge badge-muted">${past.length}</span></div>
+        ${renderEventsTable(past, true)}
+      </div>
+    `);
+  }
+  if (irAssets.length) {
+    sections.push(`
+      <div class="events-section">
+        <div class="events-section-head">Issuer IR Resources <span class="badge badge-muted">${irAssets.length}</span></div>
+        <div class="ir-assets-list">
+          ${irAssets
+            .map((asset) => {
+              const title = String(asset?.title || asset?.category || "Resource").trim();
+              const safeUrl = isSafeHttpsUrl(asset?.url) ? asset.url : "";
+              const dateText = formatShortDate(asset?.published_date);
+              const catLabel = formatIrAssetCategory(asset?.category);
+              const inner = `
+                <div class="ir-asset-meta">
+                  <span class="badge badge-muted">${esc(catLabel)}</span>
+                  <span class="mono ir-asset-date">${esc(dateText)}</span>
+                </div>
+                <div class="ir-asset-title">${esc(title)}${safeUrl ? ` <span class="ext-indicator" aria-hidden="true">↗</span>` : ""}</div>
+              `;
+              if (safeUrl) {
+                return `<a class="ir-asset-card" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${inner}</a>`;
+              }
+              return `<div class="ir-asset-card ir-asset-card-static">${inner}</div>`;
+            })
+            .join("")}
+        </div>
+      </div>
+    `);
+  }
+  return sections.join("");
+}
+
+function renderCompanyCalendarPane() {
+  if (!state.companyCalendar) {
+    return `<div class="empty-state">Loading corporate events…</div>`;
+  }
+  if (state.companyCalendar.unavailable) {
+    return `<div class="empty-state">Corporate events are available on the unified Earnings Watch origin.</div>`;
+  }
+  return renderCompanyEventsHtml(state.companyCalendar);
 }
 
 function formatShortDate(iso) {
@@ -1194,7 +1486,7 @@ function renderCompanyNewsPane() {
     return `
       <div class="news-article-reader">
         <div class="news-article-bar">
-          <button type="button" class="btn btn-xs" id="news-article-back">← Back to Corporate News</button>
+          <button type="button" class="btn btn-xs" id="news-article-back">← Back to News</button>
           ${
             safeUrl
               ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open original ↗</a>`
@@ -2096,17 +2388,8 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
     await loadXbrlView();
   } else {
     state.view = "companies";
-    const tabParam = params.get("tab");
-    if (
-      tabParam === "calendar" ||
-      tabParam === "filings" ||
-      tabParam === "news" ||
-      tabParam === "financials"
-    ) {
-      state.companyTab = tabParam;
-    } else {
-      state.companyTab = "filings";
-    }
+    const rawTabParam = params.get("tab") || "";
+    state.companyTab = normalizeCompanyTab(rawTabParam);
     const familyParam = params.get("family") || "";
     const companyParam = params.get("company");
     if (companyParam) {
@@ -2122,7 +2405,11 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
         return;
       }
       state.familyFilter = familyParam;
-      await selectCompany(companyParam, { replaceUrl, keepFamily: true });
+      await selectCompany(companyParam, {
+        replaceUrl,
+        keepFamily: true,
+        explicitTab: rawTabParam,
+      });
     } else {
       state.familyFilter = familyParam;
       await loadLatestFeed({ replaceUrl, keepFamily: true });
@@ -2142,11 +2429,7 @@ async function init() {
 
     const coverageBadge = document.getElementById("coverage-badge");
     if (coverageBadge) {
-      const overdue = Number(me.overdue_periods || 0);
-      coverageBadge.textContent =
-        overdue > 0
-          ? `${me.covered_companies}/${me.company_count} live · ${overdue} overdue`
-          : `${me.covered_companies}/${me.company_count} live`;
+      coverageBadge.textContent = formatCompanyCoverage(state.companies).label;
     }
     const accountLabel = (me.suite && me.suite.account) || me.person_id || me.name || "";
     const userLabelEl = document.getElementById("user-label");

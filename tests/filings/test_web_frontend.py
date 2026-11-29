@@ -371,3 +371,191 @@ def test_format_adapter_label_and_nowrap_date_column() -> None:
     css_path = Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
     css = css_path.read_text(encoding="utf-8")
     assert ".filing-table td.mono { white-space: nowrap; }" in css
+
+
+def test_normalize_company_tab_and_zero_doc_default() -> None:
+    _run_node(
+        """
+        assert.equal(app.normalizeCompanyTab("calendar"), "events");
+        assert.equal(app.normalizeCompanyTab("CALENDAR"), "events");
+        assert.equal(app.normalizeCompanyTab("events"), "events");
+        assert.equal(app.normalizeCompanyTab("filings"), "filings");
+        assert.equal(app.normalizeCompanyTab("financials"), "financials");
+        assert.equal(app.normalizeCompanyTab("news"), "news");
+        assert.equal(app.normalizeCompanyTab(""), "filings");
+        assert.equal(app.normalizeCompanyTab("unknown"), "filings");
+
+        // Zero-doc company defaults to events tab without dead-end error
+        const zeroDocComp = { source_key: "acme", document_count: 0, has_company_facts: false };
+        assert.equal(app.defaultCompanyTab(zeroDocComp, ""), "events");
+        assert.equal(app.defaultCompanyTab(zeroDocComp, "news"), "news");
+        assert.equal(app.defaultCompanyTab(zeroDocComp, "filings"), "filings");
+        assert.equal(app.defaultCompanyTab(zeroDocComp, "calendar"), "events");
+        assert.equal(app.defaultCompanyTab(zeroDocComp, "financials"), "events");
+
+        // Indexed company defaults to filings
+        const indexedComp = { source_key: "nvda", document_count: 12, has_company_facts: true };
+        assert.equal(app.defaultCompanyTab(indexedComp, ""), "filings");
+        assert.equal(app.defaultCompanyTab(indexedComp, "financials"), "financials");
+        assert.equal(app.defaultCompanyTab(indexedComp, "calendar"), "events");
+
+        // Honest coverage counter
+        const cov = app.formatCompanyCoverage([zeroDocComp, indexedComp, { source_key: "x", document_count: 3 }]);
+        assert.deepEqual(cov, { covered: 2, total: 3, label: "2/3 indexed" });
+        """
+    )
+
+
+def test_render_company_events_html_upcoming_past_ir_assets_and_url_safety() -> None:
+    _run_node(
+        """
+        const html = app.renderCompanyEventsHtml({
+          calendar: {
+            available: true,
+            upcoming: [
+              {
+                id: "ev-1",
+                type: "earnings",
+                period: "Q4 2026",
+                date: "2026-12-10",
+                summary: "Q4 2026 Earnings Release",
+                when: "After close (16:05 EST)",
+                certainty: "ir-confirmed",
+                status: "upcoming",
+                source_url: "https://ir.example.com/q4-release",
+                documents: [
+                  { title: "Press Release", role: "release", url: "https://ir.example.com/pr.pdf" },
+                  { title: "Bad Doc", role: "bad", url: "javascript:alert(1)" },
+                ],
+              },
+              {
+                id: "ev-2",
+                type: "investor_day",
+                period: "2027",
+                date: "2027-01-15",
+                release_time: "09:00",
+                release_tz: "EST",
+                certainty: "estimated",
+                status: "upcoming",
+                source_url: "http://insecure.example.com/day",
+                documents: [],
+              },
+            ],
+            recent_past: [
+              {
+                id: "ev-0",
+                type: "earnings",
+                period: "Q3 2026",
+                date: "2026-09-10",
+                summary: "Q3 2026 Earnings",
+                time_hint: "before_open",
+                certainty: "ir-confirmed",
+                status: "past",
+                evidence_url: "https://ir.example.com/q3-evidence",
+                documents: [],
+              },
+            ],
+            ir_assets: [
+              {
+                id: "asset-1",
+                category: "presentation",
+                title: "Q3 2026 Investor Deck",
+                published_date: "2026-09-10",
+                url: "https://ir.example.com/q3-deck.pdf",
+              },
+              {
+                id: "asset-2",
+                category: "webcast",
+                title: "Unsafe Webcast Link",
+                published_date: "2026-09-10",
+                url: "javascript:void(0)",
+              },
+            ],
+          },
+        });
+
+        // Split into Upcoming and Past sections
+        assert.ok(html.includes('Upcoming <span class="badge badge-muted">2</span>'));
+        assert.ok(html.includes('Past <span class="badge badge-muted">1</span>'));
+
+        // Human-readable timing (never bogus All-day)
+        assert.ok(html.includes("After close (16:05 EST)"));
+        assert.ok(html.includes("09:00 EST"));
+        assert.ok(html.includes("Before open"));
+        assert.ok(!html.includes("All-day"));
+
+        // Event summary & fallback
+        assert.ok(html.includes("Q4 2026 Earnings Release"));
+        assert.ok(html.includes("Investor Day · 2027"));
+
+        // Certainty badges
+        assert.ok(html.includes('<span class="badge badge-green">Confirmed</span>'));
+        assert.ok(html.includes('<span class="badge badge-muted">Expected</span>'));
+        assert.ok(html.includes('<span class="badge badge-muted">Past</span>'));
+
+        // Safe HTTPS links rendered with noopener noreferrer, unsafe URLs rejected
+        assert.ok(
+          html.includes('<a href="https://ir.example.com/q4-release" target="_blank" rel="noopener noreferrer" class="event-link">Source ↗</a>')
+        );
+        assert.ok(
+          html.includes('<a href="https://ir.example.com/pr.pdf" target="_blank" rel="noopener noreferrer" class="event-doc-link">Press Release ↗</a>')
+        );
+        assert.ok(
+          html.includes('<a href="https://ir.example.com/q3-evidence" target="_blank" rel="noopener noreferrer" class="event-link">Source ↗</a>')
+        );
+        assert.ok(!html.includes("javascript:"));
+        assert.ok(!html.includes("http://insecure.example.com"));
+
+        // Issuer IR Resources section
+        assert.ok(html.includes('Issuer IR Resources <span class="badge badge-muted">2</span>'));
+        assert.ok(
+          html.includes('<a class="ir-asset-card" href="https://ir.example.com/q3-deck.pdf" target="_blank" rel="noopener noreferrer">')
+        );
+        assert.ok(html.includes("Unsafe Webcast Link"));
+        assert.ok(html.includes("ir-asset-card-static"));
+
+        // Empty state
+        const emptyHtml = app.renderCompanyEventsHtml({ calendar: { upcoming: [], recent_past: [], ir_assets: [] } });
+        assert.ok(emptyHtml.includes("No verified events or IR resources recorded"));
+        """
+    )
+
+
+def test_company_header_formats_adapters_next_pill_and_manage_link() -> None:
+    _run_node(
+        """
+        const comp = {
+          source_key: "nvda",
+          ticker: "NVDA",
+          name: "NVIDIA Corp",
+          document_count: 14,
+          adapters: ["earnings_watch", "sec_edgar", "earnings_watch"],
+          latest_filing_date: "2026-11-20",
+          next_event: { date: "2027-02-24", summary: "Q4 FY27 Earnings", status: "upcoming" },
+        };
+        const html = app.renderCompanyHeaderHtml(comp, { embedded: true });
+        assert.ok(html.includes("Sources: Issuer IR, SEC"));
+        assert.ok(!html.includes("earnings_watch"));
+        assert.ok(!html.includes("sec_edgar"));
+        assert.ok(html.includes('data-jump-events="1"'));
+        assert.ok(html.includes("Next: 2027-02-24 · Q4 FY27 Earnings"));
+        assert.ok(html.includes('href="/?view=companies"'));
+        assert.ok(html.includes("Manage alerts →"));
+
+        // Standalone mode omits Manage alerts link
+        const standaloneHtml = app.renderCompanyHeaderHtml(comp, { embedded: false });
+        assert.ok(!standaloneHtml.includes("Manage alerts"));
+        """
+    )
+
+
+def test_mobile_master_detail_and_dossier_tabs_css() -> None:
+    css_path = Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
+    css = css_path.read_text(encoding="utf-8")
+    assert ".dossier-tabs {" in css
+    assert ".dossier-tab.active {" in css
+    mobile_idx = css.index("@media (max-width: 860px)")
+    mobile_block = css[mobile_idx:]
+    assert "max-height: 30vh" not in mobile_block
+    assert ".companies-layout.mobile-show-list .company-list-pane" in mobile_block
+    assert ".companies-layout.mobile-show-list .matrix-pane { display: none; }" in mobile_block
