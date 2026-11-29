@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.22.1] - 2026-11-29
+
+### Fixed
+
+- Extend IR asset 2-hop harvesting to resolve direct PDFs from official same-apex announcement wrapper pages (e.g. `/announcements/<slug>`) and pre-cache financial/report/presentation IR assets.
+- Widen `filings_library` worker and `/internal/ir-assets/{id}/download` fallback from HTTP `403` to `403`/`429` and TLS/connection errors (`ConnectError`/`SSLError`).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v0.22.0`; no schema or configuration changes.
+
 ## [0.22.0] - 2026-11-29
 
 ### Fixed
