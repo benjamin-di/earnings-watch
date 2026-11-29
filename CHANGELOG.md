@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.21.0] - 2026-11-29
+
+### Added
+- Pure-HTTP allowlisted webcast audio resolvers for `edge.media-server.com` and `events.q4inc.com` (`filings_library.webcast`), with strict `https,tls,tcp,crypto` `ffmpeg` streaming normalization and CAPTCHA/Altcha refusal.
+- Parakeet busy exit code `75` (`EX_TEMPFAIL`) handling in `filings_library.transcribe` and `worker.py` so busy responses re-queue without burning job retry attempts.
+- Optional MSO ghost table and `BRIEFS_FOOTER` slot in email renderer.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.20.0.
+
 ## [0.20.0] - 2026-11-29
 
 ### Added
