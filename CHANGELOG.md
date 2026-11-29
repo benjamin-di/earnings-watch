@@ -7,12 +7,16 @@
 - Unify virtual `#pN` chunking and pagination cursors (`next_locator`, `prev_locator`, `next_char_offset`, `total_sections`, `remaining_chars`) across `filings_read` and the Web UI.
 - Upgrade `earnings_company_brief` with pillar-grouped `latest_by_family` documents, cleaned `display_form_type`, `viewer_url`, and a standardized XBRL annual `financials` snapshot.
 - Upgrade `filings_facts` (`periods`, `forms`, per-concept `limit_per_company`) and `filings_search` (`form_families`, `language`, ticker resolution, transcript/financial_statements weights, enriched citations).
+- Unify the Earnings Watch and embedded Filings WebUI under one server-templated top bar (`Upcoming`, `Filings`, `Watchlist`, `Calendar`) and link company names on Upcoming and Watchlist directly to `/filings?company=<key>`.
+- Add optional `exclude_family` query filtering on `GET /api/documents`, a cross-company `Latest` feed at `/filings` (excluding webcasts), dynamic per-company form-family pills with counts covering all 14 families, and an in-company `Financials (XBRL)` tab.
+- Upgrade the contextual Document Viewer (`/d/<doc_id>`) with a sticky breadcrumb and inline filing switcher, PDF-first default view, lazy collapsible YoY Redline / XBRL Audit inspector drawer (accessible below 1080px), cross-section search-hit stepper, and previous/next section controls.
 
 ### Fixed
 - Recover missing TLS intermediate CA certificates via SSRF-safe RFC 5280 AIA `CA Issuers` chasing in `filings_library` downloads (`tls_aia.py`) when an origin serves an incomplete chain, while keeping full system-root and hostname verification enabled.
 - Fix `latest_filing_date` returning `"undated"` when dated filings exist (`service.status`).
 - Fix ESEF revision parser regex to accept both hyphen and slash delimiters and add idempotent startup migrations for legacy HKEX HTML `form_type`, mislabeled ESEF language, and duplicate ESEF revision supersession chaining.
 - Add missing form families (`presentation`, `transcript`, `databook`, `webcast`, `circular`, `offering`) to Web UI filters, fix `.pptx`/`.xlsx` raw viewer downloads, fix `_api_company_facts` `limit=200` accession lookup truncation, and add 24h TTL skipping redundant SEC `companyfacts` re-downloads.
+- Remove the dead-end top-level `Reader` and `XBRL Compare` tabs, fix the `/d/<doc_id>` `SPA_BASE` routing collision via server-templated `data-spa-base`, skip untitled SEC cover-page sections on open, open webcast rows externally instead of entering the Reader, render `####`–`######` headings, ordered lists, and validated HTTPS links in Markdown while stripping `<!-- page: N -->` comments and duplicate leading headings, and show explicit out-of-scope company notices.
 
 ### Upgrade
 - Action required: none.
