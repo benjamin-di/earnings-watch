@@ -515,7 +515,9 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
             assert "<title>Companies · Earnings Watch</title>" in body
             assert ">Calendar</a>" in body
             assert ">Companies</a>" in body
-            assert ">Portfolio</a>" in body
+            assert 'class="suite-manage"' in body
+            assert "<span>Manage</span></a>" in body
+            assert ">Portfolio</a>" not in body
             assert 'href="/?view=calendar"' not in body
             assert 'data-view="reader"' not in body
             assert ">Reader<" not in body
@@ -547,7 +549,9 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
         assert 'href="/?view=calendar"' not in up_html
         assert ">Calendar</a>" in up_html
         assert ">Companies</a>" in up_html
-        assert ">Portfolio</a>" in up_html
+        assert 'class="suite-manage"' in up_html
+        assert "<span>Manage</span></a>" in up_html
+        assert ">Portfolio</a>" not in up_html
         assert 'popovertarget="calendar-sync-popover"' in up_html
         assert 'id="calendar-sync-popover" popover' in up_html
         assert '<details class="calendar-reset-details">' in up_html
@@ -557,12 +561,16 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
         assert legacy_cal.status_code == 200
         assert 'id="calendar-link"' in legacy_cal.text
 
-        # 4. SSR Portfolio tab: cross-link for registered source_key, plain span for queued company
+        # 4. SSR Manage (Tracked companies) tab: cross-link for registered source_key, plain span for queued company
         watchlist = await client.get("/?view=companies")
         assert watchlist.status_code == 200
         assert watchlist.headers["content-security-policy"] == HUB_CSP
         wl_html = watchlist.text
-        assert "<h1>Holdings &amp; Watchlist</h1>" in wl_html
+        assert "<h1>Tracked companies</h1>" in wl_html
+        assert 'class="suite-manage" href="/?view=companies" aria-current="page"' in wl_html
+        assert 'popovertarget="request-company-popover">+ Add company</button>' in wl_html
+        assert 'id="req-ticker" name="ticker" list="companies"' in wl_html
+        assert 'data-company-filter="all"' in wl_html
         assert '<a class="company-name-link" href="/filings?company=acme">Acme Corp</a>' in wl_html
         assert '<span class="company-name">QUEUEDCO</span>' in wl_html
         assert "/filings?company=QUEUEDCO" not in wl_html

@@ -128,6 +128,19 @@ class WebShellConfig:
     spa_base: str = "/filings"
     page_title: str = "Filings · Earnings Watch"
     nav_links: tuple[tuple[str, str, bool], ...] = ()
+    utility_links: tuple[tuple[str, str], ...] = ()
+
+
+_SLIDERS_ICON = (
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
+    'stroke-linecap="round" aria-hidden="true">'
+    '<line x1="2" y1="4" x2="14" y2="4"/>'
+    '<circle cx="5.5" cy="4" r="1.75" fill="currentColor"/>'
+    '<line x1="2" y1="8" x2="14" y2="8"/>'
+    '<circle cx="10.5" cy="8" r="1.75" fill="currentColor"/>'
+    '<line x1="2" y1="12" x2="14" y2="12"/>'
+    '<circle cx="6.5" cy="12" r="1.75" fill="currentColor"/></svg>'
+)
 
 
 def _render_spa_shell(
@@ -177,11 +190,20 @@ def _render_spa_shell(
             for href, label, is_active in shell_config.nav_links
         )
         nav_html = f'<nav class="nav-tabs" aria-label="Page sections">{nav_anchors}</nav>'
+        utility_html = "".join(
+            f'<a class="suite-manage" href="{html.escape(href, quote=True)}" '
+            f'aria-label="{html.escape(label, quote=True)}">'
+            f"{_SLIDERS_ICON}<span>{html.escape(label, quote=True)}</span></a>"
+            for href, label in shell_config.utility_links
+        )
+    if shell_config is None:
+        utility_html = ""
     return (
         template.replace("{{SPA_BASE}}", html.escape(spa_base, quote=True))
         .replace("{{PAGE_TITLE}}", html.escape(page_title, quote=True))
         .replace("{{BRAND_HTML}}", brand_html)
         .replace("{{NAV_HTML}}", nav_html)
+        .replace("{{UTILITY_HTML}}", utility_html)
     )
 
 

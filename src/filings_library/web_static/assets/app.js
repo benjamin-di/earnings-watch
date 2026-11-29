@@ -990,7 +990,13 @@ function renderCompaniesView() {
       <aside class="company-list-pane">
         <div class="pane-search">
           <input id="company-filter-input" type="search" placeholder="Filter ${state.companies.length} companies…" value="${esc(filterVal)}" />
-          <div class="pane-search-meta"><span>Companies</span><span class="badge badge-green" id="coverage-badge">${esc(coverage.label)}</span></div>
+          <div class="pane-search-meta">
+            <span>Companies</span>
+            <div class="pane-search-meta-right">
+              <span class="badge badge-green" id="coverage-badge">${esc(coverage.label)}</span>
+              ${state.me?.embedded ? `<a class="rail-manage-link" href="/?view=companies">Manage</a>` : ""}
+            </div>
+          </div>
           ${scopeFilterHtml}
         </div>
         <div class="company-list">

@@ -88,7 +88,7 @@ async def test_page_two_people_admission_and_feed_rotation(seeded):
             assert redir.headers["location"] == expected
             assert redir.headers["cache-control"] == "no-store"
         assert all(
-            label in page.text for label in ("Calendar", "Portfolio", "Digests &amp; alerts")
+            label in page.text for label in ("Calendar", "Manage", "Digests &amp; alerts")
         )
         assert 'href="/?view=calendar"' not in page.text
         assert 'popovertarget="calendar-sync-popover"' in page.text
@@ -547,19 +547,20 @@ async def test_hub_ui_deduplication_mark_seen_json_revisions_and_static_assets(s
         third = await client.get("/?view=upcoming")
         assert 'data-badge="changed"' not in third.text
 
-        # 3. Portfolio tab merges overlapping Holding + Watchlist into a single company-row
-        # with formatted next-event summary (not raw slug) and Alerts: On/Off toggle.
+        # 3. Manage (Tracked companies) tab merges overlapping Holding + Watchlist into a single
+        # compact company-row with formatted next-event summary and Alerts: On/Off toggle.
         companies = await client.get("/?view=companies")
         assert companies.status_code == 200
-        assert "<h1>Holdings &amp; Watchlist</h1>" in companies.text
+        assert "<h1>Tracked companies</h1>" in companies.text
         assert companies.text.count('class="company-row"') == 1
-        assert "· 2027 Dividend</p>" in companies.text
+        assert "· 2027 Dividend</div>" in companies.text
         assert "2027-dividend" not in companies.text
         assert "Alerts: On" in companies.text
         assert "Calendar: On" not in companies.text
         assert "data-ir-assets" not in companies.text
         assert 'id="company-search"' in companies.text
         assert 'id="company-filter"' in companies.text
+        assert 'data-company-filter="all"' in companies.text
 
         # 4. Consecutive JSON mutations return incremented revision so rapid toggles never 409.
         r1 = await client.post(

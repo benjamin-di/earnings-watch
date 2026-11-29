@@ -930,9 +930,13 @@ def create_app(
         )
         allow_import = directory is None or show_holdings
         import_button = (
-            '<button type="button" class="button" popovertarget="import-csv-popover">Import CSV</button>'
+            '<button type="button" class="button secondary btn-sm" popovertarget="import-csv-popover">Import CSV</button>'
             if allow_import
             else ""
+        )
+        header_action = (
+            '<button type="button" class="button primary btn-sm" popovertarget="request-company-popover">+ Add company</button>'
+            + import_button
         )
         import_popover = (
             '<div id="import-csv-popover" popover>'
@@ -953,41 +957,30 @@ def create_app(
         )
         request_company_popover = (
             '<div id="request-company-popover" popover>'
-            "<h2>Track a new company</h2>"
-            '<p class="muted small">Enter any stock ticker or ISIN to start tracking a company not yet in the catalogue. Automatic discovery will find its official investor-relations calendar.</p>'
+            "<h2>Add company</h2>"
+            '<p class="muted small">Enter any ticker, name, or ISIN. Companies not yet in the catalogue are queued for automatic IR calendar discovery.</p>'
             '<form class="stack" method="post" action="/connections/watch" data-async="reload">'
             + form_fields(profile, view="companies")
-            + '<div class="field"><label for="req-ticker">Ticker or ISIN</label>'
-            '<input id="req-ticker" name="ticker" required maxlength="100" autocomplete="off" placeholder="e.g. NVDA, 7203.T, or US67066G1040"></div>'
+            + '<div class="field"><label for="req-ticker">Company ticker, name, or ISIN</label>'
+            '<input id="req-ticker" name="ticker" list="companies" required maxlength="100" autocomplete="off" placeholder="e.g. NVDA, 7203.T, or US67066G1040">'
+            f'<datalist id="companies">{options}</datalist></div>'
             '<div class="field"><label for="req-exchange">Exchange or MIC (optional)</label>'
             '<input id="req-exchange" name="exchange" maxlength="12" autocomplete="off" placeholder="e.g. XNAS, NYSE, XHKG"></div>'
+            '<details class="add-hints-details">'
+            "<summary>Optional discovery hints for unlisted companies</summary>"
+            '<div class="stack add-hints-body">'
             '<div class="field"><label for="req-name">Company name (optional)</label>'
             '<input id="req-name" name="name" maxlength="120" autocomplete="off" placeholder="e.g. NVIDIA Corporation"></div>'
             '<div class="field"><label for="req-ir-url">Official IR URL hint (optional)</label>'
             '<input id="req-ir-url" name="ir_url" type="url" maxlength="500" autocomplete="off" placeholder="https://investor.example.com/events"></div>'
+            "</div></details>"
             '<div class="form-error" role="alert"></div>'
             '<div class="actions-row">'
-            + button("Queue company for tracking", cls="button primary")
+            + button("Add company", cls="button primary")
             + '<button type="button" class="button" popovertarget="request-company-popover" popovertargetaction="hide">Cancel</button>'
             "</div></form></div>"
         )
-        quick_add = (
-            '<section class="panel" aria-label="Add company">'
-            '<form class="toolbar" method="post" action="/connections/watch" data-async="reload">'
-            + form_fields(profile, view="companies")
-            + '<div class="field"><label for="watch-ticker">Company ticker, name, or ISIN</label>'
-            '<input id="watch-ticker" name="ticker" list="companies" required maxlength="100" autocomplete="off" placeholder="e.g. NVDA, 7203.T, or company name">'
-            f'<datalist id="companies">{options}</datalist></div>'
-            '<div class="field field-narrow"><label for="watch-exchange">Exchange (optional)</label>'
-            '<input id="watch-exchange" name="exchange" maxlength="12" autocomplete="off" placeholder="e.g. XNAS, NYSE"></div>'
-            + button("Add to watchlist", cls="button primary")
-            + '<button type="button" class="button" popovertarget="request-company-popover">Request new company</button>'
-            + import_button
-            + '<div class="form-error" role="alert"></div>'
-            "</form>"
-            '<p class="help">Not tracked yet? Type any ticker (e.g. <code>NVDA</code>, <code>7203.T</code>, <code>NASDAQ:NVDA</code>) or ISIN above, or use <strong>Request new company</strong> to include a company name or official IR URL.</p>'
-            "</section>" + request_company_popover + import_popover
-        )
+        popovers_html = request_company_popover + import_popover
 
         merged_rows = _merge_companies(follows, show_holdings=show_holdings)
         holding_count = sum(1 for r in merged_rows if r["is_holding"])
@@ -1006,19 +999,13 @@ def create_app(
             sync_note = f" (synced {sync_dates[-1]})" if sync_dates else ""
             summary_bits.append(f"{holding_count} portfolio holdings{sync_note}")
         summary_bits.append(f"{watchlist_count} watchlist")
-        summary_line = " · ".join(summary_bits)
-
-        filter_opts = ['<option value="all">All companies</option>']
-        if show_holdings:
-            filter_opts.append('<option value="holding">Portfolio holdings</option>')
-        muted_filter_label = "Muted (calendar or news)" if news_enabled else "Muted"
-        filter_opts.extend(
-            [
-                '<option value="watchlist">Watchlist</option>',
-                f'<option value="muted">{muted_filter_label}</option>',
-            ]
+        summary_line = (
+            " · ".join(summary_bits)
+            if merged_rows
+            else "Manage your tracked companies and calendar alerts."
         )
 
+        muted_count = 0
         row_items: list[str] = []
         for item in merged_rows:
             ticker = item["ticker"]
@@ -1072,6 +1059,8 @@ def create_app(
                     + f'<button type="submit" class="{news_cls}" data-async-btn="toggle">{html.escape(news_label)}</button>'
                     + "</form>"
                 )
+            if is_cal_muted or is_news_muted:
+                muted_count += 1
 
             remove_form = ""
             if item["is_watchlist"]:
@@ -1085,9 +1074,7 @@ def create_app(
                 )
 
             badges: list[str] = []
-            if item["is_holding"]:
-                badges.append('<span class="pill">Holding</span>')
-            if item["is_watchlist"]:
+            if item["is_watchlist"] and show_holdings:
                 badges.append('<span class="pill" data-badge="watchlist">Watchlist</span>')
             if item["state"] == "queued":
                 badges.append('<span class="badge warn">Discovering…</span>')
@@ -1103,23 +1090,29 @@ def create_app(
                     )
                     or ev["period"]
                 )
-                sub_text = f"Next: {ev['when']} · {ev_summary}"
+                sub_text = f"{ev['when']} · {ev_summary}"
+                sub_cls = "company-next"
             elif item["state"] == "queued" and item["reason"]:
                 sub_text = item["reason"]
+                sub_cls = "company-next muted"
             elif item["state"] == "queued":
-                sub_text = "Queued for official IR calendar discovery"
+                sub_text = "Queued for IR calendar discovery"
+                sub_cls = "company-next muted"
             elif info_item and info_item.get("kind") == "newly_listed":
                 badges.append('<span class="badge">Newly listed</span>')
                 ipo_raw = str(info_item.get("ipo_date") or "")
                 try:
                     ipo_label = datetime.fromisoformat(ipo_raw[:10]).strftime("%b %Y")
-                    sub_text = f"Newly listed (IPO {ipo_label}) · awaiting first earnings"
+                    sub_text = f"IPO {ipo_label} · awaiting first earnings"
                 except ValueError:
                     sub_text = "Newly listed · awaiting first earnings"
+                sub_cls = "company-next muted"
             elif info_item and info_item.get("kind") == "awaiting_first_event":
                 sub_text = "Awaiting first scheduled event"
+                sub_cls = "company-next muted"
             else:
-                sub_text = "No upcoming events in the next 90 days"
+                sub_text = "No events in next 90 days"
+                sub_cls = "company-next muted"
 
             ticker_mic = f"{ticker} · {exchange}" if exchange else ticker
             search_blob = f"{name} {ticker} {exchange}".strip()
@@ -1150,36 +1143,54 @@ def create_app(
                 f"{company_name_html}"
                 f'<span class="company-ticker">{html.escape(ticker_mic)}</span>'
                 f"{''.join(badges)}"
-                "</div>"
-                f'<p class="company-sub">{html.escape(sub_text)}</p>'
-                "</div>"
+                "</div></div>"
+                f'<div class="{sub_cls}">{html.escape(sub_text)}</div>'
                 f'<div class="company-controls">{cal_form}{news_form}{remove_form}</div>'
                 "</div>"
             )
 
+        filter_pills_defs: list[tuple[str, str, int]] = [("all", "All", len(merged_rows))]
+        if show_holdings:
+            filter_pills_defs.append(("holding", "Holdings", holding_count))
+        filter_pills_defs.append(("watchlist", "Watchlist", watchlist_count))
+        filter_pills_defs.append(("muted", "Muted", muted_count))
+        filter_pills_html = "".join(
+            f'<button type="button" class="filter-pill" data-company-filter="{key}"'
+            + (' aria-current="true"' if key == "all" else "")
+            + f'>{html.escape(label)} (<span data-filter-count="{key}">{count}</span>)</button>'
+            for key, label, count in filter_pills_defs
+        )
+
         if row_items:
             list_block = (
-                '<div class="toolbar-inline">'
+                '<div class="companies-toolbar">'
+                f'<div id="company-filter" class="filter-pills" role="group" aria-label="Filter companies">{filter_pills_html}</div>'
+                '<div class="companies-search-wrap">'
                 '<label class="sr-only" for="company-search">Search companies</label>'
-                '<input id="company-search" type="search" placeholder="Search by company, ticker, or exchange…" autocomplete="off">'
-                '<label class="sr-only" for="company-filter">Filter companies</label>'
-                f'<select id="company-filter">{"".join(filter_opts)}</select>'
+                '<input id="company-search" type="search" placeholder="Filter by company, ticker, or MIC…" autocomplete="off">'
                 f'<span id="company-count" class="muted small">{len(row_items)} companies</span>'
+                "</div></div>"
+                '<div class="company-list">'
+                '<div class="company-table-head" aria-hidden="true">'
+                "<span>Company</span><span>Next event</span><span>Alerts</span>"
                 "</div>"
-                f'<div class="company-list">{"".join(row_items)}</div>'
+                f'{"".join(row_items)}</div>'
                 '<p id="company-no-match" class="empty" hidden>No companies match your filter.</p>'
             )
         else:
-            list_block = '<section class="empty"><p>No companies tracked yet. Add a ticker or company name above to get started.</p></section>'
+            list_block = (
+                '<section class="empty">'
+                "<p>No companies tracked yet. Use <strong>+ Add company</strong> above to get started.</p>"
+                "</section>"
+            )
 
-        return (
-            quick_add
+        body_html = (
+            popovers_html
             + '<section aria-label="Tracked companies">'
-            + '<div class="panel-head"><h2>Tracked companies</h2>'
-            + f'<span class="muted small">{html.escape(summary_line)}</span></div>'
             + list_block
             + "</section>"
         )
+        return body_html, summary_line, header_action
 
     def _render_digests_tab(profile, info: dict, *, show_holdings: bool, news_enabled: bool) -> str:
         prefs = profile["settings"]
@@ -1489,8 +1500,8 @@ def create_app(
             titles = {
                 "upcoming": ("Calendar", "Dates and documents for the companies you follow."),
                 "companies": (
-                    "Holdings & Watchlist",
-                    "Manage your holdings, watchlist, and alert toggles.",
+                    "Tracked companies",
+                    "Manage your tracked companies and calendar alerts.",
                 ),
                 "digests": (
                     "Digests & alerts",
@@ -1527,7 +1538,7 @@ def create_app(
                     is_windows=is_windows,
                 )
             elif view == "companies":
-                tab_body = _render_companies_tab(
+                tab_body, page_intro, header_action = _render_companies_tab(
                     service,
                     profile,
                     follows,
@@ -2591,9 +2602,9 @@ def create_app(
             nav_links=(
                 ("/?view=upcoming", "Calendar", False),
                 ("/filings", "Companies", True),
-                ("/?view=companies", "Portfolio", False),
                 *((("/?view=digests", "Digests & alerts", False),) if settings.digests_tab else ()),
             ),
+            utility_links=(("/?view=companies", "Manage"),),
         )
         routes += [
             Route("/api/companies", api_unified_companies, methods=["GET"]),

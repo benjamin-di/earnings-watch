@@ -33,6 +33,16 @@ _GRID_ICON = (
     '<rect x="6" y="11" width="4" height="4" rx="1.2"/>'
     '<rect x="11" y="11" width="4" height="4" rx="1.2"/></svg>'
 )
+_SLIDERS_ICON = (
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
+    'stroke-linecap="round" aria-hidden="true">'
+    '<line x1="2" y1="4" x2="14" y2="4"/>'
+    '<circle cx="5.5" cy="4" r="1.75" fill="currentColor"/>'
+    '<line x1="2" y1="8" x2="14" y2="8"/>'
+    '<circle cx="10.5" cy="8" r="1.75" fill="currentColor"/>'
+    '<line x1="2" y1="12" x2="14" y2="12"/>'
+    '<circle cx="6.5" cy="12" r="1.75" fill="currentColor"/></svg>'
+)
 _MARK_HUES = 9
 
 
@@ -59,6 +69,7 @@ def _suite_bar(
     suite: Suite | None,
     nav_html: str = "",
     show_search: bool = False,
+    manage_active: bool = False,
 ) -> str:
     current = next((link for link in suite.links if link.current), None) if suite else None
     label = current.label if current else "Earnings Watch"
@@ -85,6 +96,12 @@ def _suite_bar(
         )
 
     parts.append('<div class="suite-right">')
+    if show_nav:
+        manage_curr = ' aria-current="page"' if manage_active else ""
+        parts.append(
+            f'<a class="suite-manage" href="/?view=companies"{manage_curr} aria-label="Manage">'
+            f"{_SLIDERS_ICON}<span>Manage</span></a>"
+        )
     if show_nav and suite is not None:
         others = [link for link in suite.links if not link.current]
         if others:
@@ -233,7 +250,6 @@ def hub_page(
     nav_items: list[tuple[str, str, bool]] = [
         ("/?view=upcoming", "Calendar", active_view == "upcoming"),
         *(("/filings", "Companies", False) for _ in (1,) if show_filings_tab),
-        ("/?view=companies", "Portfolio", active_view == "companies"),
         *(
             ("/?view=digests", "Digests & alerts", active_view == "digests")
             for _ in (1,)
@@ -272,7 +288,7 @@ def hub_page(
         f'<script src="/connections/assets/app.js?v={asset_v}" defer></script>'
         "</head><body>"
         '<a class="skip" href="#main">Skip to content</a>'
-        f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite, nav_html=nav_html, show_search=show_filings_tab)}"
+        f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite, nav_html=nav_html, show_search=show_filings_tab, manage_active=(active_view == 'companies'))}"
         '<div class="app-shell">'
         '<main id="main" tabindex="-1">'
         f"{page_top_html}"

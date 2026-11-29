@@ -68,23 +68,33 @@
     }
   });
 
-  // 2. Instant client-side search & filter on Companies tab.
+  // 2. Instant client-side search & filter on Manage (Tracked companies) tab.
   const searchInput = document.getElementById("company-search");
-  const filterSelect = document.getElementById("company-filter");
+  const filterGroup = document.getElementById("company-filter");
+  const filterPills = filterGroup
+    ? Array.from(filterGroup.querySelectorAll("[data-company-filter]"))
+    : [];
   const countLabel = document.getElementById("company-count");
   const noMatch = document.getElementById("company-no-match");
   const companyRows = Array.from(document.querySelectorAll(".company-row"));
+  let activeCompanyFilter = "all";
 
   function applyCompanyFilter() {
     const query = (searchInput?.value || "").trim().toLowerCase();
-    const filter = filterSelect?.value || "all";
+    const filter = activeCompanyFilter;
     let visible = 0;
+    let holdingTotal = 0;
+    let watchlistTotal = 0;
+    let mutedTotal = 0;
     for (const row of companyRows) {
       const haystack = (row.dataset.search || "").toLowerCase();
       const isHolding = row.dataset.holding === "true";
       const isWatchlist = row.dataset.watchlist === "true";
       const isMuted =
         row.dataset.mutedCal === "true" || row.dataset.mutedNews === "true";
+      if (isHolding) holdingTotal += 1;
+      if (isWatchlist) watchlistTotal += 1;
+      if (isMuted) mutedTotal += 1;
       let matchesFilter = true;
       if (filter === "holding") matchesFilter = isHolding;
       else if (filter === "watchlist") matchesFilter = isWatchlist;
@@ -92,6 +102,18 @@
       const show = matchesFilter && (!query || haystack.includes(query));
       row.hidden = !show;
       if (show) visible += 1;
+    }
+    if (filterGroup) {
+      const totals = {
+        all: companyRows.length,
+        holding: holdingTotal,
+        watchlist: watchlistTotal,
+        muted: mutedTotal,
+      };
+      for (const span of filterGroup.querySelectorAll("[data-filter-count]")) {
+        const key = span.dataset.filterCount;
+        if (key && totals[key] !== undefined) span.textContent = String(totals[key]);
+      }
     }
     if (countLabel) {
       countLabel.textContent =
@@ -103,7 +125,16 @@
   }
 
   searchInput?.addEventListener("input", applyCompanyFilter);
-  filterSelect?.addEventListener("change", applyCompanyFilter);
+  for (const pill of filterPills) {
+    pill.addEventListener("click", () => {
+      activeCompanyFilter = pill.dataset.companyFilter || "all";
+      for (const other of filterPills) {
+        if (other === pill) other.setAttribute("aria-current", "true");
+        else other.removeAttribute("aria-current");
+      }
+      applyCompanyFilter();
+    });
+  }
 
   // 3. Progressive-enhancement async mutations serialized through a single-flight queue
   // so rapid consecutive clicks always read the latest synced revision.

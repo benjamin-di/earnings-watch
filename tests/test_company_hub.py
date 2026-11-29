@@ -503,7 +503,8 @@ async def test_ui_csp_zero_app_scripts_news_hiding_and_zero_holdings_leak(seeded
         companies_without_datalist = re.sub(
             r'<datalist id="companies">.*?</datalist>', "", companies, flags=re.S
         )
-        assert "Portfolio holdings" not in companies_without_datalist
+        assert "portfolio holdings" not in companies_without_datalist.lower()
+        assert 'data-company-filter="holding"' not in companies_without_datalist
         assert "ALPHA" not in companies_without_datalist
         assert "BETA" in companies_without_datalist
         assert 'popovertarget="import-csv-popover"' not in companies
@@ -539,7 +540,8 @@ async def test_ui_csp_zero_app_scripts_news_hiding_and_zero_holdings_leak(seeded
         ) as client,
     ):
         companies_on = (await client.get("/?view=companies")).text
-        assert "Portfolio holdings" in companies_on
+        assert "portfolio holdings" in companies_on.lower()
+        assert 'data-company-filter="holding"' in companies_on
         assert "ALPHA" in companies_on
         assert 'popovertarget="import-csv-popover"' in companies_on
         assert 'id="import-csv-popover" popover' in companies_on
