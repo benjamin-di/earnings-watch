@@ -248,8 +248,8 @@ def hub_page(
     asset_v = html.escape(f"{BUILD.version}-{BUILD.short_revision}", quote=True)
     effective_suite = suite if show_nav else None
     nav_items: list[tuple[str, str, bool]] = [
-        ("/?view=upcoming", "Calendar", active_view == "upcoming"),
         *(("/filings", "Companies", False) for _ in (1,) if show_filings_tab),
+        ("/?view=upcoming", "Calendar", active_view == "upcoming"),
         *(
             ("/?view=digests", "Digests & alerts", active_view == "digests")
             for _ in (1,)

@@ -513,8 +513,9 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
             assert 'data-spa-base="/filings"' in body
             assert "Earnings Watch" in body
             assert "<title>Companies · Earnings Watch</title>" in body
-            assert ">Calendar</a>" in body
             assert ">Companies</a>" in body
+            assert ">Calendar</a>" in body
+            assert body.index('href="/filings"') < body.index('href="/?view=upcoming"')
             assert 'class="suite-manage"' in body
             assert "<span>Manage</span></a>" in body
             assert ">Portfolio</a>" not in body
@@ -534,7 +535,13 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
         assert me.json()["spa_base"] == "/filings"
         assert me.json()["embedded"] is True
 
-        # 3. SSR Calendar tab: 3-tab nav order, Subscribe (.ics) popover, cross-link, and HUB_CSP
+        # 3. Bare / redirects to /filings (Companies) when filings is enabled
+        root_resp = await client.get("/", follow_redirects=False)
+        assert root_resp.status_code == 303
+        assert root_resp.headers["location"] == "/filings"
+        assert root_resp.headers["cache-control"] == "no-store"
+
+        # 3b. SSR Calendar tab: Companies-first nav order, Subscribe (.ics) popover, cross-link, and HUB_CSP
         upcoming = await client.get("/?view=upcoming")
         assert upcoming.status_code == 200
         assert upcoming.headers["content-security-policy"] == HUB_CSP
@@ -542,8 +549,8 @@ async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
         assert 'href="/filings?company=acme"' in up_html
         assert 'class="event-company-link"' in up_html
         assert (
-            up_html.index('href="/?view=upcoming"')
-            < up_html.index('href="/filings"')
+            up_html.index('href="/filings"')
+            < up_html.index('href="/?view=upcoming"')
             < up_html.index('href="/?view=companies"')
         )
         assert 'href="/?view=calendar"' not in up_html

@@ -1465,6 +1465,12 @@ def create_app(
                     if auth
                     else Response("Browser sign-in is not configured.", 503)
                 )
+            filings_enabled = bool(native._filings_service is not None)
+            if filings_enabled and not any(
+                k in request.query_params for k in ("view", "filter", "scope", "type", "display")
+            ):
+                return RedirectResponse("/filings", 303, headers={"Cache-Control": "no-store"})
+
             profile = accounts.profile(settings.db, person)
             page_seq = Catalogue(settings.db).status()["sequence"]
             seen = profile.get("seen_seq") or 0
@@ -1515,7 +1521,6 @@ def create_app(
             }
             page_title, page_intro = titles[view]
 
-            filings_enabled = bool(native._filings_service is not None)
             is_windows = _is_windows_client(request.headers)
             header_action = ""
             if view == "upcoming":
@@ -2597,8 +2602,8 @@ def create_app(
             spa_base="/filings",
             page_title="Companies · Earnings Watch",
             nav_links=(
-                ("/?view=upcoming", "Calendar", False),
                 ("/filings", "Companies", True),
+                ("/?view=upcoming", "Calendar", False),
                 *((("/?view=digests", "Digests & alerts", False),) if settings.digests_tab else ()),
             ),
             utility_links=(("/?view=companies", "Manage"),),
