@@ -47,7 +47,8 @@ RUN test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
     /app/.venv/bin/python -I /tmp/check-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION"
 FROM base AS filings
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr qpdf ffmpeg openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 1001 --create-home --shell /usr/sbin/nologin appuser && \
+    apt-get update && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr qpdf ffmpeg openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=filings-deps /app/.venv /app/.venv
 COPY scripts/check-build-identity.py /usr/local/bin/check-build-identity.py
 ENV FILINGS_DATA_DIR=/data

@@ -6,6 +6,9 @@
 - Split `prepared_remarks` from full `transcript` in `ir_harvest.py` and `filings_library` so Prepared Remarks PDFs never suppress full-call Q&A ASR transcription.
 - Broaden 2-hop official event-detail URL matching to include `/detail/` paths (e.g. IR calendar detail pages) and add `harvest-ir --backfill-events` for bounded historical event-detail backfills.
 
+### Fixed
+- Add UID `1001` (`appuser`) to the `filings` Docker image stage so OpenSSH remote Parakeet transcription succeeds when containers run as `1001:1001`.
+
 ### Upgrade
 - Action required: none.
 - Rollback: compatible with 0.19.1.
