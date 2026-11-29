@@ -702,7 +702,12 @@ def test_v2_metadata_cleanup_one_shot_idempotent_and_schema_version_preserved(
         assert reopened.get_document("wc-future").filing_date == "undated"  # type: ignore[union-attr]
         assert reopened.get_document("sec-bare-10k").title == "10-K (2025-12-31)"  # type: ignore[union-attr]
         assert reopened.get_document("asr-transcript-dup").supersedes_document_id == "wc-stub-dup"  # type: ignore[union-attr]
-        listed_ids = [d.document_id for d in reopened.list_documents({"acme"}, source_key="acme")]
+        listed_ids = [
+            d.document_id
+            for d in reopened.list_documents(
+                {"acme"}, source_key="acme", exclude_superseded_webcasts=True
+            )
+        ]
         assert "asr-transcript-dup" in listed_ids
         assert "wc-stub-dup" not in listed_ids
 

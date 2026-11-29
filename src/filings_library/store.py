@@ -822,6 +822,7 @@ class FilingsStore:
         source_key: str | None = None,
         form_family: FormFamily | str | None = None,
         exclude_family: FormFamily | str | None = None,
+        exclude_superseded_webcasts: bool = False,
         since: str | None = None,
         limit: int = 100,
     ) -> list[DocumentRecord]:
@@ -833,14 +834,13 @@ class FilingsStore:
                 return []
             allowed = [source_key]
 
-        clauses = [
-            f"source_key IN ({','.join('?' for _ in allowed)})",
-            (
+        clauses = [f"source_key IN ({','.join('?' for _ in allowed)})"]
+        if exclude_superseded_webcasts:
+            clauses.append(
                 "NOT (form_family = 'webcast' AND EXISTS ("
                 "SELECT 1 FROM documents d2 WHERE d2.supersedes_document_id = documents.document_id"
                 "))"
-            ),
-        ]
+            )
         params: list[Any] = list(allowed)
         if form_family is not None:
             clauses.append("form_family = ?")

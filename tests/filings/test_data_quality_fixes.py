@@ -937,7 +937,10 @@ async def test_worker_asr_adopts_resolved_title_over_generic_and_supersedes_webc
     assert asr_doc.supersedes_document_id == "stub-webcast-1"
 
     # list_documents excludes superseded webcast stubs automatically.
-    listed_ids = [d.document_id for d in store.list_documents({"acme"}, source_key="acme")]
+    listed_ids = [
+        d.document_id
+        for d in store.list_documents({"acme"}, source_key="acme", exclude_superseded_webcasts=True)
+    ]
     assert asr_doc.document_id in listed_ids
     assert "stub-webcast-1" not in listed_ids
     store.close()

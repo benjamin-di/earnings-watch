@@ -219,6 +219,7 @@ class FilingsService:
                 source_key=resolved_key,
                 form_family=form_family,
                 exclude_family=exclude_family,
+                exclude_superseded_webcasts=True,
                 since=since,
                 limit=bounded_limit,
             )

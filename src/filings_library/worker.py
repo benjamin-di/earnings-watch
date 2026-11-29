@@ -700,7 +700,7 @@ async def sync_once(
                         if _is_generic_title(cand.title) and not _is_generic_title(existing.title)
                         else cand.title
                     )
-                    if (
+                    if existing.form_type == ASR_FORM_TYPE or (
                         existing.converter_id == "webcast-bookmark"
                         and cand.form_type == "earnings_call_audio_replay"
                     ):
