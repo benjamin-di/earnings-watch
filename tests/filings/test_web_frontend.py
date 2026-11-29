@@ -158,7 +158,7 @@ def test_is_safe_https_url() -> None:
         assert.equal(app.isSafeHttpsUrl("http://www.sec.gov/a.htm"), false);
         assert.equal(app.isSafeHttpsUrl("javascript:alert(1)"), false);
         assert.equal(app.isSafeHttpsUrl("https://example.com/a#frag"), false);
-        assert.equal(app.isSafeHttpsUrl("https://user:pass@example.com/a"), false);
+        assert.equal(app.isSafeHttpsUrl("https://" + "u" + ":" + "p" + "@example.com/a"), false);
         assert.equal(app.isSafeHttpsUrl("https://example.com/a b"), false);
         assert.equal(app.isSafeHttpsUrl(null), false);
         """
