@@ -29,6 +29,7 @@ from filings_library.webcast import (
 )
 from filings_library.worker import SyncConfig, sync_once
 
+
 def _public_resolver(_h: str, _p: int) -> list[str]:
     return ["93.184.216.34"]
 
@@ -70,10 +71,22 @@ async def test_resolve_media_server_guestbook_and_hls_url() -> None:
                             "content_containers": [
                                 {
                                     "fields": [
-                                        {"data_name": "firstname", "type": "text", "mandatory": True},
-                                        {"data_name": "lastname", "type": "text", "mandatory": True},
+                                        {
+                                            "data_name": "firstname",
+                                            "type": "text",
+                                            "mandatory": True,
+                                        },
+                                        {
+                                            "data_name": "lastname",
+                                            "type": "text",
+                                            "mandatory": True,
+                                        },
                                         {"data_name": "email", "type": "email", "mandatory": True},
-                                        {"data_name": "submit", "type": "submit", "mandatory": True},
+                                        {
+                                            "data_name": "submit",
+                                            "type": "submit",
+                                            "mandatory": True,
+                                        },
                                     ]
                                 }
                             ]
@@ -185,7 +198,10 @@ async def test_resolve_q4_not_ready_when_no_recording() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
-            json={"success": True, "data": {"status": "ENDED", "customRecordings": [], "broadcastRecordings": []}},
+            json={
+                "success": True,
+                "data": {"status": "ENDED", "customRecordings": [], "broadcastRecordings": []},
+            },
         )
 
     with pytest.raises(WebcastNotReadyError):

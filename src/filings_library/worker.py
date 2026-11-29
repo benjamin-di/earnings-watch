@@ -203,7 +203,9 @@ async def _drain_audio_transcriptions(
     transcriber: Callable[[bytes, str], Awaitable[tuple[bytes, ExtractedDocument]]] | None,
 ) -> None:
     def _is_transcribable(url: str) -> bool:
-        return is_direct_audio_url(url) or (cfg.enable_webcast_asr and is_resolvable_webcast_url(url))
+        return is_direct_audio_url(url) or (
+            cfg.enable_webcast_asr and is_resolvable_webcast_url(url)
+        )
 
     store.retire_non_direct_audio_jobs(_is_transcribable)
     ssh_cfg = (
@@ -260,7 +262,9 @@ async def _drain_audio_transcriptions(
                     scratch_dir = (
                         scratch_root if scratch_root.exists() else Path(tempfile.gettempdir())
                     )
-                    with tempfile.TemporaryDirectory(prefix="filings-asr-", dir=scratch_dir) as tmpdir:
+                    with tempfile.TemporaryDirectory(
+                        prefix="filings-asr-", dir=scratch_dir
+                    ) as tmpdir:
                         tdir = Path(tmpdir)
                         raw_path = tdir / (_filename_from_url(source_url) or "audio.bin")
                         wav_path = tdir / "audio.wav"
@@ -302,7 +306,9 @@ async def _drain_audio_transcriptions(
                     scratch_dir = (
                         scratch_root if scratch_root.exists() else Path(tempfile.gettempdir())
                     )
-                    with tempfile.TemporaryDirectory(prefix="filings-asr-", dir=scratch_dir) as tmpdir:
+                    with tempfile.TemporaryDirectory(
+                        prefix="filings-asr-", dir=scratch_dir
+                    ) as tmpdir:
                         tdir = Path(tmpdir)
                         wav_path = tdir / "audio.wav"
                         out_json = tdir / "segments.json"

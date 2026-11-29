@@ -183,7 +183,9 @@ async def _resolve_media_server(
                     vp = field.get("value_parameters")
                     if isinstance(vp, list) and vp:
                         first = vp[0]
-                        val = str(first.get("value") if isinstance(first, dict) else first) or "Other"
+                        val = (
+                            str(first.get("value") if isinstance(first, dict) else first) or "Other"
+                        )
                     else:
                         val = "Other"
                 multipart_fields[f"user_data[{data_name}]"] = (None, val)
