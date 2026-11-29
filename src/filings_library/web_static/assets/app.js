@@ -1,20 +1,20 @@
 // Filings Library — Read-Only Institutional Research Workspace (zero external runtime deps).
 
 const FAMILY_LABELS = {
-  annual_report: "Annual",
-  quarterly_report: "Quarterly",
-  interim_report: "Interim",
-  results_release: "Results",
-  financial_statements: "Financials",
-  current_report: "Current",
-  proxy: "Proxy",
-  transcript: "Transcript",
-  presentation: "Presentation",
-  databook: "Databook",
-  webcast: "Webcast",
-  offering: "Offering",
-  circular: "Circular",
-  other: "Other",
+  "annual_report": "Annual",
+  "quarterly_report": "Quarterly",
+  "interim_report": "Interim",
+  "results_release": "Results",
+  "financial_statements": "Financials",
+  "current_report": "Current",
+  "proxy": "Proxy",
+  "transcript": "Transcript",
+  "presentation": "Presentation",
+  "databook": "Databook",
+  "webcast": "Webcast",
+  "offering": "Offering",
+  "circular": "Circular",
+  "other": "Other",
 };
 
 const FAMILY_ORDER = Object.keys(FAMILY_LABELS);
@@ -1261,8 +1261,8 @@ async function openDocument(documentId, { locator = "", query = "", replaceUrl =
   state.diffTargetId =
     detail.document.prev_document_id || detail.document.peer_documents?.[0]?.document_id || null;
 
-  const isPdf = (detail.document.source_mime || "").toLowerCase().includes("pdf");
-  state.readerMode = detail.document.has_raw_artifact && isPdf && !query ? "raw" : "structured";
+  const isPdfRaw = (detail.document.source_mime || "").toLowerCase().includes("pdf");
+  state.readerMode = detail.document.has_raw_artifact && isPdfRaw && !query ? "raw" : "structured";
 
   const chosenLoc = locator || chooseInitialSection(detail.outline || [], query);
   state.activeLocator = chosenLoc;
@@ -1390,7 +1390,7 @@ function renderReaderView() {
   const outline = state.docDetail.outline || [];
   const sec = state.sectionData;
   const mime = (doc.source_mime || "").toLowerCase();
-  const isPdf = mime.includes("pdf");
+  const isPdfRaw = mime.includes("pdf");
   const isHtmlRaw = mime.includes("html");
   const inlineHtmlDisallowed = state.me?.allow_inline_html === false;
   const rawUrl = `/api/documents/${encodeURIComponent(doc.document_id)}/raw`;
@@ -1427,7 +1427,7 @@ function renderReaderView() {
       : sec?.title || doc.title;
 
   let modeControlsHtml = "";
-  if (doc.has_raw_artifact && isPdf) {
+  if (doc.has_raw_artifact && isPdfRaw) {
     modeControlsHtml = `
       <div class="segmented" role="group" aria-label="Document view mode">
         <button type="button" class="seg-btn ${state.readerMode === "raw" ? "active" : ""}" data-mode="raw">Original PDF</button>
@@ -1522,7 +1522,7 @@ function renderReaderView() {
             ? `
           <div class="raw-viewer-wrap">
             ${
-              !isPdf && (!isHtmlRaw || inlineHtmlDisallowed)
+              !isPdfRaw && (!isHtmlRaw || inlineHtmlDisallowed)
                 ? `
               <div class="raw-notice">
                 <span>${isHtmlRaw ? "Original HTML is download-only on this origin to isolate untrusted markup." : "Original file is download-only (not directly previewable inline)."}</span>
