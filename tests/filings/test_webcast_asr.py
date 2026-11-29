@@ -525,3 +525,271 @@ async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path:
     assert docs["wc-q4-1"].form_family == FormFamily.WEBCAST
     assert docs["wc-q4-1:asr"].form_family == FormFamily.TRANSCRIPT
     assert docs["wc-q4-1:asr"].form_type == ASR_FORM_TYPE
+
+
+def test_is_resolvable_media_server_with_lan_suffix() -> None:
+    assert is_resolvable_webcast_url("https://edge.media-server.com/mmc/p/exlang01/lan/en")
+    assert is_resolvable_webcast_url("https://edge.media-server.com/mmc/p/exlang02/lan/en/")
+
+
+@pytest.mark.asyncio
+async def test_resolve_media_server_init_access_denied_does_not_submit_guestbook() -> None:
+    from filings_library.webcast import WebcastAccessDeniedError
+
+    post_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_count
+        if request.method == "GET":
+            return httpx.Response(200, text="MMC.player.Env.VERSIONTIME = '1793892791';")
+        post_count += 1
+        return httpx.Response(
+            200,
+            json={
+                "authentication_required": True,
+                "player_view_id": None,
+                "design": None,
+                "errors": [
+                    {
+                        "id": 100000001,
+                        "code": 1011,
+                        "text": "Access to Player was denied\\nCode: 1011 - 100000001",
+                        "msgid": "player.error.access_denied",
+                    }
+                ],
+            },
+        )
+
+    with pytest.raises(WebcastAccessDeniedError):
+        await resolve_webcast_audio(
+            "https://edge.media-server.com/mmc/p/exdenied1",
+            transport=httpx.MockTransport(handler),
+            resolver=_PUBLIC_RESOLVER,
+        )
+    assert post_count == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_once_not_ready_webcasts_do_not_starve_older_resolvable_webcasts(
+    tmp_path: Path,
+) -> None:
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path)
+
+    def targets_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "schema": 2,
+                "generated_at": "2026-11-30T00:00:00Z",
+                "companies": [
+                    {
+                        "source_key": "example-corp",
+                        "ticker": "EXM",
+                        "exchange": "XNYS",
+                        "name": "Example Corp",
+                        "ir_urls": {},
+                        "verified_documents": [],
+                        "ir_assets": [
+                            {
+                                "id": "wc-new-empty-1",
+                                "event_id": "",
+                                "url": "https://events.q4inc.com/attendee/100000001",
+                                "title": "Q4 2026 Call (no recording)",
+                                "role": "webcast_page",
+                                "category": "webcast_page",
+                                "published_date": "2026-10-20",
+                                "period": "2026-Q4",
+                                "first_seen": "2026-10-20T15:00:00Z",
+                            },
+                            {
+                                "id": "wc-old-good",
+                                "event_id": "",
+                                "url": "https://events.q4inc.com/attendee/100000002",
+                                "title": "Q2 2026 Call (playable)",
+                                "role": "webcast_page",
+                                "category": "webcast_page",
+                                "published_date": "2026-05-01",
+                                "period": "2026-Q2",
+                                "first_seen": "2026-05-01T15:00:00Z",
+                            },
+                        ],
+                    }
+                ],
+                "scopes": [{"person": "alice", "source_keys": ["example-corp"]}],
+            },
+        )
+
+    def download_handler(request: httpx.Request) -> httpx.Response:
+        if "100000001" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "title": "Q4 2026 Call",
+                        "status": "ENDED",
+                        "customRecordings": [],
+                        "broadcastRecordings": [],
+                    },
+                },
+            )
+        if "100000002" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "title": "Q2 2026 Call",
+                        "status": "ENDED",
+                        "customRecordings": [
+                            {
+                                "name": "https://media.example.net/example/q2.wav",
+                                "assetType": "AUDIO",
+                            }
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async def fake_transcriber(media_ref: bytes, filename: str):
+        raw_asr = json.dumps(
+            {"segments": [{"start": 0.0, "end": 5.0, "text": "Q2 transcript."}]}
+        ).encode("utf-8")
+        doc = segments_to_extracted_document(
+            [TranscriptSegment(start=0.0, end=5.0, text="Q2 transcript.")],
+            converter_version="0.4.1",
+        )
+        return raw_asr, doc
+
+    targets_client = LibraryTargetsClient(
+        base_url="http://hub.example.com",
+        token="t" * 32,
+        transport=httpx.MockTransport(targets_handler),
+        ttl_seconds=0.0,
+    )
+    cfg = SyncConfig(enable_webcast_asr=True, max_transcriptions_per_sync=1)
+
+    # First sync: wc-new-empty-1 is not ready; it must not starve wc-old-good across syncs.
+    res1 = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=targets_client,
+        extractor_client=ExtractorClient.in_process(),
+        config=cfg,
+        download_transport=httpx.MockTransport(download_handler),
+        url_resolver=_PUBLIC_RESOLVER,
+        transcriber=fake_transcriber,
+    )
+    res2 = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=targets_client,
+        extractor_client=ExtractorClient.in_process(),
+        config=cfg,
+        download_transport=httpx.MockTransport(download_handler),
+        url_resolver=_PUBLIC_RESOLVER,
+        transcriber=fake_transcriber,
+    )
+    res3 = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=targets_client,
+        extractor_client=ExtractorClient.in_process(),
+        config=cfg,
+        download_transport=httpx.MockTransport(download_handler),
+        url_resolver=_PUBLIC_RESOLVER,
+        transcriber=fake_transcriber,
+    )
+    assert res1.errors == [] and res2.errors == [] and res3.errors == []
+    docs = {d.external_id: d for d in store.list_documents({"example-corp"})}
+    assert "wc-old-good:asr" in docs
+    # wc-new-empty-1 must not be re-enqueued during cooldown
+    assert res2.transcriptions_completed == 1
+    assert res3.transcriptions_queued == 0
+    row = store.conn.execute(
+        "SELECT status, last_error FROM jobs WHERE json_extract(payload_json, '$.external_id') = 'wc-new-empty-1:asr'"
+    ).fetchone()
+    assert row is not None and row["status"] == "done"
+    assert "WebcastNotReadyError" in str(row["last_error"] or "")
+
+
+@pytest.mark.asyncio
+async def test_sync_once_routes_prepared_remarks_mp3_to_asr_not_extractor(
+    tmp_path: Path,
+) -> None:
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path)
+
+    def targets_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "schema": 2,
+                "generated_at": "2026-11-30T00:00:00Z",
+                "companies": [
+                    {
+                        "source_key": "example-bank",
+                        "ticker": "EXB",
+                        "exchange": "XETR",
+                        "name": "Example Bank",
+                        "ir_urls": {},
+                        "verified_documents": [],
+                        "ir_assets": [
+                            {
+                                "id": "bank-mp3-1",
+                                "event_id": "",
+                                "url": "https://investor-relations.example.net/Q3-2026-Analyst-Call-Pre-Recorded-Remarks.mp3",
+                                "title": "Q3 2026 Analyst Call Pre-Recorded Remarks",
+                                "role": "prepared_remarks",
+                                "category": "prepared_remarks",
+                                "published_date": "2026-10-29",
+                                "period": "2026-Q3",
+                                "first_seen": "2026-10-29T10:00:00Z",
+                            }
+                        ],
+                    }
+                ],
+                "scopes": [{"person": "alice", "source_keys": ["example-bank"]}],
+            },
+        )
+
+    def download_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".mp3"):
+            return httpx.Response(
+                200, content=b"ID3" + b"\x00" * 64, headers={"Content-Type": "audio/mpeg"}
+            )
+        return httpx.Response(404)
+
+    async def fake_transcriber(raw_bytes: bytes, filename: str):
+        assert filename.endswith(".mp3")
+        raw_asr = json.dumps(
+            {"segments": [{"start": 0.0, "end": 4.0, "text": "Prepared remarks audio."}]}
+        ).encode("utf-8")
+        doc = segments_to_extracted_document(
+            [TranscriptSegment(start=0.0, end=4.0, text="Prepared remarks audio.")],
+            converter_version="0.4.1",
+        )
+        return raw_asr, doc
+
+    targets_client = LibraryTargetsClient(
+        base_url="http://hub.example.com",
+        token="t" * 32,
+        transport=httpx.MockTransport(targets_handler),
+        ttl_seconds=0.0,
+    )
+    res = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=targets_client,
+        extractor_client=ExtractorClient.in_process(),
+        config=SyncConfig(enable_webcast_asr=True),
+        download_transport=httpx.MockTransport(download_handler),
+        url_resolver=_PUBLIC_RESOLVER,
+        transcriber=fake_transcriber,
+    )
+    assert res.errors == []
+    assert res.transcriptions_completed == 1
+    docs = {d.external_id: d for d in store.list_documents({"example-bank"})}
+    assert docs["bank-mp3-1"].form_type == ASR_FORM_TYPE

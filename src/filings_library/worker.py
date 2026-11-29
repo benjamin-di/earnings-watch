@@ -54,6 +54,7 @@ from filings_library.url_safety import (
     validate_public_https_url,
 )
 from filings_library.webcast import (
+    WebcastAccessDeniedError,
     WebcastCaptchaRequiredError,
     WebcastNotReadyError,
     is_resolvable_webcast_url,
@@ -412,8 +413,10 @@ async def _drain_audio_transcriptions(
     if transcriber is None and not ssh_cfg:
         return
 
-    processed = 0
-    while processed < cfg.max_transcriptions_per_sync:
+    attempted = 0
+    leased = 0
+    max_leases = max(cfg.max_transcriptions_per_sync * 20, 50)
+    while attempted < cfg.max_transcriptions_per_sync and leased < max_leases:
         job = store.lease_job("filings-worker-asr", lease_seconds=1800)
         if job is None:
             break
@@ -424,7 +427,7 @@ async def _drain_audio_transcriptions(
                 (job["id"],),
             )
             break
-        processed += 1
+        leased += 1
         payload = job["payload"]
         source_key = str(payload["source_key"])
         external_id = str(payload["external_id"])
@@ -436,10 +439,11 @@ async def _drain_audio_transcriptions(
             if store.has_official_transcript(
                 source_key=source_key, period_end=period_end, filing_date=filing_date
             ):
-                store.complete_job(job["id"])
+                store.complete_job(job["id"], note="skipped: official transcript already exists")
                 continue
 
             if is_direct_audio_url(source_url):
+                attempted += 1
                 raw_bytes, fetched_mime = await _download_bytes(
                     source_url,
                     sec_user_agent=cfg.sec_user_agent,
@@ -486,9 +490,14 @@ async def _drain_audio_transcriptions(
                         resolver=url_resolver,
                         guestbook_email=cfg.webcast_guestbook_email,
                     )
-                except (WebcastNotReadyError, WebcastCaptchaRequiredError):
-                    store.complete_job(job["id"])
+                except (
+                    WebcastNotReadyError,
+                    WebcastCaptchaRequiredError,
+                    WebcastAccessDeniedError,
+                ) as exc:
+                    store.complete_job(job["id"], note=f"{type(exc).__name__}: {exc}")
                     continue
+                attempted += 1
                 if resolved.title and _is_generic_title(title):
                     title = resolved.title
                 fetched_mime = "application/vnd.apple.mpegurl" if resolved.is_hls else "audio/wav"
@@ -790,14 +799,15 @@ async def sync_once(
                 result.documents_skipped_quota += 1
                 continue
 
-            if cand.form_type == "earnings_call_audio_replay" and is_direct_audio_url(
-                cand.source_url
-            ):
+            if is_direct_audio_url(cand.source_url):
                 if store.has_official_transcript(
                     source_key=company.source_key,
                     period_end=cand.period_end,
                     filing_date=cand.filing_date,
                 ):
+                    result.documents_skipped_existing += 1
+                    continue
+                if store.has_recent_audio_job(company.source_key, cand.external_id):
                     result.documents_skipped_existing += 1
                     continue
                 queued_id = store.enqueue_job_if_absent(
@@ -1125,6 +1135,8 @@ def _enqueue_resolvable_webcasts(
         if store.has_official_transcript(
             source_key=source_key, period_end=period_end, filing_date=filing_date
         ):
+            continue
+        if store.has_recent_audio_job(source_key, asr_external_id):
             continue
         queued_id = store.enqueue_job_if_absent(
             "audio_transcribe",

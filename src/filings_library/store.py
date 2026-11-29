@@ -1507,17 +1507,62 @@ class FilingsStore:
             result["payload"] = json.loads(result["payload_json"])
             return result
 
-    def complete_job(self, job_id: int) -> None:
+    def has_recent_audio_job(
+        self,
+        source_key: str,
+        external_id: str,
+        *,
+        done_cooldown_seconds: int = 86_400,
+        dead_cooldown_seconds: int = 604_800,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True if an audio_transcribe job for (source_key, external_id) is active or in cooldown."""
+        current = now or datetime.now(tz=UTC)
+        done_cutoff = (current - timedelta(seconds=done_cooldown_seconds)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        dead_cutoff = (current - timedelta(seconds=dead_cooldown_seconds)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM jobs
+            WHERE kind = 'audio_transcribe'
+              AND json_extract(payload_json, '$.source_key') = ?
+              AND json_extract(payload_json, '$.external_id') = ?
+              AND (
+                  status IN ('pending', 'leased')
+                  OR (status = 'done' AND updated_at >= ?)
+                  OR (status = 'dead' AND updated_at >= ?)
+              )
+            LIMIT 1
+            """,
+            (source_key, external_id, done_cutoff, dead_cutoff),
+        ).fetchone()
+        return row is not None
+
+    def complete_job(self, job_id: int, *, note: str | None = None) -> None:
         now = utc_now_iso()
         with self._tx():
-            self._conn.execute(
-                """
-                UPDATE jobs
-                SET status = 'done', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (now, job_id),
-            )
+            if note is not None:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'done', last_error = ?, lease_owner = NULL,
+                        lease_expires_at = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (note[:2000], now, job_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'done', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, job_id),
+                )
 
     def fail_job(self, job_id: int, error: str) -> str:
         """Record a job failure; returns `'pending'` if retryable or `'dead'` if exhausted."""

@@ -191,14 +191,10 @@ class EarningsWatchAdapter:
             )
             if fdate == "undated" and allow_first_seen_fallback:
                 fdate = _parse_iso_date(hint.first_seen, today=ref_date)
-            if category == DocumentCategory.AUDIO_REPLAY:
-                if is_direct_audio_url(safe_url):
-                    form_type = "earnings_call_audio_replay"
-                    form_family = FormFamily.TRANSCRIPT
-                else:
-                    form_type = "webcast_replay"
-                    form_family = FormFamily.WEBCAST
-            elif category == DocumentCategory.WEBCAST_PAGE:
+            if is_direct_audio_url(safe_url):
+                form_type = "earnings_call_audio_replay"
+                form_family = FormFamily.TRANSCRIPT
+            elif category in {DocumentCategory.AUDIO_REPLAY, DocumentCategory.WEBCAST_PAGE}:
                 form_type = "webcast_replay"
                 form_family = FormFamily.WEBCAST
             else:

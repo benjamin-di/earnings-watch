@@ -19,7 +19,7 @@ import httpx
 
 from filings_library.url_safety import HostResolver, validate_public_https_url
 
-_MEDIA_SERVER_PATH_RE = re.compile(r"^/mmc/p/([A-Za-z0-9_-]+)/?$")
+_MEDIA_SERVER_PATH_RE = re.compile(r"^/mmc/p/([A-Za-z0-9_-]+)(?:/lan/([A-Za-z0-9_-]+))?/?$")
 _MEDIA_SERVER_VERSION_RE = re.compile(r"MMC\.player\.Env\.VERSIONTIME\s*=\s*'(\d+)'")
 _Q4_ATTENDEE_PATH_RE = re.compile(r"^/attendee/(\d+)(?:/.*)?$")
 
@@ -40,6 +40,10 @@ class WebcastUnsupportedError(WebcastResolveError):
 
 class WebcastCaptchaRequiredError(WebcastResolveError):
     """Raised when a webcast guestbook requires a CAPTCHA or proof-of-work challenge."""
+
+
+class WebcastAccessDeniedError(WebcastResolveError):
+    """Raised when a webcast player denies access (e.g. Media-Server code 1011)."""
 
 
 class WebcastNotReadyError(WebcastResolveError):
@@ -150,6 +154,7 @@ async def _resolve_media_server(
     if not match:
         raise WebcastUnsupportedError(f"Unsupported media-server path: {parsed.path}")
     player_hash = match.group(1)
+    path_lang = (match.group(2) or "").strip()
     base = f"https://{parsed.hostname}"
     headers = {
         "User-Agent": _DEFAULT_USER_AGENT,
@@ -175,12 +180,32 @@ async def _resolve_media_server(
     init_resp.raise_for_status()
     data = init_resp.json()
 
+    init_errors = data.get("errors")
+    if init_errors:
+        is_access_denied = isinstance(init_errors, list) and any(
+            isinstance(err, dict)
+            and (
+                err.get("code") == 1011
+                or str(err.get("msgid") or "") == "player.error.access_denied"
+            )
+            for err in init_errors
+        )
+        if is_access_denied:
+            raise WebcastAccessDeniedError(
+                f"Media-Server webcast {player_hash} access denied: {init_errors}"
+            )
+        raise WebcastResolveError(f"Media-Server init rejected: {init_errors}")
+
     if data.get("captcha_challenge_url"):
         raise WebcastCaptchaRequiredError(
             f"Media-Server webcast {player_hash} requires CAPTCHA/Altcha challenge"
         )
 
     if data.get("authentication_required"):
+        if not data.get("player_view_id") and not data.get("design"):
+            raise WebcastAccessDeniedError(
+                f"Media-Server webcast {player_hash} requires authentication without guestbook"
+            )
         defaults = _guestbook_contact(guestbook_email)
         containers = (data.get("design") or {}).get("content_containers") or []
         fields = [
@@ -241,7 +266,7 @@ async def _resolve_media_server(
 
     item_hash = str(items[0].get("hash") or "").strip()
     pl_hash = str(playlist.get("hash") or "").strip()
-    lang = str(data.get("language") or "en").strip() or "en"
+    lang = str(data.get("language") or path_lang or "en").strip() or "en"
     if not item_hash or not pl_hash:
         raise WebcastNotReadyError(f"Media-Server webcast {player_hash} missing item/playlist hash")
 
