@@ -558,3 +558,93 @@ async def test_harvest_2hop_event_detail_transcript_recheck_and_precache(tmp_pat
     bin_path, media_type = cached
     assert media_type == "application/pdf"
     assert bin_path.read_bytes() == pdf_bytes
+
+
+@pytest.mark.asyncio
+async def test_detail_path_prepared_remarks_split_and_backfill_events(tmp_path: Path) -> None:
+    from earnings_watch.ir_harvest import read_cached_ir_asset
+
+    db = tmp_path / "earnings.db"
+    initialize(db)
+    cat = Catalogue(db)
+    src = Source(
+        key="detail-co",
+        issuer="Detail Corp",
+        ticker="DETL",
+        name="Detail Corp",
+        calendar_url="https://investors.example.com/news-events/ir-calendar",
+        fetch="plain",
+        period_scheme="calendar-q",
+        fy_end_month=12,
+    )
+    cat.put_source(src)
+
+    # Seed an older (>14d) event-detail webcast asset on /ir-calendar/detail/...
+    cat.put_ir_asset(
+        {
+            "id": "old-detail-1",
+            "source_key": "detail-co",
+            "event_id": None,
+            "url": "https://investors.example.com/news-events/ir-calendar/detail/20260423-q1-call",
+            "category": "webcast_page",
+            "role": "webcast_page",
+            "title": "Q1 2026 Earnings Call",
+            "published_date": "2026-04-23",
+            "period": "2026Q1",
+            "evidence": "Q1 2026 Earnings Call",
+            "evidence_url": "https://investors.example.com/news-events/ir-calendar",
+            "first_seen": "2026-04-23T12:00:00+00:00",
+        }
+    )
+
+    pdf_bytes = b"%PDF-1.4 prepared remarks"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/news-events/ir-calendar":
+            return httpx.Response(
+                200,
+                text="<html><body><main><p>Calendar</p></main></body></html>",
+                headers={"content-type": "text/html"},
+            )
+        if request.url.path == "/news-events/ir-calendar/detail/20260423-q1-call":
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body><main>"
+                    '<a href="https://cdn.example.com/prepared_remarks/1Q2026-Call.pdf">'
+                    "Prepared Remarks PDF</a>"
+                    "</main></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if request.url.path == "/prepared_remarks/1Q2026-Call.pdf":
+            return httpx.Response(
+                200, content=pdf_bytes, headers={"content-type": "application/pdf"}
+            )
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"investors.example.com", "cdn.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+
+    # Without backfill_events, old (>14d) event-detail page is NOT re-crawled.
+    found_normal, _ = await harvest_ir_assets(
+        cat, src, transport, today=date(2026, 11, 29), data_dir=tmp_path
+    )
+    assert found_normal == []
+
+    # With backfill_events=True, it IS crawled, classifies as prepared_remarks (not transcript),
+    # and pre-caches the PDF!
+    found_backfill, _ = await harvest_ir_assets(
+        cat, src, transport, today=date(2026, 11, 29), data_dir=tmp_path, backfill_events=True
+    )
+    pr = [a for a in found_backfill if a["category"] == "prepared_remarks"]
+    assert len(pr) == 1
+    assert pr[0]["url"] == "https://cdn.example.com/prepared_remarks/1Q2026-Call.pdf"
+    assert not any(a["category"] == "transcript" for a in found_backfill)
+    cached = read_cached_ir_asset(tmp_path, pr[0]["id"])
+    assert cached is not None
+    assert cached[0].read_bytes() == pdf_bytes

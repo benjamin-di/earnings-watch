@@ -133,6 +133,7 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("harvest-ir")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--ticker", action="append")
+    p.add_argument("--backfill-events", action="store_true")
     sub.add_parser("worker")
     p = sub.add_parser("serve")
     p.add_argument("--http", action="store_true")
@@ -329,7 +330,13 @@ def execute(args, settings):
         from .maintenance import Maintenance
 
         only = {t.strip().upper() for t in (args.ticker or []) if t.strip()} or None
-        return asyncio.run(Maintenance(settings).harvest_ir(only=only, dry_run=args.dry_run))
+        return asyncio.run(
+            Maintenance(settings).harvest_ir(
+                only=only,
+                dry_run=args.dry_run,
+                backfill_events=bool(args.backfill_events),
+            )
+        )
     if command == "worker":
         from .worker import run
 

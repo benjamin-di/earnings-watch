@@ -665,14 +665,14 @@ class FilingsStore:
         period_end: str | None = None,
         filing_date: str | None = None,
     ) -> bool:
-        """Return True if an official (non-ASR) transcript exists for this issuer/period."""
+        """Return True if a full official (non-ASR, non-prepared-remarks) transcript exists."""
         if period_end:
             row = self._conn.execute(
                 """
                 SELECT 1 FROM documents
                 WHERE source_key = ?
                   AND form_family = 'transcript'
-                  AND form_type != 'earnings_call_transcript_asr'
+                  AND form_type NOT IN ('earnings_call_transcript_asr', 'prepared_remarks')
                   AND period_end = ?
                 LIMIT 1
                 """,
@@ -686,7 +686,7 @@ class FilingsStore:
                 SELECT 1 FROM documents
                 WHERE source_key = ?
                   AND form_family = 'transcript'
-                  AND form_type != 'earnings_call_transcript_asr'
+                  AND form_type NOT IN ('earnings_call_transcript_asr', 'prepared_remarks')
                   AND filing_date = ?
                 LIMIT 1
                 """,

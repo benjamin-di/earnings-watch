@@ -33,6 +33,7 @@ _ALLOWED_CATEGORIES = frozenset(
     {
         "presentation",
         "transcript",
+        "prepared_remarks",
         "results_release",
         "databook",
         "audio_replay",
@@ -45,9 +46,11 @@ _ALLOWED_CATEGORIES = frozenset(
 _MAX_SEEN_URLS = 1000
 _DELTA_CHUNK_SIZE = 100
 _MAX_EVENT_DETAIL_HOPS = 6
+_MAX_EVENT_DETAIL_HOPS_BACKFILL = 25
 _MAX_PRECACHE_PER_ISSUER = 6
+_MAX_PRECACHE_PER_ISSUER_BACKFILL = 25
 _EVENT_DETAIL_RECHECK_DAYS = 14
-_EVENT_DETAIL_PATH_RE = re.compile(r"/(?:event-details|events)(?:/|$)", re.I)
+_EVENT_DETAIL_PATH_RE = re.compile(r"/(?:event-details|events|detail)(?:/|$)", re.I)
 _NON_HTML_EXT_RE = re.compile(
     r"\.(?:pdf|pptx?|xlsx?|csv|docx?|zip|mp3|m4a|wav|ogg|opus|mp4|m3u8|png|jpe?g|gif|svg)$",
     re.I,
@@ -475,7 +478,14 @@ async def classify_ir_delta(
 def _classify_q4_doc(title: str, meta: str, url: str) -> str | None:
     lower_meta = f"{title} {meta}".lower()
     path_lower = (urlsplit(url).path or "").lower()
-    if "transcript" in lower_meta or "prepared remarks" in lower_meta:
+    if (
+        "prepared remarks" in lower_meta
+        or "prepared_remarks" in lower_meta
+        or "prepared-remarks" in lower_meta
+        or "cfo commentary" in lower_meta
+    ):
+        return "prepared_remarks"
+    if "transcript" in lower_meta:
         return "transcript"
     if path_lower.endswith((".xlsx", ".xls", ".csv")) or any(
         k in lower_meta
@@ -796,7 +806,14 @@ def _extract_event_detail_assets(
             continue
         meta = f"{entry.text} {entry.context}"
         cat = _classify_q4_doc(meta, "", entry.url)
-        if cat not in {"transcript", "presentation", "audio_replay", "webcast_page", "databook"}:
+        if cat not in {
+            "transcript",
+            "prepared_remarks",
+            "presentation",
+            "audio_replay",
+            "webcast_page",
+            "databook",
+        }:
             continue
         # Avoid re-emitting sibling event-detail links as recursive webcasts.
         if cat == "webcast_page" and _is_event_detail_url(source, entry.url):
@@ -856,6 +873,7 @@ async def harvest_ir_assets(
     model: str | None = None,
     today: date | None = None,
     data_dir: Path | None = None,
+    backfill_events: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Run deterministic Q4 + delta-manifest 1-shot LLM IR asset harvest for one issuer."""
     found: list[dict[str, Any]] = []
@@ -982,17 +1000,24 @@ async def harvest_ir_assets(
         if (
             aurl
             and aurl not in detail_urls_seen
-            and existing.get("category") in {"webcast_page", "transcript"}
+            and existing.get("category") in {"webcast_page", "transcript", "prepared_remarks"}
             and _is_event_detail_url(source, aurl)
-            and _within_recheck_window(
-                existing.get("published_date") or existing.get("first_seen"), ref_date
+            and (
+                backfill_events
+                or _within_recheck_window(
+                    existing.get("published_date") or existing.get("first_seen"), ref_date
+                )
             )
         ):
             detail_urls_seen.add(aurl)
             detail_candidates.append(existing)
 
+    max_hops = _MAX_EVENT_DETAIL_HOPS_BACKFILL if backfill_events else _MAX_EVENT_DETAIL_HOPS
+    max_precache = (
+        _MAX_PRECACHE_PER_ISSUER_BACKFILL if backfill_events else _MAX_PRECACHE_PER_ISSUER
+    )
     fetched_bodies: dict[str, tuple[bytes, str]] = {}
-    for cand in detail_candidates[:_MAX_EVENT_DETAIL_HOPS]:
+    for cand in detail_candidates[:max_hops]:
         cand_url = str(cand.get("url") or "")
         detail_html = ""
         detail_final = cand_url
@@ -1041,8 +1066,8 @@ async def harvest_ir_assets(
                     write_cached_ir_asset(data_dir, aid, body_bytes, ctype)
                     continue
                 if (
-                    asset.get("category") == "transcript"
-                    and precached < _MAX_PRECACHE_PER_ISSUER
+                    asset.get("category") in {"transcript", "prepared_remarks"}
+                    and precached < max_precache
                     and read_cached_ir_asset(data_dir, aid) is None
                 ):
                     precached += 1

@@ -1212,7 +1212,11 @@ class Maintenance:
         return result
 
     async def harvest_ir(
-        self, *, only: set[str] | None = None, dry_run: bool = False
+        self,
+        *,
+        only: set[str] | None = None,
+        dry_run: bool = False,
+        backfill_events: bool = False,
     ) -> dict[str, Any]:
         """Run 2-phase IR asset harvest (Q4 feeds + 1-shot delta classification) across active issuers."""
         from .ir_harvest import harvest_ir_assets
@@ -1262,6 +1266,7 @@ class Maintenance:
                         dry_run=dry_run,
                         model=settings.model,
                         data_dir=settings.data_dir,
+                        backfill_events=backfill_events,
                     )
                     total_assets += len(found)
                 except Exception as exc:

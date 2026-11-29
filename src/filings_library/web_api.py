@@ -177,7 +177,9 @@ def format_display_form_type(form_type: str, adapter: str = "") -> str:
     lower = raw.lower()
     if lower == "earnings_call_transcript_asr":
         return "Self-Transcribed (ASR)"
-    if lower in {"transcript", "prepared_remarks", "call_transcript", "q4-transcript"}:
+    if lower == "prepared_remarks":
+        return "Prepared Remarks"
+    if lower in {"transcript", "call_transcript", "q4-transcript"}:
         return "Official Transcript"
     if lower in {"presentation", "slides", "deck", "q4-pres"}:
         return "Presentation"

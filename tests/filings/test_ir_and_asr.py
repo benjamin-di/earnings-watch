@@ -406,3 +406,36 @@ async def test_status_pack_coverage_scoping_and_retire_dead_webcast_jobs(tmp_pat
     assert yt_status == "done"
     assert mp3_status == "pending"
     store.close()
+
+
+def test_prepared_remarks_does_not_suppress_official_transcript_check(tmp_path: Path) -> None:
+    from filings_library.models import CompanyTarget, DocumentRecord
+
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    store.upsert_company(
+        CompanyTarget(source_key="intc", ticker="INTC", exchange="XNAS", name="Intel")
+    )
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-pr-1",
+            source_key="intc",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="pr-1",
+            form_type="prepared_remarks",
+            form_family=FormFamily.TRANSCRIPT,
+            title="Q1 2026 Prepared Remarks",
+            filing_date="2026-04-23",
+            period_end="2026Q1",
+            source_url="https://cdn.example.com/prepared_remarks/1Q2026.pdf",
+            source_sha256="d" * 64,
+            source_mime="application/pdf",
+            source_bytes=100,
+        )
+    )
+    assert store.has_official_transcript(source_key="intc", period_end="2026Q1") is False
+    assert store.has_official_transcript(source_key="intc", filing_date="2026-04-23") is False
+    assert (
+        format_display_form_type("prepared_remarks", str(SourceAdapter.EARNINGS_WATCH))
+        == "Prepared Remarks"
+    )
+    store.close()
