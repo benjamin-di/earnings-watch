@@ -259,6 +259,27 @@ _MAX_HLS_PLAYLIST_BYTES = 2 * 1024 * 1024
 _MAX_HLS_KEY_BYTES = 64
 _MAX_HLS_SEGMENT_BYTES = 512 * 1024 * 1024
 _HLS_KEY_URI_RE = re.compile(r'URI="([^"]+)"')
+_HLS_BANDWIDTH_RE = re.compile(r"BANDWIDTH=(\d+)")
+
+
+def _select_lowest_bandwidth_variant(master_text: str) -> str | None:
+    """Pick the lowest-BANDWIDTH variant URI from an HLS master playlist."""
+    candidates: list[tuple[int, str]] = []
+    lines = [line.strip() for line in master_text.splitlines()]
+    for idx, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF:"):
+            continue
+        m = _HLS_BANDWIDTH_RE.search(line)
+        bw = int(m.group(1)) if m else 10**9
+        for nxt in lines[idx + 1 :]:
+            if not nxt or nxt.startswith("#"):
+                continue
+            candidates.append((bw, nxt))
+            break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[0][1]
 
 
 async def _try_stage_single_file_byterange_hls(
@@ -281,8 +302,8 @@ async def _try_stage_single_file_byterange_hls(
     if not base_host:
         return None
 
-    def _check_same_host_https(raw: str) -> str | None:
-        resolved = urljoin(media_url, raw)
+    def _check_same_host_https(raw: str, base_url: str = media_url) -> str | None:
+        resolved = urljoin(base_url, raw)
         rp = urlsplit(resolved)
         if rp.scheme != "https" or (rp.hostname or "").lower() != base_host:
             return None
@@ -301,13 +322,26 @@ async def _try_stage_single_file_byterange_hls(
             follow_redirects=False,
             transport=transport,
         ) as client:
-            resp = await client.get(media_url)
+            playlist_url = media_url
+            resp = await client.get(playlist_url)
             if resp.status_code != 200 or len(resp.content) > _MAX_HLS_PLAYLIST_BYTES:
                 return None
             text = resp.content.decode("utf-8", errors="strict")
-            if "#EXT-X-BYTERANGE:" not in text or "#EXT-X-STREAM-INF" in text:
-                return None
-            if "#EXT-X-MAP" in text:
+            if "#EXT-X-STREAM-INF" in text:
+                variant_raw = _select_lowest_bandwidth_variant(text)
+                if variant_raw is None:
+                    return None
+                variant_url = _check_same_host_https(variant_raw, playlist_url)
+                if variant_url is None:
+                    return None
+                playlist_url = variant_url
+                resp = await client.get(playlist_url)
+                if resp.status_code != 200 or len(resp.content) > _MAX_HLS_PLAYLIST_BYTES:
+                    return None
+                text = resp.content.decode("utf-8", errors="strict")
+                if "#EXT-X-STREAM-INF" in text:
+                    return None
+            if "#EXT-X-BYTERANGE:" not in text or "#EXT-X-MAP" in text:
                 return None
 
             key_uris: set[str] = set()
@@ -327,13 +361,13 @@ async def _try_stage_single_file_byterange_hls(
             if len(seg_uris) != 1 or len(key_uris) > 1:
                 return None
 
-            seg_url = _check_same_host_https(next(iter(seg_uris)))
+            seg_url = _check_same_host_https(next(iter(seg_uris)), playlist_url)
             if seg_url is None:
                 return None
 
             key_url: str | None = None
             if key_uris:
-                key_url = _check_same_host_https(next(iter(key_uris)))
+                key_url = _check_same_host_https(next(iter(key_uris)), playlist_url)
                 if key_url is None:
                     return None
                 kresp = await client.get(key_url)

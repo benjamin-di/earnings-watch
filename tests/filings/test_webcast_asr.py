@@ -328,6 +328,33 @@ async def test_stage_single_file_byterange_hls_rewrites_and_rejects_cross_host(
     )
     assert rejected is None
 
+    # Master playlist with multiple BANDWIDTH variants unwraps the lowest-bandwidth variant.
+    master_m3u8 = "\n".join(
+        [
+            "#EXTM3U",
+            "#EXT-X-STREAM-INF:BANDWIDTH=2080000,RESOLUTION=1280x720",
+            "call_hd_part1.m3u8",
+            "#EXT-X-STREAM-INF:BANDWIDTH=228000,RESOLUTION=320x180",
+            "call_audio_part1.m3u8",
+        ]
+    )
+
+    def master_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/master_part1.m3u8"):
+            return httpx.Response(200, text=master_m3u8)
+        return handler(request)
+
+    master_dir = tmp_path / "master"
+    master_dir.mkdir()
+    staged_master = await _try_stage_single_file_byterange_hls(
+        "https://media.example.net/abc/master_part1.m3u8",
+        master_dir,
+        transport=httpx.MockTransport(master_handler),
+        resolver=_PUBLIC_RESOLVER,
+    )
+    assert staged_master == master_dir / "playlist.m3u8"
+    assert (master_dir / "segment.ts").read_bytes() == b"\x47" * 2048
+
 
 @pytest.mark.asyncio
 async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path: Path) -> None:
