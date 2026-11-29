@@ -52,6 +52,19 @@ _MAX_PRECACHE_PER_ISSUER_BACKFILL = 25
 _EVENT_DETAIL_RECHECK_DAYS = 14
 _EVENT_DETAIL_PATH_RE = re.compile(r"/(?:event-details|events|detail)(?:/|$)", re.I)
 _ANNOUNCEMENT_DETAIL_PATH_RE = re.compile(r"/announcements?/[^/]+", re.I)
+_ALLOWLISTED_WEBCAST_URL_RE = re.compile(
+    r"^https://(?:edge\.media-server\.com/mmc/p/[A-Za-z0-9_-]+|events\.q4inc\.com/attendee/\d+)",
+    re.I,
+)
+_ISO_DATE_RE = re.compile(r"(?<!\d)(20[1-3]\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)")
+_DDMMYYYY_SEG_RE = re.compile(r"/(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])(20[1-3]\d)(?:/|[._-])")
+_YYMMDD_FILE_RE = re.compile(
+    r"[A-Za-z](2[0-9]|1[5-9])(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:\b|[_.-])"
+)
+_QUARTER_YEAR_RE = re.compile(r"\bQ([1-4])[\s_-]*(20[1-3]\d)\b", re.I)
+_QUARTER_END_MMDD = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"}
+_MAX_DETERMINISTIC_HTML_ASSETS = 80
+_MAX_TOP_LEVEL_MANIFEST_LINKS = 500
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -958,6 +971,101 @@ def _extract_event_detail_assets(
     return assets
 
 
+def _infer_date_from_url_or_text(url: str, text: str) -> tuple[str | None, str | None]:
+    """Infer `(published_date, period)` from unambiguous URL/filename or link-text tokens."""
+    period: str | None = None
+    haystack = f"{unquote(url)} {text}"
+    qm = _QUARTER_YEAR_RE.search(haystack)
+    if qm:
+        period = f"{qm.group(2)}Q{qm.group(1)}"
+
+    for raw_match in (_ISO_DATE_RE.search(haystack),):
+        if raw_match:
+            try:
+                dt = date(int(raw_match.group(1)), int(raw_match.group(2)), int(raw_match.group(3)))
+                return dt.isoformat(), period
+            except ValueError:
+                pass
+
+    dm = _DDMMYYYY_SEG_RE.search(url)
+    if dm:
+        try:
+            dt = date(int(dm.group(3)), int(dm.group(2)), int(dm.group(1)))
+            return dt.isoformat(), period
+        except ValueError:
+            pass
+
+    ym = _YYMMDD_FILE_RE.search(urlsplit(url).path)
+    if ym:
+        try:
+            dt = date(2000 + int(ym.group(1)), int(ym.group(2)), int(ym.group(3)))
+            return dt.isoformat(), period
+        except ValueError:
+            pass
+
+    if qm:
+        return f"{qm.group(2)}-{_QUARTER_END_MMDD[qm.group(1)]}", period
+
+    return None, period
+
+
+def _extract_deterministic_html_assets(
+    source: Source,
+    page_url: str,
+    manifest: Sequence[LinkManifestEntry],
+    *,
+    already_found_urls: set[str],
+    event_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically harvest transcripts, prepared remarks, audio, and allowlisted webcasts.
+
+    Uses only each anchor's own `text` and `url` (never sibling `context`) so table/card rows
+    containing both a transcript and a press release never misclassify the sibling links.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    assets: list[dict[str, Any]] = []
+    local_seen: set[str] = set()
+
+    for entry in manifest:
+        if entry.url == page_url or entry.url in already_found_urls or entry.url in local_seen:
+            continue
+        cat = _classify_q4_doc(entry.text, "", entry.url)
+        is_allowlisted_wc = bool(_ALLOWLISTED_WEBCAST_URL_RE.match(entry.url))
+        if cat is None and is_allowlisted_wc:
+            cat = "webcast_page"
+        if cat not in {"transcript", "prepared_remarks", "audio_replay", "webcast_page"}:
+            continue
+        if cat == "webcast_page" and not is_allowlisted_wc:
+            continue
+
+        local_seen.add(entry.url)
+        pub_date, period = _infer_date_from_url_or_text(entry.url, entry.text)
+        title = (entry.text.strip() or cat.replace("_", " ").title())[:120]
+        if title.lower() in {"here", "pdf", "download", "view", "click here"}:
+            leaf = unquote(urlsplit(entry.url).path.rsplit("/", 1)[-1]).rsplit(".", 1)[0]
+            cleaned = " ".join(re.split(r"[-_]+", leaf)).strip()
+            title = (cleaned or title)[:120]
+        assets.append(
+            {
+                "id": digest([source.key, entry.url])[:24],
+                "source_key": source.key,
+                "event_id": event_id,
+                "url": entry.url,
+                "category": cat,
+                "role": cat,
+                "title": title,
+                "published_date": pub_date,
+                "period": period,
+                "evidence": (entry.text or title)[:500],
+                "evidence_url": page_url,
+                "first_seen": now_iso,
+            }
+        )
+        if len(assets) >= _MAX_DETERMINISTIC_HTML_ASSETS:
+            break
+    return assets
+
+
 async def harvest_ir_assets(
     catalogue: Catalogue,
     source: Source,
@@ -1054,7 +1162,12 @@ async def harvest_ir_assets(
                     continue
                 final_url = resp.url
                 html_body = resp.body.decode("utf-8", errors="replace")
-                manifest = extract_link_manifest(final_url, html_body, seen_urls=seen_set)
+                manifest = extract_link_manifest(
+                    final_url,
+                    html_body,
+                    seen_urls=seen_set,
+                    max_links=_MAX_TOP_LEVEL_MANIFEST_LINKS,
+                )
 
         if not manifest:
             continue
@@ -1078,6 +1191,22 @@ async def harvest_ir_assets(
                     if entry.url not in seen_set:
                         seen_set.add(entry.url)
                         new_seen.append(entry.url)
+
+        found_urls = {str(a.get("url") or "") for a in found}
+        det_assets = _extract_deterministic_html_assets(
+            source,
+            final_url,
+            manifest,
+            already_found_urls=found_urls,
+            event_id=event_id,
+        )
+        if det_assets:
+            found.extend(det_assets)
+            for asset in det_assets:
+                aurl = str(asset.get("url") or "")
+                if aurl and aurl not in seen_set:
+                    seen_set.add(aurl)
+                    new_seen.append(aurl)
 
     # Bounded 2-hop crawl on official same-apex event-detail and announcement wrapper pages.
     detail_candidates: list[dict[str, Any]] = []

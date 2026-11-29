@@ -713,3 +713,78 @@ async def test_q4_presentation_403_does_not_trip_breaker_for_event_feed(tmp_path
     # Host breaker must remain closed for subsequent requests after Presentation.svc 403.
     resp = await transport.get("https://ir.example.com/overview/default.aspx")
     assert resp.status == 200
+
+
+@pytest.mark.asyncio
+async def test_deterministic_html_harvest_without_llm_and_no_sibling_leakage(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "earnings.db"
+    initialize(db)
+    cat = Catalogue(db)
+    src = Source(
+        key="eu-bank",
+        issuer="Example Euro Bank",
+        ticker="EEB",
+        name="Example Euro Bank",
+        calendar_url="https://ir.example.com/calendar",
+        results_url="https://ir.example.com/results-centre",
+        fetch="plain",
+        period_scheme="calendar-q",
+        fy_end_month=12,
+    )
+    cat.put_source(src)
+
+    html_page = """
+    <html><body><main>
+      <div class="quarter-card">
+        <h3>Q3 2026 Results</h3>
+        <a href="/files/2026/Q3-2026-Media-Release.pdf">Media Release</a>
+        <a href="/files/30102026/bank-q3-2026-transcript.pdf">Q3 2026 Results Transcript (PDF)</a>
+        <a href="/files/2026/Q3-2026-Prepared-Remarks.pdf">Prepared remarks by CEO and CFO</a>
+        <a href="/audio/bank261104.mp3">Q3 2026 Call Audio</a>
+        <a href="https://edge.media-server.com/mmc/p/abc12345/">Conference Call</a>
+      </div>
+    </main></body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/results-centre":
+            return httpx.Response(200, text=html_page, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"ir.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+
+    found, calls = await harvest_ir_assets(
+        cat, src, transport, runner=None, today=date(2026, 11, 29)
+    )
+    assert calls == 0
+    by_url = {a["url"]: a for a in found}
+    # Sibling Media Release in the same div must NOT be misclassified as transcript/prepared_remarks.
+    assert "https://ir.example.com/files/2026/Q3-2026-Media-Release.pdf" not in by_url
+    assert (
+        by_url["https://ir.example.com/files/30102026/bank-q3-2026-transcript.pdf"]["category"]
+        == "transcript"
+    )
+    assert (
+        by_url["https://ir.example.com/files/30102026/bank-q3-2026-transcript.pdf"][
+            "published_date"
+        ]
+        == "2026-10-30"
+    )
+    assert (
+        by_url["https://ir.example.com/files/2026/Q3-2026-Prepared-Remarks.pdf"]["category"]
+        == "prepared_remarks"
+    )
+    assert (
+        by_url["https://ir.example.com/files/2026/Q3-2026-Prepared-Remarks.pdf"]["published_date"]
+        == "2026-09-30"
+    )
+    assert by_url["https://ir.example.com/audio/bank261104.mp3"]["category"] == "audio_replay"
+    assert by_url["https://ir.example.com/audio/bank261104.mp3"]["published_date"] == "2026-11-04"
+    assert by_url["https://edge.media-server.com/mmc/p/abc12345/"]["category"] == "webcast_page"
