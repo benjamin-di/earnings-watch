@@ -42,7 +42,7 @@ def test_is_resolvable_webcast_url_allowlist() -> None:
     assert is_resolvable_webcast_url("https://edge.media-server.com/mmc/p/abc12345/")
     assert is_resolvable_webcast_url("https://events.q4inc.com/attendee/123456789")
     assert not is_resolvable_webcast_url("http://edge.media-server.com/mmc/p/abc12345")
-    assert not is_resolvable_webcast_url("https://youtube.com/watch?v=12345")
+    assert not is_resolvable_webcast_url("https://www.youtube.com/watch?v=12345")
     assert not is_resolvable_webcast_url("https://evil.example.com/mmc/p/abc12345")
 
 
@@ -166,12 +166,12 @@ async def test_resolve_q4_prefers_audio_recording() -> None:
                     "status": "ENDED",
                     "customRecordings": [
                         {
-                            "name": "https://static.events.q4inc.com/example/video.mp4",
+                            "name": "https://media.example.net/example/video.mp4",
                             "assetType": "VIDEO",
                             "duration": 3300.0,
                         },
                         {
-                            "name": "https://static.events.q4inc.com/example/audio.wav",
+                            "name": "https://media.example.net/example/audio.wav",
                             "assetType": "AUDIO",
                             "duration": 3301.5,
                             "chapters": [{"time": 0, "title": "Opening Remarks"}],
@@ -187,7 +187,7 @@ async def test_resolve_q4_prefers_audio_recording() -> None:
         resolver=_PUBLIC_RESOLVER,
     )
     assert resolved.vendor == "q4inc"
-    assert resolved.media_url == "https://static.events.q4inc.com/example/audio.wav"
+    assert resolved.media_url == "https://media.example.net/example/audio.wav"
     assert resolved.is_hls is False
     assert resolved.duration_seconds == 3301.5
     assert len(resolved.chapters) == 1
@@ -278,7 +278,7 @@ async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path:
                         "status": "ENDED",
                         "customRecordings": [
                             {
-                                "name": "https://static.events.q4inc.com/example/audio.wav",
+                                "name": "https://media.example.net/example/audio.wav",
                                 "assetType": "AUDIO",
                             }
                         ],
@@ -288,7 +288,7 @@ async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path:
         return httpx.Response(404)
 
     async def fake_transcriber(media_ref: bytes, filename: str):
-        assert media_ref == b"https://static.events.q4inc.com/example/audio.wav"
+        assert media_ref == b"https://media.example.net/example/audio.wav"
         assert filename == "audio.wav"
         raw_asr = json.dumps(
             {"segments": [{"start": 0.0, "end": 12.0, "text": "Welcome to Q3 earnings."}]}
