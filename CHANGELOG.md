@@ -9,6 +9,7 @@
 - Upgrade `filings_facts` (`periods`, `forms`, per-concept `limit_per_company`) and `filings_search` (`form_families`, `language`, ticker resolution, transcript/financial_statements weights, enriched citations).
 
 ### Fixed
+- Recover missing TLS intermediate CA certificates via SSRF-safe RFC 5280 AIA `CA Issuers` chasing in `filings_library` downloads (`tls_aia.py`) when an origin serves an incomplete chain, while keeping full system-root and hostname verification enabled.
 - Fix `latest_filing_date` returning `"undated"` when dated filings exist (`service.status`).
 - Fix ESEF revision parser regex to accept both hyphen and slash delimiters and add idempotent startup migrations for legacy HKEX HTML `form_type`, mislabeled ESEF language, and duplicate ESEF revision supersession chaining.
 - Add missing form families (`presentation`, `transcript`, `databook`, `webcast`, `circular`, `offering`) to Web UI filters, fix `.pptx`/`.xlsx` raw viewer downloads, fix `_api_company_facts` `limit=200` accession lookup truncation, and add 24h TTL skipping redundant SEC `companyfacts` re-downloads.
@@ -24,7 +25,6 @@
 - Show matched archived news articles and an inline Markdown reader in the Filings workspace Corporate News tab (`GET /api/companies/{source_key}/news`, `GET /api/news-article`) and include compact article summaries in `earnings_company_brief`.
 
 ### Fixed
-- Recover missing TLS intermediate CA certificates via SSRF-safe RFC 5280 AIA `CA Issuers` chasing in `filings_library` downloads (`tls_aia.py`) when an origin serves an incomplete chain, while keeping full system-root and hostname verification enabled.
 - Unwrap one hop of `#EXT-X-STREAM-INF` HLS master playlists in `_try_stage_single_file_byterange_hls` by selecting the lowest-bandwidth same-host HTTPS variant before staging the single-file `#EXT-X-BYTERANGE` `.key` and `.ts`, preventing `ffmpeg` from downloading 720p HD video over 800+ sequential HTTPS range requests and timing out on video-backed Media-Server webcasts.
 
 ### Upgrade
