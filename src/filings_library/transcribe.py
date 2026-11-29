@@ -170,6 +170,12 @@ async def run_remote_parakeet(
     except TimeoutError:
         raise TranscriptionError("parakeet worker command timed out") from None
     except OSError:
+        if proc.returncode is None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(1.0):
+                    await proc.wait()
+        if proc.returncode == 75:
+            raise TranscriptionBusyError("parakeet worker is busy (EX_TEMPFAIL)") from None
         raise TranscriptionError("parakeet worker transport failed") from None
     finally:
         if not proc.stdin.is_closing():

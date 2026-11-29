@@ -1038,7 +1038,13 @@ class FilingsStore:
                     OR (status = 'leased' AND lease_expires_at <= ?)
                 )
                   AND attempts < max_attempts
-                ORDER BY id ASC
+                ORDER BY CASE
+                           WHEN kind = 'audio_transcribe'
+                            AND COALESCE(json_extract(payload_json, '$.filing_date'), '') NOT IN ('', 'undated')
+                           THEN json_extract(payload_json, '$.filing_date')
+                           ELSE ''
+                         END DESC,
+                         id ASC
                 LIMIT 1
                 """,
                 (now_iso,),

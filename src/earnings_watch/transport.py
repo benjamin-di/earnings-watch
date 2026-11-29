@@ -90,6 +90,7 @@ class Transport:
         allow_hosts: set[str] | None = None,
         allow_apex: set[str] | None = None,
         use_cache: bool = True,
+        trip_breaker_on_403: bool = True,
     ) -> Response:
         allowed_hosts = (
             self.hosts
@@ -189,7 +190,9 @@ class Transport:
                                     raise ValueError("redirect without a new location")
                                 url = following
                                 continue
-                            if response.status_code in {403, 429}:
+                            if response.status_code == 429 or (
+                                response.status_code == 403 and trip_breaker_on_403
+                            ):
                                 delay = min(21600, max(300, saved.get("backoff", 150) * 2))
                                 try:
                                     delay = max(

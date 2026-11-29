@@ -230,6 +230,47 @@ async def test_run_remote_parakeet_raises_busy_on_exit_75(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_run_remote_parakeet_broken_pipe_with_exit_75_raises_busy(tmp_path: Path) -> None:
+    busy_script = tmp_path / "busy_parakeet_eof.py"
+    busy_script.write_text("import sys\nsys.stdin.close()\nsys.exit(75)\n", encoding="utf-8")
+    wav_path = tmp_path / "large_sample.wav"
+    # Large enough to exceed OS pipe buffer and trigger BrokenPipeError during streaming.
+    wav_path.write_bytes(b"RIFF" + b"\x00" * (2 * 1024 * 1024))
+    out_json = tmp_path / "segments.json"
+
+    with pytest.raises(TranscriptionBusyError):
+        await run_remote_parakeet(
+            wav_path,
+            out_json,
+            command=(sys.executable, str(busy_script)),
+            timeout_s=10.0,
+        )
+
+
+def test_lease_job_prioritizes_newest_audio_transcribe_first(tmp_path: Path) -> None:
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    store.enqueue_job(
+        "audio_transcribe",
+        {"source_key": "ex", "external_id": "audio:old", "filing_date": "2016-01-14"},
+    )
+    store.enqueue_job(
+        "audio_transcribe",
+        {"source_key": "ex", "external_id": "audio:new", "filing_date": "2026-11-05"},
+    )
+    store.enqueue_job(
+        "audio_transcribe",
+        {"source_key": "ex", "external_id": "audio:mid", "filing_date": "2025-07-24"},
+    )
+
+    first = store.lease_job("w1")
+    second = store.lease_job("w1")
+    third = store.lease_job("w1")
+    assert first is not None and first["payload"]["external_id"] == "audio:new"
+    assert second is not None and second["payload"]["external_id"] == "audio:mid"
+    assert third is not None and third["payload"]["external_id"] == "audio:old"
+
+
+@pytest.mark.asyncio
 async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path: Path) -> None:
     store = FilingsStore(tmp_path / "filings.sqlite3")
     cas = ContentAddressedStore(tmp_path)

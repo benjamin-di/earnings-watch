@@ -648,3 +648,68 @@ async def test_detail_path_prepared_remarks_split_and_backfill_events(tmp_path: 
     cached = read_cached_ir_asset(tmp_path, pr[0]["id"])
     assert cached is not None
     assert cached[0].read_bytes() == pdf_bytes
+
+
+@pytest.mark.asyncio
+async def test_q4_presentation_403_does_not_trip_breaker_for_event_feed(tmp_path: Path) -> None:
+    from earnings_watch.ir_harvest import discover_q4_ir_assets
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/feed/Presentation.svc/GetPresentationList":
+            return httpx.Response(403, text="Forbidden")
+        if request.url.path == "/feed/Event.svc/GetEventList":
+            return httpx.Response(
+                200,
+                json={
+                    "GetEventListResult": [
+                        {
+                            "Title": "Q3 2026 Earnings Call",
+                            "StartDate": "10/29/2026 16:30:00",
+                            "WebCastLink": "/files/doc_earnings/2026/q3/Full-Call.mp3",
+                            "Attachments": [
+                                {
+                                    "Title": "Q3 2026 Earnings Call Transcript",
+                                    "Url": "https://cdn.example.com/q3-2026-transcript.pdf",
+                                }
+                            ],
+                        }
+                    ]
+                },
+                headers={"content-type": "application/json"},
+            )
+        if request.url.path == "/overview/default.aspx":
+            return httpx.Response(
+                200,
+                text="<html><body>ok</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    transport = Transport(
+        hosts={"ir.example.com", "cdn.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    src = Source(
+        key="q4-403",
+        issuer="Q4 Corp",
+        ticker="Q4C",
+        name="Q4 Corp",
+        calendar_url="https://ir.example.com/overview/default.aspx",
+        fetch="plain",
+        period_scheme="calendar-q",
+        fy_end_month=12,
+    )
+
+    items = await discover_q4_ir_assets(transport, src, today=date(2026, 11, 29))
+    by_cat = {item["category"]: item for item in items}
+    assert by_cat["transcript"]["url"] == "https://cdn.example.com/q3-2026-transcript.pdf"
+    assert (
+        by_cat["audio_replay"]["url"]
+        == "https://ir.example.com/files/doc_earnings/2026/q3/Full-Call.mp3"
+    )
+
+    # Host breaker must remain closed for subsequent requests after Presentation.svc 403.
+    resp = await transport.get("https://ir.example.com/overview/default.aspx")
+    assert resp.status == 200

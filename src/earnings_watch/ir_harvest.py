@@ -550,7 +550,10 @@ async def discover_q4_ir_assets(
 
     async def _get_json(url: str) -> dict[str, Any] | None:
         try:
-            resp = await transport.get(url)
+            try:
+                resp = await transport.get(url, trip_breaker_on_403=False)
+            except TypeError:
+                resp = await transport.get(url)
         except Exception:
             return None
         if resp.status == 304 or not resp.body:
@@ -562,49 +565,6 @@ async def discover_q4_ir_assets(
         return data if isinstance(data, dict) else None
 
     for year in years:
-        pres_url = f"{base}/feed/Presentation.svc/GetPresentationList?" + urlencode(
-            {
-                "LanguageId": 1,
-                "bodyType": 0,
-                "presentationDateFilter": 3,
-                "pageSize": 50,
-                "pageNumber": 0,
-                "year": year,
-            }
-        )
-        payload = await _get_json(pres_url)
-        for item in (payload or {}).get("GetPresentationListResult") or []:
-            if not isinstance(item, dict):
-                continue
-            title = " ".join(html.unescape(str(item.get("Title") or "")).split())
-            dt_info = _parse_q4_datetime(item.get("PresentationDate"))
-            raw_doc = str(item.get("DocumentPath") or "").strip()
-            if not title or dt_info is None or dt_info[0] < cutoff or not raw_doc:
-                continue
-            try:
-                doc_url = public_url(urljoin(base, raw_doc))
-            except ValueError:
-                continue
-            if doc_url in seen_urls:
-                continue
-            seen_urls.add(doc_url)
-            assets.append(
-                {
-                    "id": digest([source.key, doc_url])[:24],
-                    "source_key": source.key,
-                    "event_id": None,
-                    "url": doc_url,
-                    "category": "presentation",
-                    "role": "presentation",
-                    "title": title[:120],
-                    "published_date": dt_info[0].isoformat(),
-                    "period": None,
-                    "evidence": title[:500],
-                    "evidence_url": pres_url,
-                    "first_seen": now_iso,
-                }
-            )
-
         ev_url = f"{base}/feed/Event.svc/GetEventList?" + urlencode(
             {
                 "LanguageId": 1,
@@ -681,6 +641,49 @@ async def discover_q4_ir_assets(
                             "first_seen": now_iso,
                         }
                     )
+
+        pres_url = f"{base}/feed/Presentation.svc/GetPresentationList?" + urlencode(
+            {
+                "LanguageId": 1,
+                "bodyType": 0,
+                "presentationDateFilter": 3,
+                "pageSize": 50,
+                "pageNumber": 0,
+                "year": year,
+            }
+        )
+        payload = await _get_json(pres_url)
+        for item in (payload or {}).get("GetPresentationListResult") or []:
+            if not isinstance(item, dict):
+                continue
+            title = " ".join(html.unescape(str(item.get("Title") or "")).split())
+            dt_info = _parse_q4_datetime(item.get("PresentationDate"))
+            raw_doc = str(item.get("DocumentPath") or "").strip()
+            if not title or dt_info is None or dt_info[0] < cutoff or not raw_doc:
+                continue
+            try:
+                doc_url = public_url(urljoin(base, raw_doc))
+            except ValueError:
+                continue
+            if doc_url in seen_urls:
+                continue
+            seen_urls.add(doc_url)
+            assets.append(
+                {
+                    "id": digest([source.key, doc_url])[:24],
+                    "source_key": source.key,
+                    "event_id": None,
+                    "url": doc_url,
+                    "category": "presentation",
+                    "role": "presentation",
+                    "title": title[:120],
+                    "published_date": dt_info[0].isoformat(),
+                    "period": None,
+                    "evidence": title[:500],
+                    "evidence_url": pres_url,
+                    "first_seen": now_iso,
+                }
+            )
 
         fr_url = f"{base}/feed/FinancialReport.svc/GetFinancialReportList?" + urlencode(
             {
