@@ -446,3 +446,92 @@ async def test_worker_falls_back_to_ir_asset_on_429_and_connect_error(tmp_path: 
     assert res.documents_ingested == 2
     assert set(targets_client.downloaded) == {"asset429", "assettls"}
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_harvest_2hop_retries_browser_ua_on_429_and_uses_browser_links(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from earnings_watch.ir_harvest import harvest_ir_assets
+    from earnings_watch.model.sources import Source
+    from earnings_watch.store.database import Catalogue, initialize
+
+    db_path = tmp_path / "earnings.db"
+    initialize(db_path)
+    cat = Catalogue(db_path)
+    source = Source(
+        key="acme-au",
+        issuer="Acme Holdings",
+        name="Acme Holdings",
+        ticker="ACM",
+        exchange="XASX",
+        fetch="websearch",
+        period_scheme="half-year",
+        fy_end_month=6,
+        calendar_url="https://investors.example.com/key-dates",
+        presentations_url="https://investors.example.com/investor-presentations",
+    )
+    cat.put_source(source)
+    ann_url = "https://investors.example.com/announcements/xyz-fy26-results"
+    cat.put_ir_asset(
+        {
+            "id": "ann1",
+            "source_key": "acme-au",
+            "url": ann_url,
+            "category": "presentation",
+            "role": "presentation",
+            "title": "FY26 Results Presentation",
+            "published_date": "2026-08-20",
+            "period": None,
+            "evidence": "FY26 Results Presentation",
+            "evidence_url": "https://investors.example.com/investor-presentations",
+            "first_seen": "2026-11-29T00:00:00+00:00",
+        }
+    )
+
+    class _UaTransport:
+        async def get(self, url: str, **kwargs):
+            if url == ann_url:
+                if "Mozilla/5.0" not in str(kwargs.get("user_agent") or ""):
+                    req = httpx.Request("GET", url)
+                    raise httpx.HTTPStatusError("429", request=req, response=httpx.Response(429))
+                return SimpleNamespace(
+                    status=200,
+                    url=url,
+                    content_type="text/html; charset=utf-8",
+                    body=b'<html><body><a href="https://cdn.example.com/announcement-pdfs/asx/999.pdf">PDF</a></body></html>',
+                )
+            return SimpleNamespace(status=304, url=url, content_type="text/html", body=b"")
+
+    found, _ = await harvest_ir_assets(cat, source, _UaTransport())  # type: ignore[arg-type]
+    assert any(a["url"] == "https://cdn.example.com/announcement-pdfs/asx/999.pdf" for a in found)
+
+    # Also verify browser.read cap.links fallback when transport raises ConnectError.
+    class _FailingTransport:
+        async def get(self, url: str, **kwargs):
+            del kwargs
+            raise httpx.ConnectError("TLS failure", request=httpx.Request("GET", url))
+
+    class _FakeBrowser:
+        async def read(self, url: str, **kwargs):
+            del kwargs
+            return SimpleNamespace(
+                url=url,
+                text="FY26 Results",
+                links=[
+                    {
+                        "url": "https://cdn.example.com/announcement-pdfs/asx/888.pdf",
+                        "title": "FY26 PDF",
+                    }
+                ],
+            )
+
+    found_browser, _ = await harvest_ir_assets(
+        cat,
+        source,
+        _FailingTransport(),
+        browser=_FakeBrowser(),  # type: ignore[arg-type]
+    )
+    assert any(
+        a["url"] == "https://cdn.example.com/announcement-pdfs/asx/888.pdf" for a in found_browser
+    )

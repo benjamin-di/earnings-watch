@@ -52,6 +52,10 @@ _MAX_PRECACHE_PER_ISSUER_BACKFILL = 25
 _EVENT_DETAIL_RECHECK_DAYS = 14
 _EVENT_DETAIL_PATH_RE = re.compile(r"/(?:event-details|events|detail)(?:/|$)", re.I)
 _ANNOUNCEMENT_DETAIL_PATH_RE = re.compile(r"/announcements?/[^/]+", re.I)
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 _RAW_PDF_URL_RE = re.compile(r"https?://[^\s\"'<>]+\.pdf(?:\?[^\s\"'<>]*)?", re.I)
 _ANNOUNCEMENT_PDF_CATEGORIES = frozenset(
     {
@@ -1120,7 +1124,14 @@ async def harvest_ir_assets(
         detail_html = ""
         detail_final = cand_url
         try:
-            resp = await transport.get(cand_url)
+            try:
+                resp = await transport.get(cand_url)
+            except Exception as first_exc:
+                status = getattr(getattr(first_exc, "response", None), "status_code", 0)
+                if status in {403, 429}:
+                    resp = await transport.get(cand_url, user_agent=_BROWSER_USER_AGENT)
+                else:
+                    raise
             if resp.status == 200 and resp.body and "html" in resp.content_type.lower():
                 detail_final = resp.url
                 detail_html = resp.body.decode("utf-8", errors="replace")
@@ -1131,7 +1142,13 @@ async def harvest_ir_assets(
                 try:
                     cap = await browser.read(cand_url, allow_apex=apex_domains, allow_hosts=hosts)
                     detail_final = cap.url
-                    detail_html = cap.text or ""
+                    link_anchors = "".join(
+                        f'<a href="{html.escape(str(item["url"]), quote=True)}">'
+                        f"{html.escape(str(item.get('title') or ''))}</a>"
+                        for item in (cap.links or ())
+                        if isinstance(item, dict) and item.get("url")
+                    )
+                    detail_html = (cap.text or "") + ("\n" + link_anchors if link_anchors else "")
                 except Exception:
                     continue
             else:
