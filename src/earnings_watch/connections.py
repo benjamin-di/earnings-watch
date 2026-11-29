@@ -1174,7 +1174,7 @@ def create_app(
                 '<div class="company-table-head" aria-hidden="true">'
                 "<span>Company</span><span>Next event</span><span>Alerts</span>"
                 "</div>"
-                f'{"".join(row_items)}</div>'
+                f"{''.join(row_items)}</div>"
                 '<p id="company-no-match" class="empty" hidden>No companies match your filter.</p>'
             )
         else:
@@ -1185,10 +1185,7 @@ def create_app(
             )
 
         body_html = (
-            popovers_html
-            + '<section aria-label="Tracked companies">'
-            + list_block
-            + "</section>"
+            popovers_html + '<section aria-label="Tracked companies">' + list_block + "</section>"
         )
         return body_html, summary_line, header_action
 

@@ -87,9 +87,7 @@ async def test_page_two_people_admission_and_feed_rotation(seeded):
             assert redir.status_code == 308
             assert redir.headers["location"] == expected
             assert redir.headers["cache-control"] == "no-store"
-        assert all(
-            label in page.text for label in ("Calendar", "Manage", "Digests &amp; alerts")
-        )
+        assert all(label in page.text for label in ("Calendar", "Manage", "Digests &amp; alerts"))
         assert 'href="/?view=calendar"' not in page.text
         assert 'popovertarget="calendar-sync-popover"' in page.text
         assert 'id="calendar-sync-popover" popover' in page.text
