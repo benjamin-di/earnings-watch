@@ -32,6 +32,67 @@ _ALLOWED_FORMS = frozenset(
 )
 _ALLOWED_8K_ITEMS = frozenset({"2.02", "7.01", "8.01"})
 
+_SEC_8K_ITEM_LABELS: dict[str, str] = {
+    "1.01": "Material Agreement",
+    "1.02": "Termination of Material Agreement",
+    "2.01": "Acquisition or Disposition",
+    "2.02": "Results of Operations",
+    "2.03": "Direct Financial Obligation",
+    "2.05": "Exit or Disposal",
+    "2.06": "Material Impairments",
+    "3.01": "Delisting Notice",
+    "3.02": "Unregistered Equity Sales",
+    "4.01": "Auditor Change",
+    "4.02": "Non-Reliance on Financials",
+    "5.02": "Leadership / Board",
+    "5.03": "Bylaws / Charter Amendment",
+    "5.07": "Shareholder Vote",
+    "7.01": "Regulation FD Disclosure",
+    "8.01": "Other Events",
+    "9.01": "Financial Statements and Exhibits",
+}
+
+_PERIOD_TITLED_FORMS = frozenset(
+    {"10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "40-F", "40-F/A", "DEF 14A"}
+)
+
+
+def _format_sec_title(
+    form: str,
+    raw_desc: str,
+    *,
+    company_name: str,
+    period_end: str | None,
+    item_set: set[str],
+) -> str:
+    """Format descriptive SEC filing titles when `primaryDocDescription` is bare."""
+    cleaned = (raw_desc or "").strip()
+    upper_cleaned = cleaned.upper()
+    upper_form = form.strip().upper()
+    is_bare = (
+        not cleaned
+        or upper_cleaned == upper_form
+        or upper_cleaned == f"FORM {upper_form}"
+        or cleaned.lower() == f"{company_name} {form}".strip().lower()
+    )
+
+    if upper_form in {"8-K", "8-K/A"} and is_bare and item_set:
+        substantive = sorted(item for item in item_set if item != "9.01")
+        chosen = substantive or sorted(item_set)
+        formatted = [
+            f"Item {code} {_SEC_8K_ITEM_LABELS[code]}"
+            if code in _SEC_8K_ITEM_LABELS
+            else f"Item {code}"
+            for code in chosen
+        ]
+        return f"{form} · {', '.join(formatted)}"
+
+    if upper_form in _PERIOD_TITLED_FORMS and is_bare and period_end:
+        return f"{form} ({period_end})"
+
+    return cleaned or f"{company_name} {form}"
+
+
 _FORM_FAMILY_MAP: dict[str, FormFamily] = {
     "10-K": FormFamily.ANNUAL_REPORT,
     "10-K/A": FormFamily.ANNUAL_REPORT,
@@ -388,10 +449,17 @@ class SecEdgarAdapter:
                     period_end = (
                         str(report_dates[idx]).strip() or None if idx < len(report_dates) else None
                     )
-                    desc = (
+                    raw_desc = (
                         str(primary_descs[idx]).strip()
                         if idx < len(primary_descs) and primary_descs[idx]
-                        else f"{company.name} {form}"
+                        else ""
+                    )
+                    desc = _format_sec_title(
+                        form,
+                        raw_desc,
+                        company_name=company.name,
+                        period_end=period_end,
+                        item_set=item_set,
                     )
                     is_amendment = form.endswith("/A")
                     base_form = form[:-2] if is_amendment else form

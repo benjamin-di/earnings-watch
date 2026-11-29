@@ -86,6 +86,7 @@ def create_mcp_server(
                 person,
                 source_key=source_key,
                 form_family=form_family,
+                exclude_family="webcast" if form_family is None else None,
                 since=since,
                 limit=clamp_limit(limit),
             )

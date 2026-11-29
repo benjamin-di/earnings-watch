@@ -594,3 +594,216 @@ def test_lease_job_dead_letters_expired_lease_at_max_attempts(tmp_path: Path) ->
         assert int(row["attempts"]) == 2
     finally:
         store.close()
+
+
+def test_v2_metadata_cleanup_one_shot_idempotent_and_schema_version_preserved(
+    tmp_path: Path,
+) -> None:
+    import json
+    from datetime import date, timedelta
+
+    from filings_library.store import SCHEMA_VERSION
+
+    db_path = tmp_path / "library.sqlite3"
+    store = FilingsStore(db_path)
+    store.upsert_company(_make_company("acme", "ACME", "Acme Corp"))
+
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    # 1. Webcast with filing_date > today (but <= today+2d so migration #3 does not touch it).
+    store.upsert_document(
+        DocumentRecord(
+            document_id="wc-future",
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="wc-future",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            title="Upcoming Webcast",
+            filing_date=tomorrow,
+            period_end=None,
+            source_url="https://ir.example.com/upcoming-webcast",
+            source_sha256="1" * 64,
+            source_mime="text/html",
+            source_bytes=50,
+            converter_id="webcast-bookmark",
+            converter_version="1.0.0",
+        )
+    )
+    # 2. Bare SEC 10-K title with period_end.
+    store.upsert_document(
+        DocumentRecord(
+            document_id="sec-bare-10k",
+            source_key="acme",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="sec-10k-1",
+            form_type="10-K",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="10-K",
+            filing_date="2026-02-20",
+            period_end="2025-12-31",
+            source_url="https://www.sec.gov/Archives/edgar/data/1/1/10k.htm",
+            source_sha256="2" * 64,
+            source_mime="text/html",
+            source_bytes=100,
+        )
+    )
+    # 3. Duplicate webcast_replay stub + ASR transcript sharing the same (source_key, source_url).
+    shared_url = "https://edge.media-server.com/mmc/p/shared123"
+    store.upsert_document(
+        DocumentRecord(
+            document_id="wc-stub-dup",
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="wc-dup",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            title="Listen to webcast",
+            filing_date="2026-10-29",
+            period_end="2026-09-30",
+            source_url=shared_url,
+            source_sha256="3" * 64,
+            source_mime="text/html",
+            source_bytes=50,
+            converter_id="webcast-bookmark",
+            converter_version="1.0.0",
+        )
+    )
+    store.upsert_document(
+        DocumentRecord(
+            document_id="asr-transcript-dup",
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="wc-dup:asr",
+            form_type="earnings_call_transcript_asr",
+            form_family=FormFamily.TRANSCRIPT,
+            title="Q3 2026 Earnings Call",
+            filing_date="2026-10-29",
+            period_end="2026-09-30",
+            source_url=shared_url,
+            source_sha256="4" * 64,
+            source_mime="audio/wav",
+            source_bytes=200,
+        )
+    )
+    # Simulate a pre-v2 DB by removing the migrations_applied marker before reopen.
+    store.conn.execute("DELETE FROM schema_meta WHERE key = 'migrations_applied'")
+    store.close()
+
+    reopened = FilingsStore(db_path)
+    try:
+        assert SCHEMA_VERSION == 1
+        assert reopened.schema_version() == 1
+        meta_row = reopened.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'migrations_applied'"
+        ).fetchone()
+        assert meta_row is not None
+        assert "v2_metadata_cleanup" in json.loads(str(meta_row["value"]))
+
+        assert reopened.get_document("wc-future").filing_date == "undated"  # type: ignore[union-attr]
+        assert reopened.get_document("sec-bare-10k").title == "10-K (2025-12-31)"  # type: ignore[union-attr]
+        assert reopened.get_document("asr-transcript-dup").supersedes_document_id == "wc-stub-dup"  # type: ignore[union-attr]
+        listed_ids = [d.document_id for d in reopened.list_documents({"acme"}, source_key="acme")]
+        assert "asr-transcript-dup" in listed_ids
+        assert "wc-stub-dup" not in listed_ids
+
+        # Insert another bare SEC 10-Q after v2_metadata_cleanup has run; reopen must NOT re-run it.
+        reopened.upsert_document(
+            DocumentRecord(
+                document_id="sec-bare-10q-post",
+                source_key="acme",
+                adapter=SourceAdapter.SEC_EDGAR,
+                external_id="sec-10q-post",
+                form_type="10-Q",
+                form_family=FormFamily.QUARTERLY_REPORT,
+                title="10-Q",
+                filing_date="2026-05-01",
+                period_end="2026-03-31",
+                source_url="https://www.sec.gov/Archives/edgar/data/1/2/10q.htm",
+                source_sha256="5" * 64,
+                source_mime="text/html",
+                source_bytes=100,
+            )
+        )
+    finally:
+        reopened.close()
+
+    reopened2 = FilingsStore(db_path)
+    try:
+        assert reopened2.get_document("sec-bare-10q-post").title == "10-Q"  # type: ignore[union-attr]
+    finally:
+        reopened2.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_documents_and_service_status_webcast_parity(tmp_path: Path) -> None:
+    import json
+
+    from fastmcp import Client
+
+    from filings_library.mcp_server import _current_subject_var, create_mcp_server
+    from filings_library.service import FilingsService, StaticScopeResolver
+
+    store = FilingsStore(tmp_path / "library.sqlite3")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    store.upsert_company(_make_company("mixed-co", "MIX", "Mixed Co"))
+    store.upsert_company(_make_company("wc-only", "WCO", "Webcast Only Co"))
+
+    store.upsert_document(
+        _make_doc(
+            doc_id="mix-10k",
+            source_key="mixed-co",
+            external_id="10k-1",
+            form_type="10-K",
+            form_family=FormFamily.ANNUAL_REPORT,
+            filing_date="2026-02-15",
+            period_end="2025-12-31",
+        )
+    )
+    store.upsert_document(
+        _make_doc(
+            doc_id="mix-wc",
+            source_key="mixed-co",
+            external_id="wc-1",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            filing_date="2026-11-28",
+        )
+    )
+    store.upsert_document(
+        _make_doc(
+            doc_id="wco-wc",
+            source_key="wc-only",
+            external_id="wc-only-1",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            filing_date="2026-11-20",
+        )
+    )
+
+    service = FilingsService(store, cas, StaticScopeResolver({"alice": {"mixed-co", "wc-only"}}))
+    mcp = create_mcp_server(service)
+    tok = _current_subject_var.set("alice")
+    try:
+        async with Client(mcp) as client:
+            default_res = await client.call_tool(
+                "filings_list_documents", {"source_key": "mixed-co"}
+            )
+            default_docs = json.loads(default_res.content[0].text)
+            assert [d["document_id"] for d in default_docs] == ["mix-10k"]
+
+            wc_res = await client.call_tool(
+                "filings_list_documents",
+                {"source_key": "mixed-co", "form_family": "webcast"},
+            )
+            wc_docs = json.loads(wc_res.content[0].text)
+            assert [d["document_id"] for d in wc_docs] == ["mix-wc"]
+
+        status = await service.status("alice")
+        by_key = {c["source_key"]: c for c in status["companies"]}
+        # Mixed issuer ignores webcast date and reports the 10-K date.
+        assert by_key["mixed-co"]["latest_filing_date"] == "2026-02-15"
+        # Webcast-only issuer falls back to the webcast date.
+        assert by_key["wc-only"]["latest_filing_date"] == "2026-11-20"
+    finally:
+        _current_subject_var.reset(tok)
+        store.close()

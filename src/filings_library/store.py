@@ -283,6 +283,30 @@ class FilingsStore:
         )
         self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
+    def _applied_migrations(self) -> list[str]:
+        row = self._conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'migrations_applied'"
+        ).fetchone()
+        if row is None:
+            return []
+        try:
+            parsed = json.loads(str(row["value"]))
+            return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            return []
+
+    def _has_migration(self, name: str) -> bool:
+        return name in self._applied_migrations()
+
+    def _mark_migration(self, name: str) -> None:
+        applied = self._applied_migrations()
+        if name not in applied:
+            applied.append(name)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('migrations_applied', ?)",
+                (json.dumps(applied),),
+            )
+
     def _run_migrations(self) -> None:
         """Run idempotent startup migrations on existing SQLite state."""
         from filings_library.adapters.sec_edgar import classify_6k_family
@@ -418,6 +442,77 @@ class FilingsStore:
                     "UPDATE documents SET supersedes_document_id = ? WHERE document_id = ?",
                     sup_updates,
                 )
+
+            # 6. One-shot v2_metadata_cleanup migration (tracked in schema_meta).
+            if not self._has_migration("v2_metadata_cleanup"):
+                # 6a. Reset existing webcast rows with filing_date > today to 'undated'.
+                self._conn.execute(
+                    """
+                    UPDATE documents
+                    SET filing_date = 'undated'
+                    WHERE form_family = 'webcast'
+                      AND length(filing_date) = 10
+                      AND substr(filing_date, 5, 1) = '-'
+                      AND substr(filing_date, 8, 1) = '-'
+                      AND filing_date > date('now')
+                    """
+                )
+
+                # 6b. Backfill bare SEC 10-K / 10-Q / 20-F / 40-F / DEF 14A titles with period_end.
+                self._conn.execute(
+                    """
+                    UPDATE documents
+                    SET title = form_type || ' (' || period_end || ')'
+                    WHERE adapter = 'sec_edgar'
+                      AND form_type IN (
+                          '10-K', '10-K/A', '10-Q', '10-Q/A',
+                          '20-F', '20-F/A', '40-F', '40-F/A', 'DEF 14A'
+                      )
+                      AND UPPER(TRIM(title)) = UPPER(TRIM(form_type))
+                      AND period_end IS NOT NULL
+                      AND TRIM(period_end) != ''
+                    """
+                )
+
+                # 6c. Mark duplicate webcast_replay stubs as superseded when an ASR or
+                #     official transcript already exists for the same (source_key, source_url).
+                stub_rows = self._conn.execute(
+                    """
+                    SELECT document_id, source_key, source_url
+                    FROM documents
+                    WHERE form_family = 'webcast'
+                      AND form_type = 'webcast_replay'
+                    """
+                ).fetchall()
+                stub_by_url: dict[tuple[str, str], str] = {}
+                for sr in stub_rows:
+                    canon = canonicalize_source_url(str(sr["source_url"] or ""))
+                    if canon:
+                        stub_by_url[(str(sr["source_key"]), canon)] = str(sr["document_id"])
+
+                if stub_by_url:
+                    transcript_rows = self._conn.execute(
+                        """
+                        SELECT document_id, source_key, source_url
+                        FROM documents
+                        WHERE (form_family = 'transcript' OR form_type = 'earnings_call_transcript_asr')
+                          AND supersedes_document_id IS NULL
+                        """
+                    ).fetchall()
+                    webcast_sup_updates: list[tuple[str, str]] = []
+                    for tr in transcript_rows:
+                        canon = canonicalize_source_url(str(tr["source_url"] or ""))
+                        stub_id = stub_by_url.get((str(tr["source_key"]), canon))
+                        tr_id = str(tr["document_id"])
+                        if stub_id is not None and stub_id != tr_id:
+                            webcast_sup_updates.append((stub_id, tr_id))
+                    if webcast_sup_updates:
+                        self._conn.executemany(
+                            "UPDATE documents SET supersedes_document_id = ? WHERE document_id = ?",
+                            webcast_sup_updates,
+                        )
+
+                self._mark_migration("v2_metadata_cleanup")
 
     def schema_version(self) -> int:
         row = self._conn.execute(
@@ -603,6 +698,123 @@ class FilingsStore:
         ).fetchone()
         return self._row_to_document(row) if row is not None else None
 
+    def update_document_metadata(
+        self,
+        document_id: str,
+        *,
+        title: str | None = None,
+        filing_date: str | None = None,
+        period_end: str | None = None,
+        form_family: FormFamily | str | None = None,
+        form_type: str | None = None,
+        sync_webcast_section: bool = False,
+    ) -> bool:
+        """Update mutable metadata columns on an existing document row."""
+        existing = self.get_document(document_id)
+        if existing is None:
+            return False
+
+        updates: dict[str, Any] = {}
+        if title is not None and title != existing.title:
+            updates["title"] = title
+        if filing_date is not None and filing_date != existing.filing_date:
+            updates["filing_date"] = filing_date
+        if period_end is not None and period_end != existing.period_end:
+            updates["period_end"] = period_end
+        if form_family is not None and str(form_family) != str(existing.form_family):
+            updates["form_family"] = str(form_family)
+        if form_type is not None and form_type != existing.form_type:
+            updates["form_type"] = form_type
+
+        if not updates:
+            return False
+
+        set_clause = ", ".join(f"{col} = ?" for col in updates)
+        params = [*updates.values(), document_id]
+        with self._tx():
+            self._conn.execute(
+                f"UPDATE documents SET {set_clause} WHERE document_id = ?",
+                params,
+            )
+            if (
+                sync_webcast_section
+                and existing.converter_id == "webcast-bookmark"
+                and "title" in updates
+            ):
+                new_title = str(updates["title"])
+                self._conn.execute(
+                    "UPDATE sections SET title = ? WHERE document_id = ?",
+                    (new_title, document_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM fts_chunks WHERE document_id = ?",
+                    (document_id,),
+                )
+                sec_rows = self._conn.execute(
+                    """
+                    SELECT locator, title, markdown
+                    FROM sections
+                    WHERE document_id = ?
+                    ORDER BY ordinal ASC, id ASC
+                    """,
+                    (document_id,),
+                ).fetchall()
+                for sr in sec_rows:
+                    norm_nums = extract_normalized_numbers(f"{sr['title']}\n{sr['markdown']}")
+                    self._conn.execute(
+                        """
+                        INSERT INTO fts_chunks(
+                            title, body, normalized_numbers, document_id, source_key, locator
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sr["title"],
+                            sr["markdown"],
+                            norm_nums,
+                            document_id,
+                            existing.source_key,
+                            sr["locator"],
+                        ),
+                    )
+        return True
+
+    def mark_superseded(self, superseded_document_id: str, superseding_document_id: str) -> None:
+        """Link `superseding_document_id` as superseding `superseded_document_id`."""
+        with self._tx():
+            self._conn.execute(
+                "UPDATE documents SET supersedes_document_id = ? WHERE document_id = ?",
+                (superseded_document_id, superseding_document_id),
+            )
+
+    def find_webcast_stub_by_url(
+        self,
+        source_key: str,
+        source_url: str,
+        *,
+        exclude_document_id: str | None = None,
+    ) -> str | None:
+        """Return document_id of a `webcast_replay` bookmark matching canonical `(source_key, source_url)`."""
+        target = canonicalize_source_url(source_url)
+        if not target:
+            return None
+        rows = self._conn.execute(
+            """
+            SELECT document_id, source_url
+            FROM documents
+            WHERE source_key = ?
+              AND form_family = 'webcast'
+              AND form_type = 'webcast_replay'
+            """,
+            (source_key,),
+        ).fetchall()
+        for r in rows:
+            doc_id = str(r["document_id"])
+            if exclude_document_id is not None and doc_id == exclude_document_id:
+                continue
+            if canonicalize_source_url(str(r["source_url"] or "")) == target:
+                return doc_id
+        return None
+
     def list_documents(
         self,
         allowed_source_keys: Collection[str],
@@ -621,7 +833,14 @@ class FilingsStore:
                 return []
             allowed = [source_key]
 
-        clauses = [f"source_key IN ({','.join('?' for _ in allowed)})"]
+        clauses = [
+            f"source_key IN ({','.join('?' for _ in allowed)})",
+            (
+                "NOT (form_family = 'webcast' AND EXISTS ("
+                "SELECT 1 FROM documents d2 WHERE d2.supersedes_document_id = documents.document_id"
+                "))"
+            ),
+        ]
         params: list[Any] = list(allowed)
         if form_family is not None:
             clauses.append("form_family = ?")

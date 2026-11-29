@@ -591,14 +591,29 @@ class FilingsService:
                 ).fetchall()
                 adapters = [str(r["adapter"]) for r in adapter_rows]
 
-                latest_row = self._store.conn.execute(
-                    """
-                    SELECT MAX(filing_date) AS latest
-                    FROM documents
-                    WHERE source_key = ? AND filing_date != 'undated'
-                    """,
-                    (sk,),
-                ).fetchone()
+                non_webcast_count = sum(
+                    cnt for fam, cnt in counts_by_family.items() if fam != str(FormFamily.WEBCAST)
+                )
+                if non_webcast_count > 0:
+                    latest_row = self._store.conn.execute(
+                        """
+                        SELECT MAX(filing_date) AS latest
+                        FROM documents
+                        WHERE source_key = ?
+                          AND filing_date != 'undated'
+                          AND form_family != 'webcast'
+                        """,
+                        (sk,),
+                    ).fetchone()
+                else:
+                    latest_row = self._store.conn.execute(
+                        """
+                        SELECT MAX(filing_date) AS latest
+                        FROM documents
+                        WHERE source_key = ? AND filing_date != 'undated'
+                        """,
+                        (sk,),
+                    ).fetchone()
                 if latest_row is not None and latest_row["latest"] is not None:
                     latest_filing_date: str | None = str(latest_row["latest"])
                 elif doc_count > 0:

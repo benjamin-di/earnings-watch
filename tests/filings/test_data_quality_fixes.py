@@ -535,3 +535,409 @@ async def test_harvest_2hop_retries_browser_ua_on_429_and_uses_browser_links(tmp
     assert any(
         a["url"] == "https://cdn.example.com/announcement-pdfs/asx/888.pdf" for a in found_browser
     )
+
+
+def test_html_ixbrl_splits_table_formatted_8k_item_heading():
+    from filings_library.extractor.html_ixbrl import extract_html_ixbrl
+
+    html = """
+    <html><body>
+      <p>UNITED STATES SECURITIES AND EXCHANGE COMMISSION</p>
+      <p>FORM 8-K</p>
+      <table>
+        <tr><td>Item 8.01.</td><td>Other Events.</td></tr>
+      </table>
+      <p>On April 25, 2026, Acme Corp authorized a $10 billion share repurchase program.</p>
+      <table>
+        <tr><td>Item 9.01.</td><td>Financial Statements and Exhibits.</td></tr>
+      </table>
+      <table>
+        <tr><th>Exhibit No.</th><th>Description</th></tr>
+        <tr><td>99.1</td><td>Press Release</td></tr>
+      </table>
+    </body></html>
+    """
+    extracted = extract_html_ixbrl(html)
+    locators = [s.locator for s in extracted.sections]
+    assert "item:8.01" in locators
+    assert "item:9.01" in locators
+    item_801 = next(s for s in extracted.sections if s.locator == "item:8.01")
+    assert item_801.title == "Item 8.01. Other Events."
+    assert "$10 billion share repurchase program" in item_801.markdown
+    # Multi-row exhibit table must remain a markdown table, not a heading.
+    item_901 = next(s for s in extracted.sections if s.locator == "item:9.01")
+    assert "| Exhibit No. | Description |" in item_901.markdown
+
+
+@pytest.mark.asyncio
+async def test_sec_edgar_two_tier_titles_for_8k_and_periodic_forms():
+    from filings_library.adapters.sec_edgar import SecEdgarAdapter
+
+    submissions_payload = {
+        "cik": "0000123456",
+        "filings": {
+            "recent": {
+                "form": ["8-K", "8-K", "10-Q", "10-K", "DEF 14A"],
+                "accessionNumber": [
+                    "0000123456-26-000010",
+                    "0000123456-26-000011",
+                    "0000123456-26-000012",
+                    "0000123456-26-000013",
+                    "0000123456-26-000014",
+                ],
+                "filingDate": [
+                    "2026-10-25",
+                    "2026-10-20",
+                    "2026-10-28",
+                    "2026-02-20",
+                    "2026-04-15",
+                ],
+                "reportDate": [
+                    "2026-10-25",
+                    "2026-10-20",
+                    "2026-09-30",
+                    "2025-12-31",
+                    "2026-06-01",
+                ],
+                "primaryDocument": [
+                    "k8-202.htm",
+                    "k8-801.htm",
+                    "q3.htm",
+                    "fy25.htm",
+                    "proxy.htm",
+                ],
+                "primaryDocDescription": [
+                    "8-K",
+                    "",
+                    "10-Q",
+                    "10-K",
+                    "DEF 14A",
+                ],
+                "items": [["2.02", "9.01"], ["8.01"], [], [], []],
+            }
+        },
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "submissions" in str(request.url):
+            return httpx.Response(200, json=submissions_payload)
+        return httpx.Response(404)
+
+    adapter = SecEdgarAdapter(
+        user_agent="Test/1.0 (test@example.com)",
+        transport=httpx.MockTransport(_handler),
+        resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    company = CompanyTarget(
+        source_key="acme", ticker="ACME", exchange="XNAS", name="Acme Corp", sec_cik=123456
+    )
+    cands = await adapter.discover(company, today=date(2026, 11, 29))
+    by_ext = {c.external_id: c for c in cands}
+
+    assert (
+        by_ext["0000123456-26-000010:k8-202.htm"].title == "8-K · Item 2.02 Results of Operations"
+    )
+    assert by_ext["0000123456-26-000011:k8-801.htm"].title == "8-K · Item 8.01 Other Events"
+    assert by_ext["0000123456-26-000012:q3.htm"].title == "10-Q (2026-09-30)"
+    assert by_ext["0000123456-26-000013:fy25.htm"].title == "10-K (2025-12-31)"
+    assert by_ext["0000123456-26-000014:proxy.htm"].title == "DEF 14A (2026-06-01)"
+
+
+@pytest.mark.asyncio
+async def test_worker_reconciles_metadata_and_enriches_sec_8k_titles(tmp_path: Path):
+    from filings_library.extractor.app import ExtractorClient
+    from filings_library.models import ExtractedSection
+    from filings_library.search import search_filings
+
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    company = CompanyTarget(source_key="acme", ticker="ACME", name="Acme Corp", sec_cik=123456)
+    store.upsert_company(company)
+
+    # Seed existing webcast bookmark with stale first_seen date and generic title, plus bare 10-K.
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-webcast-stale",
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="ew-webcast-1",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            title="Listen to webcast",
+            filing_date="2026-11-28",
+            period_end=None,
+            language="en",
+            source_url="https://ir.example.com/webcast-q3",
+            source_sha256="c" * 64,
+            source_mime="text/html",
+            source_bytes=100,
+            refetchable=False,
+            is_amendment=False,
+            converter_id="webcast-bookmark",
+            converter_version="1.0.0",
+            markdown_sha256="d" * 64,
+        )
+    )
+    store.replace_sections(
+        "doc-webcast-stale",
+        [
+            ExtractedSection(
+                locator="section:webcast",
+                title="Listen to webcast",
+                ordinal=0,
+                markdown="## Listen to webcast\n\nOfficial webcast replay.",
+            )
+        ],
+    )
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-10k-bare",
+            source_key="acme",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="sec-10k-bare",
+            form_type="10-K",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="10-K",
+            filing_date="2026-02-20",
+            period_end="2025-12-31",
+            language="en",
+            source_url="https://www.sec.gov/Archives/edgar/data/123456/1/10k.htm",
+            source_sha256="e" * 64,
+            source_mime="text/html",
+            source_bytes=100,
+            refetchable=True,
+            is_amendment=False,
+            converter_id="html-ixbrl",
+            converter_version="1.0.0",
+            markdown_sha256="f" * 64,
+        )
+    )
+
+    ew_cands = [
+        FilingCandidate(
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="ew-webcast-1",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            title="Q3 2026 Earnings Webcast",
+            filing_date="undated",
+            period_end="2026-09-30",
+            source_url="https://ir.example.com/webcast-q3",
+            source_mime="text/html",
+            language="en",
+            refetchable=False,
+            is_amendment=False,
+        )
+    ]
+    sec_cands = [
+        FilingCandidate(
+            source_key="acme",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="sec-10k-bare",
+            form_type="10-K",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="10-K (2025-12-31)",
+            filing_date="2026-02-20",
+            period_end="2025-12-31",
+            source_url="https://www.sec.gov/Archives/edgar/data/123456/1/10k.htm",
+            source_mime="text/html",
+            language="en",
+            refetchable=True,
+            is_amendment=False,
+        ),
+        FilingCandidate(
+            source_key="acme",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="0001-26-0001:k8-801.htm",
+            form_type="8-K",
+            form_family=FormFamily.CURRENT_REPORT,
+            title="8-K · Item 8.01 Other Events",
+            filing_date="2026-10-20",
+            period_end="2026-10-20",
+            source_url="https://www.sec.gov/Archives/edgar/data/123456/2/k8-801.htm",
+            source_mime="text/html",
+            language="en",
+            refetchable=True,
+            is_amendment=False,
+        ),
+        FilingCandidate(
+            source_key="acme",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="0001-26-0002:ex99-1.htm",
+            form_type="8-K EX-99.1",
+            form_family=FormFamily.RESULTS_RELEASE,
+            title="8-K · Item 2.02 Results of Operations (Exhibit 99.1)",
+            filing_date="2026-10-25",
+            period_end="2026-09-30",
+            source_url="https://www.sec.gov/Archives/edgar/data/123456/3/ex99-1.htm",
+            source_mime="text/html",
+            language="en",
+            refetchable=True,
+            is_amendment=False,
+        ),
+    ]
+
+    html_8k = (
+        b"<html><body><p>SECURITIES AND EXCHANGE COMMISSION</p>"
+        b"<table><tr><td>Item 8.01.</td><td>Other Events.</td></tr></table>"
+        b"<h3>Acme Authorizes $15 Billion Share Repurchase Program</h3>"
+        b"<p>The Board of Directors approved the repurchase program.</p></body></html>"
+    )
+    html_ex99 = (
+        b"<html><body><p>Exhibit 99.1</p><p>FOR IMMEDIATE RELEASE</p>"
+        b"<h1>Acme Announces Third Quarter 2026 Financial Results</h1>"
+        b"<p>Revenue increased 18% year over year.</p></body></html>"
+    )
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if "k8-801.htm" in str(req.url):
+            return httpx.Response(200, headers={"content-type": "text/html"}, content=html_8k)
+        if "ex99-1.htm" in str(req.url):
+            return httpx.Response(200, headers={"content-type": "text/html"}, content=html_ex99)
+        return httpx.Response(404)
+
+    res = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=_FakeTargetsClient([company]),  # type: ignore[arg-type]
+        extractor_client=ExtractorClient.in_process(),
+        config=SyncConfig(),
+        sec_adapter=_FakeAdapter(sec_cands),  # type: ignore[arg-type]
+        hkex_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        esef_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        asx_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        earnings_watch_adapter=_FakeAdapter(ew_cands),  # type: ignore[arg-type]
+        download_transport=httpx.MockTransport(_handler),
+        url_resolver=lambda _h, _p: ["93.184.216.34"],
+        today=date(2026, 11, 29),
+    )
+    assert res.documents_ingested == 2
+    assert res.documents_skipped_existing == 2
+
+    # 1. Existing earnings_watch webcast metadata reconciled + section/FTS synced.
+    wc = store.get_document("doc-webcast-stale")
+    assert wc is not None
+    assert wc.title == "Q3 2026 Earnings Webcast"
+    assert wc.filing_date == "undated"
+    assert wc.period_end == "2026-09-30"
+    secs = store.get_sections("doc-webcast-stale")
+    assert secs[0].title == "Q3 2026 Earnings Webcast"
+    fts_hits = search_filings(store, "Q3 2026 Earnings Webcast", allowed_source_keys={"acme"})
+    assert any(h.document_id == "doc-webcast-stale" for h in fts_hits)
+
+    # 2. Existing bare SEC 10-K title reconciled.
+    k10 = store.get_document("doc-10k-bare")
+    assert k10 is not None
+    assert k10.title == "10-K (2025-12-31)"
+
+    # 3. Newly extracted SEC 8-K Item 8.01 and EX-99.1 titles enriched from markdown.
+    docs = store.list_documents({"acme"}, source_key="acme", limit=20)
+    by_ext = {d.external_id: d for d in docs}
+    assert (
+        by_ext["0001-26-0001:k8-801.htm"].title
+        == "8-K · Item 8.01 Other Events: Acme Authorizes $15 Billion Share Repurchase Program"
+    )
+    assert (
+        by_ext["0001-26-0002:ex99-1.htm"].title
+        == "Acme Announces Third Quarter 2026 Financial Results (8-K EX-99.1)"
+    )
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_asr_adopts_resolved_title_over_generic_and_supersedes_webcast_stub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from filings_library import worker as worker_mod
+    from filings_library.models import ExtractedSection
+    from filings_library.webcast import ResolvedWebcastAudio
+
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    company = CompanyTarget(source_key="acme", ticker="ACME", name="Acme Corp")
+    store.upsert_company(company)
+
+    webcast_url = "https://edge.media-server.com/mmc/p/abc12345"
+    store.upsert_document(
+        DocumentRecord(
+            document_id="stub-webcast-1",
+            source_key="acme",
+            adapter=SourceAdapter.EARNINGS_WATCH,
+            external_id="ew-wc-1",
+            form_type="webcast_replay",
+            form_family=FormFamily.WEBCAST,
+            title="Listen to webcast",
+            filing_date="2026-10-29",
+            period_end="2026-09-30",
+            language="en",
+            source_url=webcast_url,
+            source_sha256="1" * 64,
+            source_mime="text/html",
+            source_bytes=64,
+            refetchable=False,
+            is_amendment=False,
+            converter_id="webcast-bookmark",
+            converter_version="1.0.0",
+            markdown_sha256="2" * 64,
+        )
+    )
+
+    async def _fake_resolve(*_args, **_kwargs) -> ResolvedWebcastAudio:
+        return ResolvedWebcastAudio(
+            vendor="media-server",
+            media_url="https://cdn.media-server.com/stream/master.m3u8",
+            is_hls=True,
+            title="Acme Q3 2026 Earnings Call",
+        )
+
+    monkeypatch.setattr(worker_mod, "resolve_webcast_audio", _fake_resolve)
+
+    async def _fake_transcriber(_raw: bytes, _fname: str) -> tuple[bytes, ExtractedDocument]:
+        return (
+            b'{"segments":[{"start":0,"end":5,"text":"Welcome to Q3 earnings."}]}',
+            ExtractedDocument(
+                converter_id="parakeet-asr",
+                converter_version="1.0.0",
+                locator_kind="section",
+                markdown="## Transcript\n\nWelcome to Q3 earnings.\n",
+                sections=[
+                    ExtractedSection(
+                        locator="section:transcript",
+                        title="Transcript",
+                        ordinal=0,
+                        markdown="Welcome to Q3 earnings.",
+                    )
+                ],
+            ),
+        )
+
+    res = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=_FakeTargetsClient([company]),  # type: ignore[arg-type]
+        extractor_client=_FakeExtractorClient(),  # type: ignore[arg-type]
+        config=SyncConfig(enable_webcast_asr=True),
+        sec_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        hkex_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        esef_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        asx_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        earnings_watch_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        url_resolver=lambda _h, _p: ["93.184.216.34"],
+        transcriber=_fake_transcriber,
+        today=date(2026, 11, 29),
+    )
+    assert res.transcriptions_queued == 1
+    assert res.transcriptions_completed == 1
+
+    # ASR transcript adopted Media-Server title over "Listen to webcast" and superseded the stub.
+    asr_doc = store.get_document_by_external_id("acme", SourceAdapter.EARNINGS_WATCH, "ew-wc-1:asr")
+    assert asr_doc is not None
+    assert asr_doc.title == "Acme Q3 2026 Earnings Call"
+    assert asr_doc.supersedes_document_id == "stub-webcast-1"
+
+    # list_documents excludes superseded webcast stubs automatically.
+    listed_ids = [d.document_id for d in store.list_documents({"acme"}, source_key="acme")]
+    assert asr_doc.document_id in listed_ids
+    assert "stub-webcast-1" not in listed_ids
+    store.close()

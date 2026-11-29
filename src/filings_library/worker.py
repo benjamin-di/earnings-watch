@@ -77,6 +77,170 @@ DEFAULT_PER_ISSUER_CAP_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB
 DEFAULT_PER_ISSUER_MAX_DOCS = 500
 _GENERIC_MIME_TYPES = frozenset({"", "application/octet-stream", "binary/octet-stream"})
 
+_GENERIC_TITLES = frozenset(
+    {
+        "",
+        "earnings call transcript",
+        "earnings call",
+        "listen to webcast",
+        "listen to the webcast",
+        "webcast",
+        "webcast replay",
+        "audio replay",
+        "transcript",
+        "pdf",
+        "download",
+        "download pdf",
+        "view",
+        "view pdf",
+        "click here",
+        "listen",
+        "replay",
+    }
+)
+
+_SEC_8K_ITEM_LINE_RE = re.compile(
+    r"^item\s+\d+(?:\.\d+)?\.?\s*(?:other events|regulation fd disclosure|results of operations|"
+    r"financial statements and exhibits|financial statements)?\.?$",
+    re.IGNORECASE,
+)
+_SEC_BOILERPLATE_PREFIXES = (
+    "united states",
+    "securities and exchange commission",
+    "washington, d.c.",
+    "form 8-k",
+    "current report",
+    "pursuant to section",
+    "date of report",
+    "commission file number",
+    "exact name of registrant",
+    "check the appropriate box",
+    "emerging growth company",
+    "indicate by check mark",
+    "registrant's telephone",
+    "registrant’s telephone",
+    "signatures",
+    "signature",
+    "table of contents",
+    "exhibit index",
+    "exhibits",
+    "other events",
+    "regulation fd disclosure",
+    "sec 873",
+    "former name or former address",
+    "title of each class",
+    "trading symbol",
+    "name of each exchange",
+    "written communications pursuant",
+    "soliciting material pursuant",
+    "pre-commencement communications",
+    "state or other jurisdiction",
+    "address of principal executive",
+)
+_EX99_BOILERPLATE_LINES = frozenset(
+    {
+        "exhibit 99.1",
+        "ex-99.1",
+        "ex 99.1",
+        "for immediate release",
+        "press release",
+        "news release",
+        "earnings release",
+    }
+)
+_SEC_TITLE_MAX_LEN = 130
+
+
+def _is_generic_title(title: str | None) -> bool:
+    cleaned = re.sub(r"\s+", " ", (title or "").strip()).lower().rstrip(".:!- ")
+    return cleaned in _GENERIC_TITLES
+
+
+def _clean_md_line(line: str) -> str:
+    text = line.strip()
+    if (
+        not text
+        or text.startswith("<!--")
+        or text.startswith("|")
+        or set(text) <= {"-", "=", "*", "_"}
+    ):
+        return ""
+    text = re.sub(r"^#{1,6}\s+", "", text)
+    text = re.sub(r"^[*_]{1,3}(.+?)[*_]{1,3}$", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _is_sec_boilerplate_line(text: str, *, is_ex99: bool = False) -> bool:
+    low = text.lower().strip(" .:-")
+    if len(low) < 10:
+        return True
+    if not any(ch.isalpha() for ch in low):
+        return True
+    if text.startswith(("☐", "☑", "☒", "[ ]", "[x]", "[X]")):
+        return True
+    if is_ex99:
+        if low in _EX99_BOILERPLATE_LINES or re.match(r"^ex(?:hibit)?[\s-]*99\.?\d*$", low):
+            return True
+    else:
+        if _SEC_8K_ITEM_LINE_RE.match(low):
+            return True
+        if any(low.startswith(prefix) for prefix in _SEC_BOILERPLATE_PREFIXES):
+            return True
+    return False
+
+
+def _extract_first_headline(markdown: str, *, is_ex99: bool = False) -> str | None:
+    for raw_line in markdown.splitlines():
+        cleaned = _clean_md_line(raw_line)
+        if not cleaned:
+            continue
+        if _is_sec_boilerplate_line(cleaned, is_ex99=is_ex99):
+            continue
+        return cleaned
+    return None
+
+
+def _truncate_title(text: str, max_len: int = _SEC_TITLE_MAX_LEN) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 3].rstrip(" ,;:-") + "..."
+
+
+def _enrich_sec_title(form_type: str, title: str, extracted: ExtractedDocument) -> str:
+    """Enrich generic SEC 8-K (Item 8.01 / 7.01) and 8-K EX-99.1 titles from extracted markdown."""
+    upper_form = form_type.strip().upper()
+    if upper_form in {"8-K", "8-K/A"} and (
+        title.endswith("Other Events")
+        or title.endswith("Regulation FD Disclosure")
+        or title.strip().upper() in {"8-K", "8-K/A"}
+    ):
+        # Prefer lines from the substantive item:8.01 / item:7.01 section when present.
+        headline: str | None = None
+        for sec in extracted.sections:
+            if sec.locator in {"item:8.01", "item:7.01"} or sec.locator.startswith(
+                ("item:8.01-", "item:7.01-")
+            ):
+                headline = _extract_first_headline(sec.markdown, is_ex99=False)
+                if headline:
+                    break
+        if not headline:
+            headline = _extract_first_headline(extracted.markdown, is_ex99=False)
+        if headline:
+            return _truncate_title(f"{title}: {headline}")
+        return title
+
+    if upper_form == "8-K EX-99.1" and title.strip().upper().startswith("8-K"):
+        headline = _extract_first_headline(extracted.markdown, is_ex99=True)
+        if headline:
+            suffix = " (8-K EX-99.1)"
+            max_head = _SEC_TITLE_MAX_LEN - len(suffix)
+            trimmed = _truncate_title(headline, max_len=max_head)
+            return f"{trimmed}{suffix}"
+        return title
+
+    return title
+
 
 @dataclass(frozen=True)
 class SyncConfig:
@@ -323,7 +487,7 @@ async def _drain_audio_transcriptions(
                 except (WebcastNotReadyError, WebcastCaptchaRequiredError):
                     store.complete_job(job["id"])
                     continue
-                if resolved.title and (not title or title == "Earnings Call Transcript"):
+                if resolved.title and _is_generic_title(title):
                     title = resolved.title
                 fetched_mime = "application/vnd.apple.mpegurl" if resolved.is_hls else "audio/wav"
                 if transcriber is not None:
@@ -416,6 +580,11 @@ async def _drain_audio_transcriptions(
                 )
                 store.upsert_document(doc_record)
                 store.replace_sections(doc_id, extracted.sections)
+                stub_id = store.find_webcast_stub_by_url(
+                    source_key, source_url, exclude_document_id=doc_id
+                )
+                if stub_id is not None:
+                    store.mark_superseded(stub_id, doc_id)
             store.complete_job(job["id"])
             result.transcriptions_completed += 1
             result.documents_ingested += 1
@@ -505,6 +674,8 @@ async def sync_once(
                 result.errors.append(f"{company.source_key}/{adapter_name}: {exc}")
 
         # Deduplicate against existing DB entries and canonical URLs within this batch first.
+        ref_date = today or date.today()
+        max_allowed_date = (ref_date + timedelta(days=2)).isoformat()
         pending_candidates: list[FilingCandidate] = []
         seen_batch_urls: set[str] = set()
         for cand in candidates:
@@ -512,6 +683,46 @@ async def sync_once(
                 cand.source_key, cand.adapter, cand.external_id
             )
             if existing is not None:
+                if cand.adapter == SourceAdapter.EARNINGS_WATCH:
+                    eff_fdate = cand.filing_date
+                    if (
+                        eff_fdate
+                        and eff_fdate != "undated"
+                        and len(eff_fdate) == 10
+                        and eff_fdate[4:5] == "-"
+                        and eff_fdate > max_allowed_date
+                    ):
+                        eff_fdate = "undated"
+                    new_title = (
+                        existing.title
+                        if _is_generic_title(cand.title) and not _is_generic_title(existing.title)
+                        else cand.title
+                    )
+                    if (
+                        existing.converter_id == "webcast-bookmark"
+                        and cand.form_type == "earnings_call_audio_replay"
+                    ):
+                        new_form_type = existing.form_type
+                        new_form_family = existing.form_family
+                    else:
+                        new_form_type = cand.form_type
+                        new_form_family = cand.form_family
+                    store.update_document_metadata(
+                        existing.document_id,
+                        title=new_title,
+                        filing_date=eff_fdate,
+                        period_end=cand.period_end,
+                        form_family=new_form_family,
+                        form_type=new_form_type,
+                        sync_webcast_section=(existing.converter_id == "webcast-bookmark"),
+                    )
+                elif cand.adapter == SourceAdapter.SEC_EDGAR:
+                    if (
+                        existing.title.strip().upper() == existing.form_type.strip().upper()
+                        and cand.title.strip()
+                        and cand.title.strip().upper() != existing.form_type.strip().upper()
+                    ):
+                        store.update_document_metadata(existing.document_id, title=cand.title)
                 result.documents_skipped_existing += 1
                 continue
             canon_url = canonicalize_source_url(cand.source_url)
@@ -527,8 +738,6 @@ async def sync_once(
         # Apply per_issuer_max_docs budget prioritizing non-CURRENT_REPORT filings first
         # and newest-first within each tier so routine 6-K/8-K spam never starves annual,
         # quarterly, or results filings.
-        ref_date = today or date.today()
-        max_allowed_date = (ref_date + timedelta(days=2)).isoformat()
         sanitized_pending: list[FilingCandidate] = []
         for cand in pending_candidates:
             if (
@@ -729,6 +938,10 @@ async def sync_once(
                 result.errors.append(f"extract {cand.external_id}: {exc}")
                 continue
 
+            doc_title = cand.title
+            if cand.adapter == SourceAdapter.SEC_EDGAR:
+                doc_title = _enrich_sec_title(cand.form_type, doc_title, extracted)
+
             md_bytes = extracted.markdown.encode("utf-8")
             md_quota = store.check_quota(
                 len(raw_bytes) + len(md_bytes),
@@ -770,7 +983,7 @@ async def sync_once(
                 external_id=cand.external_id,
                 form_type=cand.form_type,
                 form_family=cand.form_family,
-                title=cand.title,
+                title=doc_title,
                 filing_date=cand.filing_date,
                 period_end=cand.period_end,
                 language=cand.language,
