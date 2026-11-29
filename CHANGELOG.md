@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.21.1] - 2026-11-29
+
+### Fixed
+- Require positive financial/results signals in `classify_6k_family()` so routine SEC `6-K` filings (e.g., bare `6-K`, dividend declarations, redemption notices, final terms, registration statements) classify as `current_report` instead of `results_release`, with idempotent SQLite startup reclassification.
+- Reject bogus future `filing_date` values (`> today + 2 days`) in `EarningsWatchAdapter` and `worker.py` (with idempotent SQLite startup repair), and sort `undated` rows after dated filings while excluding them from `since=` filters.
+- Evict oldest `current_report` documents when an issuer is at `per_issuer_max_docs` so routine `6-K`/`8-K` volume never starves incoming annual, interim, results, or transcript filings.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.21.0.
+
 ## [0.21.0] - 2026-11-29
 
 ### Added
