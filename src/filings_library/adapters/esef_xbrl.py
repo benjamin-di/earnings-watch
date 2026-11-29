@@ -51,7 +51,7 @@ _KNOWN_ESEF_LANGUAGES = frozenset(
 )
 _URL_LANG_SUFFIX_RE = re.compile(r"[-_]([a-z]{2})(?:[-_][a-z]{2})?\.(?:x?html?)$", re.IGNORECASE)
 _URL_LANG_SEGMENT_RE = re.compile(r"/([a-z]{2})/", re.IGNORECASE)
-_FXO_REV_RE = re.compile(r"/(\d+)$")
+_FXO_REV_RE = re.compile(r"[-/](\d+)$")
 
 
 def _detect_esef_language(report_url: str, attrs: dict[str, Any]) -> str:

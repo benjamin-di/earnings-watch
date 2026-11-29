@@ -439,8 +439,14 @@ function renderCompaniesView() {
     ["quarterly_report", "Quarterly"],
     ["interim_report", "Interim"],
     ["results_release", "Results"],
+    ["presentation", "Presentations"],
+    ["transcript", "Transcripts"],
+    ["databook", "Databooks"],
+    ["webcast", "Webcasts"],
     ["current_report", "Current"],
     ["proxy", "Proxy"],
+    ["circular", "Circulars"],
+    ["offering", "Offerings"],
   ];
 
   main.innerHTML = `
@@ -901,7 +907,9 @@ function renderReaderView() {
   const doc = state.docDetail.document;
   const outline = state.docDetail.outline || [];
   const sec = state.sectionData;
-  const isHtmlRaw = (doc.source_mime || "").toLowerCase().includes("html");
+  const rawMime = (doc.source_mime || "").toLowerCase();
+  const isHtmlRaw = rawMime.includes("html");
+  const isPdfRaw = rawMime.includes("pdf");
   const rawUrl = `/api/documents/${encodeURIComponent(doc.document_id)}/raw`;
 
   const drawerContent =
@@ -961,13 +969,13 @@ function renderReaderView() {
             ? `
           <div class="raw-viewer-wrap">
             ${
-              isHtmlRaw && state.me?.allow_inline_html === false
+              !isPdfRaw && (!isHtmlRaw || state.me?.allow_inline_html === false)
                 ? `
               <div class="raw-notice">
-                <span>Original HTML is download-only on this origin to isolate untrusted markup.</span>
-                <a href="${rawUrl}" download class="btn btn-xs">Download HTML ↓</a>
+                <span>${isHtmlRaw ? "Original HTML is download-only on this origin to isolate untrusted markup." : "Original file is download-only (not directly previewable inline)."}</span>
+                <a href="${rawUrl}" download class="btn btn-xs">Download original ↓</a>
               </div>
-              <div class="empty-state">Use the Structured tab to read inline, or download the original HTML file above.</div>
+              <div class="empty-state">Use the Structured tab to read inline, or download the original file above.</div>
             `
                 : `
               <div class="raw-notice">

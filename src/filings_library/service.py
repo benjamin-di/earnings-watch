@@ -1,4 +1,4 @@
-"""Scoped filings service layer shared by FastMCP server and CLI."""
+"""Scoped filings service layer shared by FastMCP server, Web API, and CLI."""
 
 from __future__ import annotations
 
@@ -6,15 +6,26 @@ import asyncio
 import json
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
 from filings_library.adapters.sec_edgar import query_facts
 from filings_library.cas import ContentAddressedStore
 from filings_library.models import FormFamily
-from filings_library.search import read_document, search_filings
+from filings_library.search import (
+    DocumentNotFoundError,
+    compute_section_diff,
+    count_query_hits,
+    expand_sections_for_reader,
+    find_previous_document_id,
+    format_display_form_type,
+    read_document,
+    search_filings,
+    transcript_origin_for,
+)
 from filings_library.store import FilingsStore
 from filings_library.targets_client import LibraryTargetsClient
+from filings_library.xbrl import build_xbrl_statements
 
 T = TypeVar("T")
 
@@ -146,6 +157,21 @@ class FilingsService:
         keys = await self._scope_resolver.allowed_source_keys(person)
         return set(keys)
 
+    def _resolve_identifier_sync(self, allowed: set[str], identifier: str) -> str | None:
+        """Resolve a `source_key` or case-insensitive `ticker` strictly within `allowed`."""
+        cleaned = (identifier or "").strip()
+        if not cleaned or not allowed:
+            return None
+        if cleaned in allowed:
+            return cleaned
+        low = cleaned.lower()
+        for company in self._store.list_companies(allowed):
+            if company.source_key.lower() == low:
+                return company.source_key
+            if company.ticker and company.ticker.lower() == low:
+                return company.source_key
+        return None
+
     async def health_check(self) -> bool:
         """Verify SQLite liveness via a lightweight `SELECT 1` off the event loop."""
 
@@ -182,9 +208,14 @@ class FilingsService:
         bounded_limit = clamp_limit(limit)
 
         def _query() -> list[dict[str, Any]]:
+            resolved_key: str | None = None
+            if source_key is not None:
+                resolved_key = self._resolve_identifier_sync(allowed, source_key)
+                if resolved_key is None:
+                    return []
             docs = self._store.list_documents(
                 allowed,
-                source_key=source_key,
+                source_key=resolved_key,
                 form_family=form_family,
                 since=since,
                 limit=bounded_limit,
@@ -200,6 +231,8 @@ class FilingsService:
         *,
         source_key: str | None = None,
         form_family: FormFamily | str | None = None,
+        form_families: Sequence[FormFamily | str] | None = None,
+        language: str | None = None,
         since: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
@@ -208,12 +241,19 @@ class FilingsService:
         bounded_limit = clamp_limit(limit)
 
         def _query() -> list[dict[str, Any]]:
+            resolved_key: str | None = None
+            if source_key is not None:
+                resolved_key = self._resolve_identifier_sync(allowed, source_key)
+                if resolved_key is None:
+                    return []
             citations = search_filings(
                 self._store,
                 query,
                 allowed_source_keys=allowed,
-                source_key=source_key,
+                source_key=resolved_key,
                 form_family=form_family,
+                form_families=form_families,
+                language=language,
                 since=since,
                 limit=bounded_limit,
             )
@@ -229,6 +269,7 @@ class FilingsService:
         start_locator: str | None = None,
         end_locator: str | None = None,
         max_chars: int = 24000,
+        char_offset: int = 0,
     ) -> dict[str, Any]:
         """Read bounded sections of a document within `person`'s allowed scope."""
         allowed = await self._allowed_keys(person)
@@ -242,7 +283,214 @@ class FilingsService:
                 start_locator=start_locator,
                 end_locator=end_locator,
                 max_chars=bounded_max_chars,
+                char_offset=char_offset,
             )
+
+        return await self._run_db(_query)
+
+    async def outline(
+        self,
+        person: str,
+        document_id: str,
+        *,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a document's unified section/chunk TOC and peer links within `person`'s scope."""
+        allowed = await self._allowed_keys(person)
+        clean_query = (query or "").strip()
+
+        def _query() -> dict[str, Any]:
+            doc = self._store.get_document(document_id)
+            if doc is None or doc.source_key not in allowed:
+                raise DocumentNotFoundError(f"Document not found: {document_id}")
+            expanded = expand_sections_for_reader(self._store.get_sections(document_id))
+            company = self._store.get_company(doc.source_key)
+            peer_docs = self._store.list_documents(
+                {doc.source_key},
+                source_key=doc.source_key,
+                form_family=doc.form_family,
+                limit=50,
+            )
+            prev_doc_id = find_previous_document_id(peer_docs, doc)
+            outline_items = [
+                {
+                    "locator": s.locator,
+                    "title": s.title,
+                    "ordinal": s.ordinal,
+                    "chars": len(s.markdown),
+                    "ocr_used": s.ocr_used,
+                    "hit_count": count_query_hits(s.markdown, clean_query) if clean_query else 0,
+                }
+                for s in expanded
+            ]
+            return {
+                "document": {
+                    **doc.model_dump(),
+                    "display_form_type": format_display_form_type(doc.form_type, str(doc.adapter)),
+                    "transcript_origin": transcript_origin_for(doc.form_type, str(doc.form_family)),
+                    "ticker": company.ticker if company else "",
+                    "company_name": company.name if company else doc.source_key,
+                    "prev_document_id": prev_doc_id,
+                    "peer_documents": [
+                        {
+                            "document_id": p.document_id,
+                            "filing_date": p.filing_date,
+                            "period_end": p.period_end,
+                            "display_form_type": format_display_form_type(
+                                p.form_type, str(p.adapter)
+                            ),
+                        }
+                        for p in peer_docs
+                        if p.document_id != doc.document_id
+                    ][:12],
+                },
+                "total_sections": len(outline_items),
+                "total_chars": sum(item["chars"] for item in outline_items),
+                "total_hits": sum(item["hit_count"] for item in outline_items),
+                "outline": outline_items,
+            }
+
+        return await self._run_db(_query)
+
+    async def diff(
+        self,
+        person: str,
+        document_id: str,
+        *,
+        other_document_id: str | None = None,
+        locator: str | None = None,
+        changes_only: bool = True,
+    ) -> dict[str, Any]:
+        """Compute a word-level redline diff between two authorized filings."""
+        allowed = await self._allowed_keys(person)
+        clean_loc = (locator or "").strip()
+
+        def _query() -> dict[str, Any]:
+            new_doc = self._store.get_document(document_id)
+            if new_doc is None or new_doc.source_key not in allowed:
+                raise DocumentNotFoundError(f"Document not found: {document_id}")
+
+            target_old_id = (other_document_id or "").strip() or None
+            if target_old_id is None:
+                peer_docs = self._store.list_documents(
+                    {new_doc.source_key},
+                    source_key=new_doc.source_key,
+                    form_family=new_doc.form_family,
+                    limit=50,
+                )
+                target_old_id = find_previous_document_id(peer_docs, new_doc)
+                if target_old_id is None:
+                    raise DocumentNotFoundError(
+                        f"No prior {new_doc.form_family.value} filing found to diff against {document_id}"
+                    )
+
+            old_doc = self._store.get_document(target_old_id)
+            if old_doc is None or old_doc.source_key not in allowed:
+                raise DocumentNotFoundError(f"Document not found: {target_old_id}")
+
+            new_secs = expand_sections_for_reader(self._store.get_sections(document_id))
+            old_secs = expand_sections_for_reader(self._store.get_sections(target_old_id))
+            new_match = next(
+                (s for s in new_secs if s.locator == clean_loc or s.parent_locator == clean_loc),
+                new_secs[0] if new_secs else None,
+            )
+            old_match = next(
+                (
+                    s
+                    for s in old_secs
+                    if new_match is not None
+                    and (
+                        s.locator == new_match.locator
+                        or s.parent_locator == new_match.parent_locator
+                        or (s.title and s.title.lower() == new_match.title.lower())
+                    )
+                ),
+                None,
+            )
+            diff_payload = compute_section_diff(
+                old_match.markdown if old_match else "",
+                new_match.markdown if new_match else "",
+                changes_only=changes_only,
+            )
+            return {
+                "new_document_id": document_id,
+                "old_document_id": target_old_id,
+                "new_filing_date": new_doc.filing_date,
+                "old_filing_date": old_doc.filing_date,
+                "locator": new_match.locator if new_match else clean_loc,
+                "matched_old_locator": old_match.locator if old_match else None,
+                "changes_only": changes_only,
+                **diff_payload,
+            }
+
+        return await self._run_db(_query)
+
+    async def statements(
+        self,
+        person: str,
+        source_key: str,
+        *,
+        periodicity: Literal["annual", "quarterly"] = "annual",
+        max_periods: int = 8,
+    ) -> dict[str, Any]:
+        """Return standardized annual or quarterly XBRL financial statements for one issuer."""
+        allowed = await self._allowed_keys(person)
+        bounded_periods = max(1, min(int(max_periods), 20))
+        norm_periodicity: Literal["annual", "quarterly"] = (
+            "quarterly" if str(periodicity).strip().lower() == "quarterly" else "annual"
+        )
+
+        def _query() -> dict[str, Any]:
+            resolved = self._resolve_identifier_sync(allowed, source_key)
+            if resolved is None:
+                raise DocumentNotFoundError(f"Company not found: {source_key}")
+            company = self._store.get_company(resolved)
+            meta = self._store.get_company_facts(resolved)
+            if meta is None or not self._cas.has(str(meta["facts_sha256"])):
+                return {
+                    "source_key": resolved,
+                    "ticker": company.ticker if company else "",
+                    "name": company.name if company else resolved,
+                    "periodicity": norm_periodicity,
+                    "has_facts": False,
+                    "periods": [],
+                    "rows": [],
+                }
+            facts_json = json.loads(self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8"))
+            # Query annual/quarterly docs directly so >200 current_reports never truncate 10-K/20-F links.
+            accn_rows = self._store.conn.execute(
+                """
+                SELECT document_id, external_id
+                FROM documents
+                WHERE source_key = ?
+                  AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
+                ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+                """,
+                (resolved,),
+            ).fetchall()
+            doc_id_by_accn: dict[str, str] = {}
+            for r in accn_rows:
+                ext = str(r["external_id"] or "")
+                did = str(r["document_id"])
+                doc_id_by_accn.setdefault(ext, did)
+                if ":" in ext:
+                    doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
+            stmts = build_xbrl_statements(
+                facts_json,
+                doc_id_by_accn=doc_id_by_accn,
+                max_periods=bounded_periods,
+                periodicity=norm_periodicity,
+            )
+            return {
+                "source_key": resolved,
+                "ticker": company.ticker if company else "",
+                "name": company.name if company else resolved,
+                "cik": int(meta["cik"]),
+                "fetched_at": str(meta["fetched_at"]),
+                "periodicity": norm_periodicity,
+                "has_facts": True,
+                **stmts,
+            }
 
         return await self._run_db(_query)
 
@@ -253,6 +501,7 @@ class FilingsService:
         *,
         source_keys: Sequence[str] | None = None,
         periods: Sequence[str] | None = None,
+        forms: Sequence[str] | None = None,
         limit_per_company: int = 8,
     ) -> list[dict[str, Any]]:
         """Query cached SEC XBRL `companyfacts` across `person`'s allowed companies."""
@@ -261,15 +510,20 @@ class FilingsService:
             return []
         bounded_limit = clamp_limit_per_company(limit_per_company)
 
-        if source_keys is not None:
-            target_keys = sorted(k for k in set(source_keys) if k in allowed)
-        else:
-            target_keys = sorted(allowed)
-
-        if not target_keys:
-            return []
-
         def _query() -> list[dict[str, Any]]:
+            if source_keys is not None:
+                resolved_set: set[str] = set()
+                for raw_key in source_keys:
+                    rk = self._resolve_identifier_sync(allowed, raw_key)
+                    if rk is not None:
+                        resolved_set.add(rk)
+                target_keys = sorted(resolved_set)
+            else:
+                target_keys = sorted(allowed)
+
+            if not target_keys:
+                return []
+
             results: list[dict[str, Any]] = []
             for sk in target_keys:
                 meta = self._store.get_company_facts(sk)
@@ -281,8 +535,14 @@ class FilingsService:
                 raw_bytes = self._cas.get_bytes(facts_sha)
                 facts_json = json.loads(raw_bytes.decode("utf-8"))
                 company = self._store.get_company(sk)
-                matched = query_facts(facts_json, concepts, periods=periods)
-                for row in matched[:bounded_limit]:
+                matched = query_facts(
+                    facts_json,
+                    concepts,
+                    periods=periods,
+                    forms=forms,
+                    limit_per_concept=bounded_limit,
+                )
+                for row in matched:
                     enriched = dict(row)
                     enriched["source_key"] = sk
                     enriched["ticker"] = company.ticker if company else ""
@@ -330,14 +590,19 @@ class FilingsService:
                 adapters = [str(r["adapter"]) for r in adapter_rows]
 
                 latest_row = self._store.conn.execute(
-                    "SELECT MAX(filing_date) AS latest FROM documents WHERE source_key = ?",
+                    """
+                    SELECT MAX(filing_date) AS latest
+                    FROM documents
+                    WHERE source_key = ? AND filing_date != 'undated'
+                    """,
                     (sk,),
                 ).fetchone()
-                latest_filing_date = (
-                    str(latest_row["latest"])
-                    if latest_row is not None and latest_row["latest"] is not None
-                    else None
-                )
+                if latest_row is not None and latest_row["latest"] is not None:
+                    latest_filing_date: str | None = str(latest_row["latest"])
+                elif doc_count > 0:
+                    latest_filing_date = "undated"
+                else:
+                    latest_filing_date = None
 
                 has_facts = self._store.get_company_facts(sk) is not None
                 webcast_rows = self._store.conn.execute(

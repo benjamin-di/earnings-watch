@@ -365,6 +365,9 @@ async def test_company_brief_mcp_full_and_degraded_modes(tmp_path: Path):
             assert payload["filings"]["available"] is True
             assert payload["filings"]["document_count"] == 2
             assert payload["filings"]["pack_coverage"]["slots"]["filing"] is True
+            assert "annual_report" in payload["filings"]["latest_by_family"]
+            assert payload["filings"]["latest_by_family"]["annual_report"][0]["display_form_type"]
+            assert payload["filings"]["financials"]["has_facts"] is False
             assert payload["news"]["available"] is True
             assert payload["news"]["mode"] == "regulatory_v0"
             assert len(payload["news"]["items"]) == 1

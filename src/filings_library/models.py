@@ -167,6 +167,9 @@ class Citation(BaseModel):
     document_id: str
     source_key: str
     form_type: str
+    form_family: str = ""
+    title: str = ""
+    display_form_type: str = ""
     period_end: str | None = None
     filing_date: str
     source_sha256: str

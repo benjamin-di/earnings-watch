@@ -89,6 +89,7 @@ class SyncConfig:
     max_transcriptions_per_sync: int = 5
     enable_webcast_asr: bool = False
     webcast_guestbook_email: str | None = None
+    company_facts_ttl_seconds: float = 86400.0
 
 
 @dataclass
@@ -540,6 +541,7 @@ async def sync_once(
         # Process the selected batch oldest-first (and base forms before amendments)
         # so amendment `supersedes_document_id` links still resolve cleanly.
         selected_candidates.sort(key=lambda c: (c.is_amendment, c.filing_date, c.external_id))
+        sec_docs_ingested_for_company = 0
 
         for cand in selected_candidates:
             if store.count_documents_for_issuer(company.source_key) >= cfg.per_issuer_max_docs:
@@ -769,35 +771,57 @@ async def sync_once(
                 result.errors.append(f"persist {cand.external_id}: {exc}")
                 continue
             result.documents_ingested += 1
+            if cand.adapter == SourceAdapter.SEC_EDGAR:
+                sec_docs_ingested_for_company += 1
 
         # Fetch SEC XBRL companyfacts if company has a CIK and SEC adapter is active.
         if sec is not None and company.sec_cik is not None:
-            try:
-                facts_json = await sec.fetch_company_facts(company.sec_cik)
-                facts_bytes = json.dumps(facts_json, sort_keys=True).encode("utf-8")
-                facts_quota = store.check_quota(
-                    len(facts_bytes),
-                    source_key=company.source_key,
-                    global_cap_bytes=cfg.global_cap_bytes,
-                    per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
-                    cas_bytes=cas.total_bytes(),
-                )
-                if facts_quota.allowed:
-                    facts_sha256 = cas.put_bytes(facts_bytes)
-                    store.put_artifact(
-                        source_sha256=facts_sha256,
-                        kind=ArtifactKind.FACTS_JSON,
-                        converter_id="sec-companyfacts",
-                        converter_version="1.0.0",
-                        artifact_sha256=facts_sha256,
-                        byte_size=len(facts_bytes),
+            should_fetch_facts = True
+            if sec_docs_ingested_for_company == 0 and cfg.company_facts_ttl_seconds > 0:
+                existing_facts = store.get_company_facts(company.source_key)
+                if existing_facts is not None and cas.has(str(existing_facts["facts_sha256"])):
+                    fetched_raw = str(existing_facts.get("fetched_at") or "").strip()
+                    if fetched_raw:
+                        try:
+                            from datetime import UTC, datetime
+
+                            fetched_dt = datetime.fromisoformat(fetched_raw.replace("Z", "+00:00"))
+                            if fetched_dt.tzinfo is None:
+                                fetched_dt = fetched_dt.replace(tzinfo=UTC)
+                            age_s = (datetime.now(tz=UTC) - fetched_dt).total_seconds()
+                            if 0 <= age_s < cfg.company_facts_ttl_seconds:
+                                should_fetch_facts = False
+                        except ValueError:
+                            pass
+            if should_fetch_facts:
+                try:
+                    facts_json = await sec.fetch_company_facts(company.sec_cik)
+                    facts_bytes = json.dumps(facts_json, sort_keys=True).encode("utf-8")
+                    facts_quota = store.check_quota(
+                        len(facts_bytes),
+                        source_key=company.source_key,
+                        global_cap_bytes=cfg.global_cap_bytes,
+                        per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
+                        cas_bytes=cas.total_bytes(),
                     )
-                    store.upsert_company_facts(company.source_key, company.sec_cik, facts_sha256)
-                    result.facts_updated += 1
-                else:
-                    result.documents_skipped_quota += 1
-            except Exception as exc:
-                result.errors.append(f"{company.source_key}/companyfacts: {exc}")
+                    if facts_quota.allowed:
+                        facts_sha256 = cas.put_bytes(facts_bytes)
+                        store.put_artifact(
+                            source_sha256=facts_sha256,
+                            kind=ArtifactKind.FACTS_JSON,
+                            converter_id="sec-companyfacts",
+                            converter_version="1.0.0",
+                            artifact_sha256=facts_sha256,
+                            byte_size=len(facts_bytes),
+                        )
+                        store.upsert_company_facts(
+                            company.source_key, company.sec_cik, facts_sha256
+                        )
+                        result.facts_updated += 1
+                    else:
+                        result.documents_skipped_quota += 1
+                except Exception as exc:
+                    result.errors.append(f"{company.source_key}/companyfacts: {exc}")
 
     if cfg.enable_webcast_asr:
         _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)

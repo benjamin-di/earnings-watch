@@ -481,6 +481,8 @@ def query_facts(
     concepts: Sequence[str],
     periods: Sequence[str] | None = None,
     *,
+    forms: Sequence[str] | None = None,
+    limit_per_concept: int | None = None,
     taxonomy: str = "us-gaap",
 ) -> list[dict[str, Any]]:
     """Query structured numeric facts from SEC XBRL `companyfacts` JSON."""
@@ -489,6 +491,7 @@ def query_facts(
         return []
 
     period_filters = {p.strip().upper() for p in periods} if periods else None
+    form_filters = {f.strip().upper() for f in forms if f.strip()} if forms else None
     taxonomy_order = [taxonomy] + [t for t in facts_root.keys() if t != taxonomy]
     results: list[dict[str, Any]] = []
 
@@ -508,11 +511,15 @@ def query_facts(
         if not isinstance(units, dict):
             continue
 
+        concept_rows: list[dict[str, Any]] = []
         for unit_name, entries in units.items():
             if not isinstance(entries, list):
                 continue
             for entry in entries:
                 if not isinstance(entry, dict):
+                    continue
+                form_val = str(entry.get("form") or "").strip()
+                if form_filters is not None and form_val.upper() not in form_filters:
                     continue
                 fy = entry.get("fy")
                 fp = str(entry.get("fp") or "").upper()
@@ -529,7 +536,7 @@ def query_facts(
                             candidates_keys.add(f"{fp}-{fy_s}")
                     if not (candidates_keys & period_filters):
                         continue
-                results.append(
+                concept_rows.append(
                     {
                         "concept": concept,
                         "taxonomy": matched_tax,
@@ -544,6 +551,14 @@ def query_facts(
                         "accn": entry.get("accn"),
                     }
                 )
+
+        concept_rows.sort(
+            key=lambda r: (str(r.get("end") or ""), str(r.get("filed") or "")),
+            reverse=True,
+        )
+        if limit_per_concept is not None:
+            concept_rows = concept_rows[:limit_per_concept]
+        results.extend(concept_rows)
 
     results.sort(key=lambda r: (str(r.get("end") or ""), str(r.get("filed") or "")), reverse=True)
     return results

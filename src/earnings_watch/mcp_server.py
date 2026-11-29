@@ -288,9 +288,25 @@ def create(settings: Settings) -> FastMCP:
             db_path = settings.filings_data_dir / "filings.sqlite3"
             if db_path.is_file():
                 try:
+                    from filings_library.cas import ContentAddressedStore
+                    from filings_library.search import format_display_form_type
                     from filings_library.service import compute_pack_coverage
                     from filings_library.store import FilingsStore
+                    from filings_library.web_api import build_viewer_url
+                    from filings_library.xbrl import build_xbrl_statements
 
+                    public_filings_base = (
+                        settings.public_url.rstrip("/") if settings.public_url else None
+                    )
+                    pillar_families = (
+                        "annual_report",
+                        "quarterly_report",
+                        "interim_report",
+                        "results_release",
+                        "presentation",
+                        "transcript",
+                        "proxy",
+                    )
                     fstore = FilingsStore.open_readonly(db_path)
                     try:
                         all_docs = fstore.list_all_documents([source_key])
@@ -299,6 +315,8 @@ def create(settings: Settings) -> FastMCP:
                         adapters_set: set[str] = set()
                         webcast_urls: list[str] = []
                         news_docs: list[Any] = []
+                        by_family: dict[str, list[dict[str, Any]]] = {}
+                        doc_id_by_accn: dict[str, str] = {}
                         for d in all_docs:
                             fam = str(d.form_family.value)
                             counts[fam] = counts.get(fam, 0) + 1
@@ -307,9 +325,58 @@ def create(settings: Settings) -> FastMCP:
                                 webcast_urls.append(d.source_url)
                             if fam == "current_report" and len(news_docs) < 10:
                                 news_docs.append(d)
+                            if fam in pillar_families:
+                                bucket = by_family.setdefault(fam, [])
+                                if len(bucket) < 2:
+                                    bucket.append(
+                                        {
+                                            "document_id": d.document_id,
+                                            "form_type": d.form_type,
+                                            "display_form_type": format_display_form_type(
+                                                d.form_type, str(d.adapter.value)
+                                            ),
+                                            "title": d.title,
+                                            "filing_date": d.filing_date,
+                                            "period_end": d.period_end,
+                                            "viewer_url": build_viewer_url(
+                                                public_filings_base, d.document_id
+                                            ),
+                                        }
+                                    )
+                            if fam in {
+                                "annual_report",
+                                "quarterly_report",
+                                "interim_report",
+                                "financial_statements",
+                            }:
+                                ext = d.external_id
+                                doc_id_by_accn.setdefault(ext, d.document_id)
+                                if ":" in ext:
+                                    doc_id_by_accn.setdefault(ext.split(":", 1)[0], d.document_id)
                         adapters = sorted(adapters_set)
+                        facts_meta = fstore.get_company_facts(source_key)
                     finally:
                         fstore.close()
+
+                    financials_snapshot: dict[str, Any] = {"has_facts": False}
+                    if facts_meta is not None:
+                        fcas = ContentAddressedStore(settings.filings_data_dir, readonly=True)
+                        fsha = str(facts_meta["facts_sha256"])
+                        if fcas.has(fsha):
+                            facts_json = json.loads(fcas.get_bytes(fsha).decode("utf-8"))
+                            stmts = build_xbrl_statements(
+                                facts_json,
+                                doc_id_by_accn=doc_id_by_accn,
+                                max_periods=5,
+                                periodicity="annual",
+                            )
+                            financials_snapshot = {
+                                "has_facts": True,
+                                "cik": int(facts_meta["cik"]),
+                                "fetched_at": str(facts_meta["fetched_at"]),
+                                **stmts,
+                            }
+
                     filings_section = {
                         "available": True,
                         "document_count": sum(counts.values()),
@@ -317,14 +384,20 @@ def create(settings: Settings) -> FastMCP:
                         "pack_coverage": compute_pack_coverage(
                             counts, adapters=adapters, webcast_urls=webcast_urls
                         ),
+                        "latest_by_family": by_family,
+                        "financials": financials_snapshot,
                         "latest_documents": [
                             {
                                 "document_id": d.document_id,
                                 "form_type": d.form_type,
+                                "display_form_type": format_display_form_type(
+                                    d.form_type, str(d.adapter.value)
+                                ),
                                 "form_family": str(d.form_family.value),
                                 "title": d.title,
                                 "filing_date": d.filing_date,
                                 "period_end": d.period_end,
+                                "viewer_url": build_viewer_url(public_filings_base, d.document_id),
                             }
                             for d in docs
                         ],

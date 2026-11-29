@@ -6,16 +6,11 @@ Zero write/upload endpoints; raw HTML responses are strictly sandboxed via CSP.
 
 from __future__ import annotations
 
-import difflib
 import hashlib
-import html
-import json
 import re
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from datetime import date
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlencode
 
 from signin_window.connections import Suite
@@ -26,111 +21,42 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import BaseRoute, Route
 
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
-from filings_library.models import DocumentRecord, ExtractedSection
+from filings_library.models import DocumentRecord
+from filings_library.search import (
+    LARGE_SECTION_CHUNK_THRESHOLD,
+    TARGET_CHUNK_CHARS,
+    DocumentNotFoundError,
+    VirtualSection,
+    compute_section_diff,
+    count_query_hits,
+    expand_sections_for_reader,
+    format_display_form_type,
+    transcript_origin_for,
+)
+from filings_library.search import (
+    find_previous_document_id as _find_previous_document_id,
+)
 from filings_library.service import FilingsService, clamp_limit
 from filings_library.targets_client import HubUnavailableError
+from filings_library.xbrl import STANDARD_XBRL_METRICS, build_xbrl_statements
+
+__all__ = [
+    "LARGE_SECTION_CHUNK_THRESHOLD",
+    "STANDARD_XBRL_METRICS",
+    "TARGET_CHUNK_CHARS",
+    "VirtualSection",
+    "WebAuthResolver",
+    "build_viewer_url",
+    "build_web_routes",
+    "build_xbrl_statements",
+    "compute_section_diff",
+    "count_query_hits",
+    "expand_sections_for_reader",
+    "format_display_form_type",
+    "transcript_origin_for",
+]
 
 WEB_STATIC_DIR = Path(__file__).resolve().parent / "web_static"
-
-# Chunk threshold for very large single-section documents (e.g. 100+ MB ESEF annual reports).
-LARGE_SECTION_CHUNK_THRESHOLD = 48_000
-TARGET_CHUNK_CHARS = 32_000
-
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_WS_RE = re.compile(r"\s+")
-_HEADING_LINE_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$", re.MULTILINE)
-_HKEX_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
-_WORD_TOKEN_RE = re.compile(r"\S+\s*")
-
-# Standardized US-GAAP + IFRS XBRL financial statement lines (ordered for analyst display).
-STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
-    (
-        "revenue",
-        "Revenue",
-        "income",
-        (
-            "Revenues",
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "RevenueFromContractWithCustomerIncludingAssessedTax",
-            "SalesRevenueNet",
-            "SalesRevenueGoodsNet",
-            "Revenue",
-        ),
-    ),
-    (
-        "gross_profit",
-        "Gross Profit",
-        "income",
-        ("GrossProfit",),
-    ),
-    (
-        "operating_income",
-        "Operating Income",
-        "income",
-        ("OperatingIncomeLoss", "ProfitLossFromOperatingActivities"),
-    ),
-    (
-        "net_income",
-        "Net Income",
-        "income",
-        ("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent"),
-    ),
-    (
-        "eps_diluted",
-        "Diluted EPS",
-        "income",
-        ("EarningsPerShareDiluted", "DilutedEarningsLossPerShare"),
-    ),
-    (
-        "operating_cash_flow",
-        "Operating Cash Flow",
-        "cashflow",
-        (
-            "NetCashProvidedByUsedInOperatingActivities",
-            "CashFlowsFromUsedInOperatingActivities",
-        ),
-    ),
-    (
-        "capex",
-        "Capital Expenditures",
-        "cashflow",
-        (
-            "PaymentsToAcquirePropertyPlantAndEquipment",
-            "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
-        ),
-    ),
-    (
-        "cash",
-        "Cash & Equivalents",
-        "balance",
-        (
-            "CashAndCashEquivalentsAtCarryingValue",
-            "CashAndCashEquivalents",
-        ),
-    ),
-    (
-        "total_assets",
-        "Total Assets",
-        "balance",
-        ("Assets",),
-    ),
-    (
-        "total_liabilities",
-        "Total Liabilities",
-        "balance",
-        ("Liabilities",),
-    ),
-    (
-        "stockholders_equity",
-        "Stockholders' Equity",
-        "balance",
-        (
-            "StockholdersEquity",
-            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-            "Equity",
-        ),
-    ),
-)
 
 PAGE_SECURITY_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
@@ -171,343 +97,12 @@ def build_viewer_url(
     return f"{base}/d/{quote(document_id, safe='')}{qs}"
 
 
-def format_display_form_type(form_type: str, adapter: str = "") -> str:
-    """Clean raw HTML-entity-encoded HKEX categories and IR/ASR types into crisp UI badges."""
-    raw = (form_type or "").strip()
-    lower = raw.lower()
-    if lower == "earnings_call_transcript_asr":
-        return "Self-Transcribed (ASR)"
-    if lower == "prepared_remarks":
-        return "Prepared Remarks"
-    if lower in {"transcript", "call_transcript", "q4-transcript"}:
-        return "Official Transcript"
-    if lower in {"presentation", "slides", "deck", "q4-pres"}:
-        return "Presentation"
-    if lower in {"webcast_replay", "webcast_page", "q4-webcast"}:
-        return "Webcast"
-    cleaned = _WS_RE.sub(" ", _HTML_TAG_RE.sub(" ", html.unescape(raw))).strip()
-    if not cleaned:
-        return "Filing"
-    if adapter == "hkexnews" or len(cleaned) > 36:
-        bracket_match = _HKEX_BRACKET_RE.search(cleaned)
-        if bracket_match:
-            inner = bracket_match.group(1).strip()
-            # Take the first concise category token before '/' if overly verbose.
-            primary = inner.split("/")[0].strip()
-            if primary:
-                return primary[:32]
-        if len(cleaned) > 32:
-            return cleaned[:29].rstrip() + "..."
-    return cleaned
-
-
-def transcript_origin_for(form_type: str, form_family: str) -> str | None:
-    if (form_type or "").strip().lower() == "earnings_call_transcript_asr":
-        return "asr"
-    if str(form_family) == "transcript":
-        return "official"
-    return None
-
-
-@dataclass(frozen=True)
-class VirtualSection:
-    locator: str
-    title: str
-    ordinal: int
-    markdown: str
-    ocr_used: bool
-    parent_locator: str
-
-
-def expand_sections_for_reader(sections: Sequence[ExtractedSection]) -> list[VirtualSection]:
-    """Split oversized single-section docs (e.g. 1–2.4 MB ESEF HTML) into navigable chunks."""
-    expanded: list[VirtualSection] = []
-    ordinal = 0
-    for sec in sections:
-        md = sec.markdown or ""
-        if len(md) <= LARGE_SECTION_CHUNK_THRESHOLD:
-            expanded.append(
-                VirtualSection(
-                    locator=sec.locator,
-                    title=sec.title or sec.locator,
-                    ordinal=ordinal,
-                    markdown=md,
-                    ocr_used=sec.ocr_used,
-                    parent_locator=sec.locator,
-                )
-            )
-            ordinal += 1
-            continue
-
-        # Try splitting on Markdown headings first; fall back to fixed paragraph chunks.
-        headings = list(_HEADING_LINE_RE.finditer(md))
-        chunks: list[tuple[str, str]] = []
-        if len(headings) >= 3:
-            cur_title = sec.title or "Overview"
-            cur_start = 0
-            for m in headings:
-                pos = m.start()
-                if pos - cur_start >= TARGET_CHUNK_CHARS // 2:
-                    piece = md[cur_start:pos].strip()
-                    if piece:
-                        chunks.append((cur_title, piece))
-                    cur_title = m.group(2).strip()[:80]
-                    cur_start = pos
-            tail = md[cur_start:].strip()
-            if tail:
-                chunks.append((cur_title, tail))
-        else:
-            pos = 0
-            part = 1
-            while pos < len(md):
-                end = min(pos + TARGET_CHUNK_CHARS, len(md))
-                if end < len(md):
-                    nl = md.rfind("\n\n", pos + TARGET_CHUNK_CHARS // 2, end)
-                    if nl != -1:
-                        end = nl
-                piece = md[pos:end].strip()
-                if piece:
-                    chunks.append((f"{sec.title or 'Section'} (Part {part})", piece))
-                    part += 1
-                pos = end
-
-        if not chunks:
-            chunks = [(sec.title or sec.locator, md)]
-
-        for idx, (chunk_title, chunk_md) in enumerate(chunks, start=1):
-            expanded.append(
-                VirtualSection(
-                    locator=f"{sec.locator}#p{idx}",
-                    title=chunk_title,
-                    ordinal=ordinal,
-                    markdown=chunk_md,
-                    ocr_used=sec.ocr_used,
-                    parent_locator=sec.locator,
-                )
-            )
-            ordinal += 1
-    return expanded
-
-
-def count_query_hits(text: str, query: str) -> int:
-    """Count case-insensitive occurrences of meaningful query tokens in `text`."""
-    terms = [t.lower() for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}", query)]
-    if not terms or not text:
-        return 0
-    low = text.lower()
-    return sum(low.count(term) for term in set(terms))
-
-
-def compute_section_diff(
-    old_markdown: str,
-    new_markdown: str,
-    *,
-    changes_only: bool = False,
-    max_chars: int = 80_000,
-) -> dict[str, Any]:
-    """Compute a paragraph-aligned word-level redline diff between two filing sections."""
-    old_paras = [p.strip() for p in re.split(r"\n{2,}", old_markdown[:max_chars]) if p.strip()]
-    new_paras = [p.strip() for p in re.split(r"\n{2,}", new_markdown[:max_chars]) if p.strip()]
-
-    sm = difflib.SequenceMatcher(None, old_paras, new_paras, autojunk=False)
-    hunks: list[dict[str, Any]] = []
-    added_words = 0
-    removed_words = 0
-
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal":
-            if not changes_only:
-                for p in new_paras[j1:j2]:
-                    hunks.append({"kind": "equal", "spans": [{"op": "equal", "text": p}]})
-        elif tag == "insert":
-            for p in new_paras[j1:j2]:
-                added_words += len(p.split())
-                hunks.append({"kind": "insert", "spans": [{"op": "insert", "text": p}]})
-        elif tag == "delete":
-            for p in old_paras[i1:i2]:
-                removed_words += len(p.split())
-                hunks.append({"kind": "delete", "spans": [{"op": "delete", "text": p}]})
-        elif tag == "replace":
-            old_block = "\n\n".join(old_paras[i1:i2])
-            new_block = "\n\n".join(new_paras[j1:j2])
-            old_tokens = _WORD_TOKEN_RE.findall(old_block)
-            new_tokens = _WORD_TOKEN_RE.findall(new_block)
-            wsm = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
-            spans: list[dict[str, str]] = []
-            for wtag, wi1, wi2, wj1, wj2 in wsm.get_opcodes():
-                if wtag == "equal":
-                    spans.append({"op": "equal", "text": "".join(new_tokens[wj1:wj2])})
-                elif wtag == "delete":
-                    txt = "".join(old_tokens[wi1:wi2])
-                    removed_words += len(txt.split())
-                    spans.append({"op": "delete", "text": txt})
-                elif wtag == "insert":
-                    txt = "".join(new_tokens[wj1:wj2])
-                    added_words += len(txt.split())
-                    spans.append({"op": "insert", "text": txt})
-                elif wtag == "replace":
-                    del_txt = "".join(old_tokens[wi1:wi2])
-                    ins_txt = "".join(new_tokens[wj1:wj2])
-                    removed_words += len(del_txt.split())
-                    added_words += len(ins_txt.split())
-                    if del_txt:
-                        spans.append({"op": "delete", "text": del_txt})
-                    if ins_txt:
-                        spans.append({"op": "insert", "text": ins_txt})
-            hunks.append({"kind": "replace", "spans": spans})
-
-    return {
-        "added_words": added_words,
-        "removed_words": removed_words,
-        "truncated": len(old_markdown) > max_chars or len(new_markdown) > max_chars,
-        "hunks": hunks[:250],
-    }
-
-
-def _is_annual_flow_entry(entry: dict[str, Any], end: str) -> bool:
-    """Return True if an income/cashflow entry represents a full-year (~330-380 day) period."""
-    start = str(entry.get("start") or "").strip()
-    if start:
-        try:
-            days = (date.fromisoformat(end[:10]) - date.fromisoformat(start[:10])).days
-        except ValueError:
-            return False
-        return 330 <= days <= 380
-    frame = str(entry.get("frame") or "").upper()
-    if "Q" in frame:
-        return False
-    fp = str(entry.get("fp") or "").upper()
-    return fp in {"", "FY"}
-
-
-def build_xbrl_statements(
-    facts_json: dict[str, Any],
-    *,
-    doc_id_by_accn: dict[str, str],
-    max_periods: int = 6,
-) -> dict[str, Any]:
-    """Map raw SEC `companyfacts` JSON into standardized annual statement rows."""
-    facts_root = facts_json.get("facts")
-    if not isinstance(facts_root, dict):
-        return {"periods": [], "rows": []}
-
-    annual_forms = {"10-K", "20-F", "40-F", "10-K/A", "20-F/A", "40-F/A"}
-    rows: list[dict[str, Any]] = []
-    all_periods: set[str] = set()
-
-    for key, label, statement, concepts in STANDARD_XBRL_METRICS:
-        best_by_period: dict[str, dict[str, Any]] = {}
-        is_flow = statement in ("income", "cashflow")
-        preferred_unit: str | None = None
-
-        for taxonomy in ("us-gaap", "ifrs-full"):
-            tax_block = facts_root.get(taxonomy)
-            if not isinstance(tax_block, dict):
-                continue
-            for concept_rank, concept in enumerate(concepts):
-                cblock = tax_block.get(concept)
-                if not isinstance(cblock, dict):
-                    continue
-                units = cblock.get("units")
-                if not isinstance(units, dict):
-                    continue
-                for unit_name, entries in units.items():
-                    if not isinstance(entries, list):
-                        continue
-                    if preferred_unit is not None and unit_name != preferred_unit:
-                        continue
-                    for entry in entries:
-                        if not isinstance(entry, dict):
-                            continue
-                        form = str(entry.get("form") or "")
-                        if form not in annual_forms:
-                            continue
-                        end = str(entry.get("end") or "").strip()
-                        filed = str(entry.get("filed") or "").strip()
-                        val = entry.get("val")
-                        if (
-                            len(end) < 4
-                            or not end[:4].isdigit()
-                            or not isinstance(val, (int, float))
-                        ):
-                            continue
-                        if is_flow and not _is_annual_flow_entry(entry, end):
-                            continue
-                        period_label = f"FY{end[:4]}"
-                        if preferred_unit is None:
-                            preferred_unit = unit_name
-                        prev = best_by_period.get(period_label)
-                        prev_filed = str(prev.get("filed") or "") if prev else ""
-                        prev_end = str(prev.get("end") or "") if prev else ""
-                        prev_rank = int(prev.get("_rank", 999)) if prev else 999
-                        # Prefer latest filing date; break ties by latest end date, then concept priority.
-                        if (
-                            prev is None
-                            or filed > prev_filed
-                            or (filed == prev_filed and end > prev_end)
-                            or (
-                                filed == prev_filed and end == prev_end and concept_rank < prev_rank
-                            )
-                        ):
-                            accn = str(entry.get("accn") or "")
-                            best_by_period[period_label] = {
-                                "val": val,
-                                "unit": unit_name,
-                                "form": form,
-                                "end": end,
-                                "filed": filed,
-                                "accn": accn,
-                                "document_id": doc_id_by_accn.get(accn),
-                                "concept": f"{taxonomy}:{concept}",
-                                "_rank": concept_rank,
-                            }
-
-        if best_by_period:
-            all_periods.update(best_by_period.keys())
-            latest_period = max(best_by_period.keys())
-            latest_cell = best_by_period[latest_period]
-            cleaned_values = {
-                p: {k: v for k, v in cell.items() if k != "_rank"}
-                for p, cell in best_by_period.items()
-            }
-            rows.append(
-                {
-                    "key": key,
-                    "label": label,
-                    "statement": statement,
-                    "concept": latest_cell["concept"],
-                    "unit": latest_cell["unit"],
-                    "values": cleaned_values,
-                }
-            )
-
-    sorted_periods = sorted(all_periods, reverse=True)[:max_periods]
-    for row in rows:
-        row["values"] = {p: row["values"][p] for p in sorted_periods if p in row["values"]}
-    return {"periods": sorted_periods, "rows": rows}
-
-
-def _find_previous_document_id(
-    docs: Sequence[DocumentRecord], current: DocumentRecord
-) -> str | None:
-    """Find the immediately preceding filing of the same issuer and form family."""
-    candidates = [
-        d
-        for d in docs
-        if d.document_id != current.document_id
-        and d.form_family == current.form_family
-        and d.filing_date < current.filing_date
-    ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda d: d.filing_date, reverse=True)
-    return candidates[0].document_id
-
-
 def _sanitize_download_filename(doc: DocumentRecord) -> str:
     mime = (doc.source_mime or "").lower()
     if "pdf" in mime:
         ext = ".pdf"
+    elif "presentationml" in mime or "powerpoint" in mime:
+        ext = ".pptx"
     elif "spreadsheetml" in mime or "excel" in mime:
         ext = ".xlsx"
     elif "html" in mime or "xhtml" in mime:
@@ -903,53 +498,19 @@ def build_web_routes(
         if err is not None or subject is None:
             return err or _json({"error": "unauthorized"}, 401)
         source_key = request.path_params["source_key"]
+        raw_periodicity = (request.query_params.get("periodicity") or "annual").strip().lower()
+        periodicity: Literal["annual", "quarterly"] = (
+            "quarterly" if raw_periodicity == "quarterly" else "annual"
+        )
         try:
-            allowed = await service._allowed_keys(subject)
-            if source_key not in allowed:
-                return _json({"error": "not_found"}, 404)
-
-            def _load() -> dict[str, Any] | None:
-                company = service.store.get_company(source_key)
-                meta = service.store.get_company_facts(source_key)
-                if meta is None:
-                    return {
-                        "source_key": source_key,
-                        "ticker": company.ticker if company else "",
-                        "name": company.name if company else source_key,
-                        "has_facts": False,
-                        "periods": [],
-                        "rows": [],
-                    }
-                sha = str(meta["facts_sha256"])
-                if not service.cas.has(sha):
-                    return {
-                        "source_key": source_key,
-                        "ticker": company.ticker if company else "",
-                        "name": company.name if company else source_key,
-                        "has_facts": False,
-                        "periods": [],
-                        "rows": [],
-                    }
-                facts_json = json.loads(service.cas.get_bytes(sha).decode("utf-8"))
-                docs = service.store.list_documents({source_key}, source_key=source_key, limit=200)
-                doc_id_by_accn: dict[str, str] = {}
-                for d in docs:
-                    ext = d.external_id
-                    doc_id_by_accn[ext] = d.document_id
-                    if ":" in ext:
-                        doc_id_by_accn[ext.split(":", 1)[0]] = d.document_id
-                stmts = build_xbrl_statements(facts_json, doc_id_by_accn=doc_id_by_accn)
-                return {
-                    "source_key": source_key,
-                    "ticker": company.ticker if company else "",
-                    "name": company.name if company else source_key,
-                    "cik": int(meta["cik"]),
-                    "fetched_at": str(meta["fetched_at"]),
-                    "has_facts": True,
-                    **stmts,
-                }
-
-            result = await service._run_db(_load)
+            result = await service.statements(
+                subject,
+                source_key,
+                periodicity=periodicity,
+                max_periods=6,
+            )
+        except DocumentNotFoundError:
+            return _json({"error": "not_found"}, 404)
         except HubUnavailableError as exc:
             return _json({"error": "hub_unavailable", "detail": str(exc)}, 503)
         return _json(result)

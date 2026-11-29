@@ -6,7 +6,7 @@ import contextvars
 import hmac
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from fastmcp import FastMCP
 from signin_window.oidc import BrowserAuth
@@ -63,7 +63,7 @@ def create_mcp_server(
     *,
     public_base_url: str | None = None,
 ) -> FastMCP:
-    """Create the FastMCP server exposing the 6 scoped filings tools."""
+    """Create the FastMCP server exposing the 9 scoped filings tools."""
     mcp = FastMCP("filings-library")
 
     @mcp.tool()
@@ -79,7 +79,7 @@ def create_mcp_server(
         since: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        """List filings documents within the caller's authorized companies."""
+        """List filings documents within the caller's authorized companies (accepts source_key or ticker)."""
         person = _require_subject()
         return await _call_service(
             service.list_documents(
@@ -96,6 +96,8 @@ def create_mcp_server(
         query: str,
         source_key: str | None = None,
         form_family: str | None = None,
+        form_families: list[str] | None = None,
+        language: str | None = None,
         since: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
@@ -107,6 +109,8 @@ def create_mcp_server(
                 query,
                 source_key=source_key,
                 form_family=form_family,
+                form_families=form_families,
+                language=language,
                 since=since,
                 limit=clamp_limit(limit),
             )
@@ -124,13 +128,28 @@ def create_mcp_server(
         return results
 
     @mcp.tool()
+    async def filings_outline(
+        document_id: str,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a document's unified section/chunk table of contents, char counts, and optional query hit counts."""
+        person = _require_subject()
+        result = await _call_service(service.outline(person, document_id, query=query))
+        if public_base_url and isinstance(result, dict):
+            url = build_viewer_url(public_base_url, document_id, query=query or None)
+            if url:
+                result["viewer_url"] = url
+        return result
+
+    @mcp.tool()
     async def filings_read(
         document_id: str,
         start_locator: str | None = None,
         end_locator: str | None = None,
         max_chars: int = 24000,
+        char_offset: int = 0,
     ) -> dict[str, Any]:
-        """Read bounded sections of an authorized filing with strict citations."""
+        """Read bounded sections of an authorized filing with unified chunk locators and pagination cursors."""
         person = _require_subject()
         result = await _call_service(
             service.read(
@@ -139,6 +158,7 @@ def create_mcp_server(
                 start_locator=start_locator,
                 end_locator=end_locator,
                 max_chars=clamp_max_chars(max_chars),
+                char_offset=max(0, int(char_offset)),
             )
         )
         if public_base_url and isinstance(result, dict):
@@ -152,18 +172,61 @@ def create_mcp_server(
         return result
 
     @mcp.tool()
+    async def filings_diff(
+        document_id: str,
+        other_document_id: str | None = None,
+        locator: str | None = None,
+        changes_only: bool = True,
+    ) -> dict[str, Any]:
+        """Compute a word-level redline diff of a filing section against a prior filing (defaults to previous filing of the same form family)."""
+        person = _require_subject()
+        return await _call_service(
+            service.diff(
+                person,
+                document_id,
+                other_document_id=other_document_id,
+                locator=locator,
+                changes_only=changes_only,
+            )
+        )
+
+    @mcp.tool()
+    async def filings_statements(
+        source_key: str,
+        periodicity: str = "annual",
+        max_periods: int = 8,
+    ) -> dict[str, Any]:
+        """Return standardized annual or quarterly US-GAAP/IFRS financial statements from cached SEC XBRL companyfacts."""
+        person = _require_subject()
+        norm_periodicity: Literal["annual", "quarterly"] = (
+            "quarterly" if str(periodicity).strip().lower() == "quarterly" else "annual"
+        )
+        return await _call_service(
+            service.statements(
+                person,
+                source_key,
+                periodicity=norm_periodicity,
+                max_periods=max_periods,
+            )
+        )
+
+    @mcp.tool()
     async def filings_facts(
         concepts: list[str],
         source_keys: list[str] | None = None,
+        periods: list[str] | None = None,
+        forms: list[str] | None = None,
         limit_per_company: int = 8,
     ) -> list[dict[str, Any]]:
-        """Query cached SEC XBRL companyfacts across the caller's authorized companies."""
+        """Query cached SEC XBRL companyfacts across the caller's authorized companies (limit applies per concept)."""
         person = _require_subject()
         return await _call_service(
             service.facts(
                 person,
                 concepts,
                 source_keys=source_keys,
+                periods=periods,
+                forms=forms,
                 limit_per_company=clamp_limit_per_company(limit_per_company),
             )
         )

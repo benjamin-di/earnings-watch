@@ -345,6 +345,80 @@ class FilingsStore:
                 """
             )
 
+            # 4. Clean legacy HTML entities / tags in HKEXnews form_type strings.
+            from filings_library.adapters.hkexnews import clean_hkex_text
+
+            hkex_rows = self._conn.execute(
+                """
+                SELECT document_id, form_type FROM documents
+                WHERE adapter = 'hkexnews'
+                  AND (form_type LIKE '%<%' OR form_type LIKE '%&%')
+                """
+            ).fetchall()
+            cleaned_hkex = [
+                (clean_hkex_text(str(r["form_type"] or "")), str(r["document_id"]))
+                for r in hkex_rows
+            ]
+            cleaned_hkex = [(ft, did) for ft, did in cleaned_hkex if ft]
+            if cleaned_hkex:
+                self._conn.executemany(
+                    "UPDATE documents SET form_type = ? WHERE document_id = ?",
+                    cleaned_hkex,
+                )
+
+            # 5. Backfill ESEF language from source_url and chain duplicate revisions
+            #    via supersedes_document_id so older copies are demoted in search.
+            from filings_library.adapters.esef_xbrl import (
+                _detect_esef_language,
+                _parse_esef_revision,
+            )
+
+            esef_rows = self._conn.execute(
+                """
+                SELECT document_id, source_key, external_id, period_end, filing_date,
+                       language, source_url, supersedes_document_id
+                FROM documents
+                WHERE adapter = 'esef_xbrl'
+                """
+            ).fetchall()
+            lang_updates: list[tuple[str, str]] = []
+            groups: dict[
+                tuple[str, str, str], list[tuple[tuple[str, int, str], str, str | None]]
+            ] = {}
+            for r in esef_rows:
+                doc_id = str(r["document_id"])
+                cur_lang = str(r["language"] or "en")
+                detected = _detect_esef_language(str(r["source_url"] or ""), {})
+                effective_lang = detected if cur_lang == "en" and detected != "en" else cur_lang
+                if effective_lang != cur_lang:
+                    lang_updates.append((effective_lang, doc_id))
+                period_key = str(r["period_end"] or r["filing_date"] or "")
+                gkey = (str(r["source_key"]), period_key, effective_lang)
+                ext_id = str(r["external_id"] or "")
+                rank = (str(r["filing_date"] or ""), _parse_esef_revision(ext_id), ext_id)
+                groups.setdefault(gkey, []).append((rank, doc_id, r["supersedes_document_id"]))
+            if lang_updates:
+                self._conn.executemany(
+                    "UPDATE documents SET language = ? WHERE document_id = ?",
+                    lang_updates,
+                )
+            sup_updates: list[tuple[str, str]] = []
+            for items in groups.values():
+                if len(items) < 2:
+                    continue
+                items.sort(key=lambda x: x[0])  # oldest -> newest
+                for idx in range(1, len(items)):
+                    prev_id = items[idx - 1][1]
+                    cur_id = items[idx][1]
+                    cur_sup = items[idx][2]
+                    if cur_sup is None:
+                        sup_updates.append((prev_id, cur_id))
+            if sup_updates:
+                self._conn.executemany(
+                    "UPDATE documents SET supersedes_document_id = ? WHERE document_id = ?",
+                    sup_updates,
+                )
+
     def schema_version(self) -> int:
         row = self._conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
