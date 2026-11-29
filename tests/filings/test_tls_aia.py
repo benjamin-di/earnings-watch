@@ -74,7 +74,11 @@ async def test_build_aia_ssl_context_loads_valid_pem_intermediate_and_keeps_veri
     # Extract a real PEM cert from the system default CA bundle as a syntactically valid test cert
     default_ctx = ssl.create_default_context()
     ca_ders = default_ctx.get_ca_certs(binary_form=True)
-    assert ca_ders, "system CA store should contain at least one certificate"
+    if not ca_ders:
+        import certifi
+
+        ca_ders = ssl.create_default_context(cafile=certifi.where()).get_ca_certs(binary_form=True)
+    assert ca_ders, "CA store should contain at least one certificate"
     sample_der = ca_ders[0]
 
     def handler(request: httpx.Request) -> httpx.Response:
