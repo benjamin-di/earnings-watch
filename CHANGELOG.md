@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.26.2] - 2026-11-29
+
+### Changed
+- Streamline primary segmented navigation to `Calendar` and `Companies`, and move `/?view=companies` to a topbar `Manage` utility link (plus a compact `Manage` link in the Companies left-rail header).
+- Redesign `Tracked companies` (`/?view=companies`) to match `Calendar` and `Companies`: move `+ Add company` (unified popover with `<datalist>` autocomplete, visible `Exchange`, and collapsible discovery hints) and `Import CSV` into the page header, replace `<select>` with live-counted `.filter-pills`, and use compact CSS Grid rows (`Company | Next event | Alerts`) omitting redundant `Holding` pills.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.26.1.
+
 ## [0.26.1] - 2026-11-29
 
 ### Fixed
