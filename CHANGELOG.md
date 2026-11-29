@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.22.2] - 2026-11-29
+
+### Fixed
+
+- Retry 2-hop IR detail and announcement fetches with a browser User-Agent on HTTP `403`/`429` before browser fallback.
+- Preserve `cap.links` from `browser.read()` fallback in the 2-hop IR harvest crawl so PDF links rendered by SPAs are extracted.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v0.22.1`; no schema or configuration changes.
+
 ## [0.22.1] - 2026-11-29
 
 ### Fixed
