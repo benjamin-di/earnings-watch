@@ -60,6 +60,55 @@ from filings_library.webcast import (
     is_resolvable_webcast_url,
     resolve_webcast_audio,
 )
+from filings_library.xbrl import (
+    MAX_XBRL_XML_BYTES,
+    SEC_PERIODIC_XBRL_FORMS,
+    companyfacts_financial_accessions,
+    merge_company_facts_supplements,
+    parse_sec_xbrl_instance_xml,
+)
+
+_XBRL_XML_CONVERTER_ID = "sec-xbrl-xml"
+_XBRL_XML_CONVERTER_VERSION = "1.0.0"
+
+
+def _xbrl_xml_cache_key(cik: int, accn: str) -> str:
+    return hashlib.sha256(f"{_XBRL_XML_CONVERTER_ID}:{int(cik)}:{accn}".encode("utf-8")).hexdigest()
+
+
+def _list_sec_periodic_accessions(
+    store: FilingsStore, source_key: str
+) -> list[tuple[str, str, str, str | None]]:
+    """Return unique indexed SEC periodic (10-K/20-F/40-F/10-Q + /A) accessions for `source_key`."""
+    placeholders = ",".join("?" for _ in SEC_PERIODIC_XBRL_FORMS)
+    rows = store.conn.execute(
+        f"""
+        SELECT external_id, form_type, filing_date, period_end
+        FROM documents
+        WHERE source_key = ?
+          AND adapter = ?
+          AND form_type IN ({placeholders})
+        ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+        """,
+        (source_key, SourceAdapter.SEC_EDGAR.value, *sorted(SEC_PERIODIC_XBRL_FORMS)),
+    ).fetchall()
+    seen: set[str] = set()
+    out: list[tuple[str, str, str, str | None]] = []
+    for row in rows:
+        ext = str(row["external_id"] or "").strip()
+        accn = ext.split(":", 1)[0].strip() if ":" in ext else ext
+        if not accn or accn in seen:
+            continue
+        seen.add(accn)
+        out.append(
+            (
+                accn,
+                str(row["form_type"] or "").strip(),
+                str(row["filing_date"] or "").strip(),
+                str(row["period_end"]).strip() if row["period_end"] else None,
+            )
+        )
+    return out
 
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -1032,6 +1081,7 @@ async def sync_once(
 
         # Fetch SEC XBRL companyfacts if company has a CIK and SEC adapter is active.
         if sec is not None and company.sec_cik is not None:
+            periodic_docs = _list_sec_periodic_accessions(store, company.source_key)
             should_fetch_facts = True
             if sec_docs_ingested_for_company == 0 and cfg.company_facts_ttl_seconds > 0:
                 existing_facts = store.get_company_facts(company.source_key)
@@ -1049,9 +1099,95 @@ async def sync_once(
                                 should_fetch_facts = False
                         except ValueError:
                             pass
+                    if not should_fetch_facts and periodic_docs:
+                        try:
+                            cached_facts = json.loads(
+                                cas.get_bytes(str(existing_facts["facts_sha256"])).decode("utf-8")
+                            )
+                            cached_accns = companyfacts_financial_accessions(cached_facts)
+                            for accn, _form, _fdate, _pend in periodic_docs:
+                                if accn in cached_accns:
+                                    continue
+                                cache_key = _xbrl_xml_cache_key(company.sec_cik, accn)
+                                if (
+                                    store.get_artifact(
+                                        source_sha256=cache_key,
+                                        kind=ArtifactKind.FACTS_JSON,
+                                        converter_id=_XBRL_XML_CONVERTER_ID,
+                                        converter_version=_XBRL_XML_CONVERTER_VERSION,
+                                    )
+                                    is None
+                                ):
+                                    should_fetch_facts = True
+                                    break
+                        except Exception:
+                            should_fetch_facts = True
             if should_fetch_facts:
                 try:
                     facts_json = await sec.fetch_company_facts(company.sec_cik)
+                    if periodic_docs:
+                        covered_accns = companyfacts_financial_accessions(facts_json)
+                        supplements: list[dict[str, object]] = []
+                        for accn, form_type, filing_date, period_end in periodic_docs:
+                            if accn in covered_accns:
+                                continue
+                            cache_key = _xbrl_xml_cache_key(company.sec_cik, accn)
+                            cached_art = store.get_artifact(
+                                source_sha256=cache_key,
+                                kind=ArtifactKind.FACTS_JSON,
+                                converter_id=_XBRL_XML_CONVERTER_ID,
+                                converter_version=_XBRL_XML_CONVERTER_VERSION,
+                            )
+                            supp: dict[str, object] | None = None
+                            if cached_art is not None and cas.has(
+                                str(cached_art["artifact_sha256"])
+                            ):
+                                try:
+                                    loaded = json.loads(
+                                        cas.get_bytes(str(cached_art["artifact_sha256"])).decode(
+                                            "utf-8"
+                                        )
+                                    )
+                                    if isinstance(loaded, dict):
+                                        supp = loaded
+                                except Exception:
+                                    supp = None
+                            if supp is None:
+                                xml_bytes = await sec.fetch_xbrl_instance_xml(
+                                    company.sec_cik, accn, max_bytes=MAX_XBRL_XML_BYTES
+                                )
+                                if xml_bytes is None:
+                                    supp = {
+                                        "accn": accn,
+                                        "form": form_type,
+                                        "filed": filing_date,
+                                        "skipped_reason": "missing_xml",
+                                        "facts": {},
+                                    }
+                                else:
+                                    supp = parse_sec_xbrl_instance_xml(
+                                        xml_bytes,
+                                        accn=accn,
+                                        form=form_type,
+                                        filed=filing_date,
+                                        expected_cik=company.sec_cik,
+                                        period_end=period_end,
+                                    )
+                                supp_bytes = json.dumps(supp, sort_keys=True).encode("utf-8")
+                                supp_sha = cas.put_bytes(supp_bytes)
+                                store.put_artifact(
+                                    source_sha256=cache_key,
+                                    kind=ArtifactKind.FACTS_JSON,
+                                    converter_id=_XBRL_XML_CONVERTER_ID,
+                                    converter_version=_XBRL_XML_CONVERTER_VERSION,
+                                    artifact_sha256=supp_sha,
+                                    byte_size=len(supp_bytes),
+                                )
+                            if isinstance(supp.get("facts"), dict) and supp["facts"]:
+                                supplements.append(supp)
+                        if supplements:
+                            facts_json = merge_company_facts_supplements(facts_json, supplements)
+
                     facts_bytes = json.dumps(facts_json, sort_keys=True).encode("utf-8")
                     facts_quota = store.check_quota(
                         len(facts_bytes),

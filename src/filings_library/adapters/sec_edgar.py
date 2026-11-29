@@ -28,7 +28,19 @@ SEC_ARCHIVES_BASE = "https://www.sec.gov/Archives/edgar/data"
 MAX_OVERFLOW_FILES = 10
 
 _ALLOWED_FORMS = frozenset(
-    {"10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "6-K", "8-K", "DEF 14A"}
+    {
+        "10-K",
+        "10-K/A",
+        "10-Q",
+        "10-Q/A",
+        "20-F",
+        "20-F/A",
+        "40-F",
+        "40-F/A",
+        "6-K",
+        "8-K",
+        "DEF 14A",
+    }
 )
 _ALLOWED_8K_ITEMS = frozenset({"2.02", "7.01", "8.01"})
 
@@ -98,6 +110,8 @@ _FORM_FAMILY_MAP: dict[str, FormFamily] = {
     "10-K/A": FormFamily.ANNUAL_REPORT,
     "20-F": FormFamily.ANNUAL_REPORT,
     "20-F/A": FormFamily.ANNUAL_REPORT,
+    "40-F": FormFamily.ANNUAL_REPORT,
+    "40-F/A": FormFamily.ANNUAL_REPORT,
     "10-Q": FormFamily.QUARTERLY_REPORT,
     "10-Q/A": FormFamily.QUARTERLY_REPORT,
     "6-K": FormFamily.CURRENT_REPORT,
@@ -542,6 +556,77 @@ class SecEdgarAdapter:
             resp = await client.get(facts_url)
             resp.raise_for_status()
             return dict(resp.json())
+
+    async def fetch_xbrl_instance_xml(
+        self,
+        cik: int,
+        accn: str,
+        *,
+        max_bytes: int = 50 * 1024 * 1024,
+    ) -> bytes | None:
+        """Fetch the extracted XBRL instance XML (`*_htm.xml` or fallback) for an SEC accession."""
+        accn_clean = accn.strip()
+        accn_nodash = accn_clean.replace("-", "")
+        if not accn_nodash or not accn_nodash.isdigit():
+            return None
+        async with httpx.AsyncClient(
+            headers=self._headers(),
+            transport=self._transport,
+            timeout=self._timeout,
+        ) as client:
+            index_data = await self._fetch_accession_index(
+                client, cik=int(cik), accn=accn_clean, accn_nodash=accn_nodash
+            )
+            if not isinstance(index_data, dict):
+                return None
+            items = index_data.get("directory", {}).get("item", [])
+            if not isinstance(items, list):
+                return None
+
+            names = [
+                str(it.get("name") or "").strip()
+                for it in items
+                if isinstance(it, dict) and _is_safe_doc_name(str(it.get("name") or "").strip())
+            ]
+            # Prefer SEC's auto-extracted Inline XBRL instance (*_htm.xml).
+            xml_name = next((n for n in names if n.lower().endswith("_htm.xml")), None)
+            if xml_name is None:
+                # Fallback for legacy non-iXBRL filings: primary non-linkbase instance XML.
+                for n in names:
+                    nl = n.lower()
+                    if not nl.endswith(".xml"):
+                        continue
+                    if nl in {"filingsummary.xml", "metalinks.json"} or nl.endswith(
+                        ("_cal.xml", "_def.xml", "_lab.xml", "_pre.xml")
+                    ):
+                        continue
+                    if re.match(r"^r\d+\.xml$", nl):
+                        continue
+                    xml_name = n
+                    break
+            if xml_name is None:
+                return None
+
+            xml_url = validate_public_https_url(
+                f"{SEC_ARCHIVES_BASE}/{int(cik)}/{accn_nodash}/{xml_name}",
+                allowed_hosts=SEC_ALLOWED_HOSTS,
+                resolver=self._resolver,
+            )
+            chunks: list[bytes] = []
+            total = 0
+            async with client.stream(
+                "GET",
+                xml_url,
+                headers={"User-Agent": self._user_agent, "Accept": "application/xml, text/xml"},
+            ) as resp:
+                if resp.status_code != 200:
+                    return None
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None
+                    chunks.append(chunk)
+            return b"".join(chunks)
 
 
 def query_facts(

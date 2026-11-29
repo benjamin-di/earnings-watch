@@ -564,3 +564,24 @@ def test_mobile_master_detail_and_dossier_tabs_css() -> None:
     assert "max-height: 30vh" not in mobile_block
     assert ".companies-layout.mobile-show-list .company-list-pane" in mobile_block
     assert ".companies-layout.mobile-show-list .matrix-pane { display: none; }" in mobile_block
+
+
+def test_company_facts_periodicity_helper() -> None:
+    _run_node(
+        """
+        assert.equal(app.normalizeFactsPeriodicity("quarterly"), "quarterly");
+        assert.equal(app.normalizeFactsPeriodicity("QUARTERLY"), "quarterly");
+        assert.equal(app.normalizeFactsPeriodicity("annual"), "annual");
+        assert.equal(app.normalizeFactsPeriodicity("other"), "annual");
+        assert.equal(app.normalizeFactsPeriodicity(null), "annual");
+
+        assert.equal(
+          app.companyFactsRequestUrl("nu-holdings", "annual"),
+          "/api/companies/nu-holdings/facts?periodicity=annual"
+        );
+        assert.equal(
+          app.companyFactsRequestUrl("nu-holdings", "quarterly"),
+          "/api/companies/nu-holdings/facts?periodicity=quarterly"
+        );
+        """
+    )

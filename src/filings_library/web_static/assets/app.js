@@ -108,6 +108,7 @@ const state = {
   diffLoading: false,
   companyFacts: null,
   companyFactsSourceKey: null,
+  companyFactsPeriodicity: "annual",
   companyFactsLoading: false,
   hitIndex: -1,
   // Command palette state
@@ -803,24 +804,53 @@ function renderLatestFeedPane() {
   `;
 }
 
+export function normalizeFactsPeriodicity(raw) {
+  return String(raw || "").trim().toLowerCase() === "quarterly" ? "quarterly" : "annual";
+}
+
+export function companyFactsRequestUrl(sourceKey, periodicity = "annual") {
+  const norm = normalizeFactsPeriodicity(periodicity);
+  return `/api/companies/${encodeURIComponent(sourceKey)}/facts?periodicity=${encodeURIComponent(norm)}`;
+}
+
 function renderCompanyFinancialsPane() {
   if (state.companyFactsLoading) {
     return `<div class="empty-state">Loading XBRL financials…</div>`;
   }
-  const f = state.companyFactsSourceKey === state.selectedCompany ? state.companyFacts : null;
-  if (!f || !f.has_facts || !f.rows?.length) {
-    return `<div class="empty-state">No standardized annual facts found for this issuer.</div>`;
+  const periodicity = normalizeFactsPeriodicity(state.companyFactsPeriodicity);
+  const f =
+    state.companyFactsSourceKey === state.selectedCompany &&
+    normalizeFactsPeriodicity(state.companyFacts?.periodicity) === periodicity
+      ? state.companyFacts
+      : null;
+  const toggleHtml = `
+    <div class="seg-group" role="group" aria-label="Financials periodicity">
+      <button type="button" class="btn btn-xs${periodicity === "annual" ? " btn-primary" : ""}" data-facts-periodicity="annual">Annual</button>
+      <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-facts-periodicity="quarterly">Quarterly</button>
+    </div>
+  `;
+  if (!f || !f.has_facts) {
+    return `<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const periods = f.periods || [];
   const rows = f.rows || [];
+  const periodLabel = periodicity === "quarterly" ? "Quarterly" : "Annual";
   return `
     <div class="xbrl-inline-bar">
-      <div class="doc-sub">Annual US-GAAP / IFRS facts from SEC companyfacts · Click any figure to open its source filing</div>
+      <div class="doc-sub">${periodLabel} US-GAAP / IFRS facts from SEC XBRL · Click any figure to open its source filing</div>
       <div class="toolbar-actions">
-        <button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
-        <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
+        ${toggleHtml}
+        ${
+          rows.length
+            ? `<button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
+               <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>`
+            : ""
+        }
       </div>
     </div>
+    ${
+      rows.length
+        ? `
     <div class="table-card">
       <div class="table-scroll">
         <table class="fin-table" id="company-xbrl-table">
@@ -851,6 +881,13 @@ function renderCompanyFinancialsPane() {
         </table>
       </div>
     </div>
+    `
+        : `<div class="empty-state">${
+            periodicity === "quarterly"
+              ? "No standardized quarterly facts found for this issuer (quarterly XBRL requires Form 10-Q)."
+              : "No standardized annual facts found for this issuer."
+          }</div>`
+    }
   `;
 }
 
@@ -1122,6 +1159,18 @@ function renderCompaniesView() {
     renderCompaniesView();
   });
 
+  main.querySelectorAll("[data-facts-periodicity]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = normalizeFactsPeriodicity(btn.dataset.factsPeriodicity);
+      if (next === state.companyFactsPeriodicity && state.companyFactsSourceKey === state.selectedCompany) {
+        return;
+      }
+      state.companyFactsPeriodicity = next;
+      if (state.selectedCompany) {
+        loadCompanyFactsForTab(state.selectedCompany);
+      }
+    });
+  });
   document.getElementById("company-xbrl-copy-csv")?.addEventListener("click", async () => {
     const tbl = document.getElementById("company-xbrl-table");
     if (tbl) {
@@ -1672,10 +1721,12 @@ async function loadDiff() {
   }
 }
 
-async function loadCompanyFacts(sourceKey) {
+async function loadCompanyFacts(sourceKey, periodicity = state.companyFactsPeriodicity) {
   if (!sourceKey) return;
-  state.companyFacts = await apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/facts`);
+  const norm = normalizeFactsPeriodicity(periodicity);
+  state.companyFacts = await apiGet(companyFactsRequestUrl(sourceKey, norm));
   state.companyFactsSourceKey = sourceKey;
+  state.companyFactsPeriodicity = norm;
 }
 
 function updateHitCounterUi() {

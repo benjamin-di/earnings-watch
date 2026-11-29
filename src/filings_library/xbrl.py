@@ -1,9 +1,26 @@
-"""Standardized US-GAAP + IFRS XBRL financial statement mapper."""
+"""Standardized US-GAAP + IFRS XBRL financial statement mapper and SEC XML gap-fill parser."""
 
 from __future__ import annotations
 
+import copy
+import io
+import math
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from datetime import date
 from typing import Any, Literal
+
+MAX_XBRL_XML_BYTES = 50 * 1024 * 1024  # 50 MiB cap for streaming XBRL instance XML parsing
+SEC_FINANCIAL_FACT_TAXONOMIES = frozenset({"us-gaap", "ifrs-full"})
+SEC_PERIODIC_XBRL_FORMS = frozenset(
+    {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A", "10-Q", "10-Q/A"}
+)
+
+_XBRLI_NS = "http://www.xbrl.org/2003/instance"
+_XSI_NIL_ATTR = "{http://www.w3.org/2001/XMLSchema-instance}nil"
+_RULE_EXCLUSION_RE = re.compile(r"\brule\s+3-(?:05|09|14)\b", re.IGNORECASE)
+_R_SUMMARY_XML_RE = re.compile(r"^r\d+\.xml$", re.IGNORECASE)
 
 # Standardized US-GAAP + IFRS XBRL financial statement lines (ordered for analyst display).
 STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
@@ -15,6 +32,7 @@ STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
             "Revenues",
             "RevenueFromContractWithCustomerExcludingAssessedTax",
             "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "RevenueFromContractsWithCustomers",
             "SalesRevenueNet",
             "SalesRevenueGoodsNet",
             "Revenue",
@@ -158,9 +176,9 @@ def build_xbrl_statements(
     all_periods: set[str] = set()
 
     for key, label, statement, concepts in STANDARD_XBRL_METRICS:
-        best_by_period: dict[str, dict[str, Any]] = {}
+        candidates_by_unit: dict[str, dict[str, dict[str, Any]]] = {}
+        entry_count_by_unit: dict[str, int] = {}
         is_flow = statement in ("income", "cashflow")
-        preferred_unit: str | None = None
 
         for taxonomy in ("us-gaap", "ifrs-full"):
             tax_block = facts_root.get(taxonomy)
@@ -175,8 +193,6 @@ def build_xbrl_statements(
                     continue
                 for unit_name, entries in units.items():
                     if not isinstance(entries, list):
-                        continue
-                    if preferred_unit is not None and unit_name != preferred_unit:
                         continue
                     for entry in entries:
                         if not isinstance(entry, dict):
@@ -206,9 +222,9 @@ def build_xbrl_statements(
                             period_label = q_label
                         else:
                             period_label = f"FY{end[:4]}"
-                        if preferred_unit is None:
-                            preferred_unit = unit_name
-                        prev = best_by_period.get(period_label)
+                        unit_periods = candidates_by_unit.setdefault(unit_name, {})
+                        entry_count_by_unit[unit_name] = entry_count_by_unit.get(unit_name, 0) + 1
+                        prev = unit_periods.get(period_label)
                         prev_filed = str(prev.get("filed") or "") if prev else ""
                         prev_end = str(prev.get("end") or "") if prev else ""
                         prev_rank = int(prev.get("_rank", 999)) if prev else 999
@@ -222,7 +238,7 @@ def build_xbrl_statements(
                             )
                         ):
                             accn = str(entry.get("accn") or "")
-                            best_by_period[period_label] = {
+                            unit_periods[period_label] = {
                                 "val": val,
                                 "unit": unit_name,
                                 "form": form,
@@ -234,7 +250,30 @@ def build_xbrl_statements(
                                 "_rank": concept_rank,
                             }
 
-        if best_by_period:
+        if candidates_by_unit:
+            # Select dominant reporting unit rather than first-seen alphabetical dict key
+            # (which breaks when sort_keys=True places e.g. 'HKD' before 'USD').
+            def _unit_score(u_name: str) -> tuple[int, str, str, int, str]:
+                p_map = candidates_by_unit[u_name]
+                max_base_filed = max(
+                    (
+                        str(cell.get("filed") or "")
+                        for cell in p_map.values()
+                        if not str(cell.get("form") or "").endswith("/A")
+                    ),
+                    default="",
+                )
+                max_any_filed = max((str(cell.get("filed") or "") for cell in p_map.values()), default="")
+                return (
+                    len(p_map),
+                    max_base_filed,
+                    max_any_filed,
+                    entry_count_by_unit.get(u_name, 0),
+                    u_name,
+                )
+
+            chosen_unit = max(candidates_by_unit.keys(), key=_unit_score)
+            best_by_period = candidates_by_unit[chosen_unit]
             all_periods.update(best_by_period.keys())
             latest_period = max(best_by_period.keys())
             latest_cell = best_by_period[latest_period]
@@ -257,3 +296,379 @@ def build_xbrl_statements(
     for row in rows:
         row["values"] = {p: row["values"][p] for p in sorted_periods if p in row["values"]}
     return {"periods": sorted_periods, "rows": rows}
+
+
+def companyfacts_financial_accessions(facts_json: dict[str, Any]) -> set[str]:
+    """Return accession numbers present under `us-gaap` or `ifrs-full` (ignoring `dei`/`ffd`)."""
+    facts_root = facts_json.get("facts")
+    if not isinstance(facts_root, dict):
+        return set()
+    accns: set[str] = set()
+    for tax in SEC_FINANCIAL_FACT_TAXONOMIES:
+        tax_block = facts_root.get(tax)
+        if not isinstance(tax_block, dict):
+            continue
+        for cblock in tax_block.values():
+            if not isinstance(cblock, dict):
+                continue
+            units = cblock.get("units")
+            if not isinstance(units, dict):
+                continue
+            for entries in units.values():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    accn = str(entry.get("accn") or "").strip()
+                    if accn:
+                        accns.add(accn)
+    return accns
+
+
+def _classify_fact_namespace(ns: str) -> str | None:
+    lower = ns.lower().rstrip("/")
+    if "fasb.org/us-gaap" in lower or lower.endswith("/us-gaap"):
+        return "us-gaap"
+    if "xbrl.ifrs.org/taxonomy/" in lower and lower.endswith("/ifrs-full"):
+        return "ifrs-full"
+    return None
+
+
+def _is_dei_namespace(ns: str) -> bool:
+    return "xbrl.sec.gov/dei" in ns.lower()
+
+
+def _strip_measure_prefix(raw: str) -> str:
+    cleaned = raw.strip()
+    if ":" in cleaned:
+        return cleaned.rsplit(":", 1)[-1].strip()
+    return cleaned
+
+
+def _decimals_rank(raw: str | None) -> int:
+    if not raw:
+        return -(10**9)
+    s = raw.strip().upper()
+    if s == "INF":
+        return 10**9
+    try:
+        return int(s)
+    except ValueError:
+        return -(10**9)
+
+
+def _normalize_cik_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    digits = raw.strip().lstrip("0")
+    if not digits:
+        return 0 if raw.strip().isdigit() else None
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
+def parse_sec_xbrl_instance_xml(
+    xml_bytes: bytes,
+    *,
+    accn: str,
+    form: str,
+    filed: str,
+    expected_cik: int | None = None,
+    period_end: str | None = None,
+) -> dict[str, Any]:
+    """Stream-parse non-dimensional `us-gaap`/`ifrs-full` numeric facts from SEC `*_htm.xml`."""
+    base_result: dict[str, Any] = {
+        "accn": accn,
+        "form": form,
+        "filed": filed,
+        "skipped_reason": None,
+        "facts": {},
+    }
+    if len(xml_bytes) > MAX_XBRL_XML_BYTES:
+        base_result["skipped_reason"] = "too_large"
+        return base_result
+
+    contexts: dict[str, dict[str, Any]] = {}
+    units: dict[str, str] = {}
+    dei_values: dict[str, str] = {}
+    raw_facts: list[tuple[str, str, str, str, int | float, int]] = []
+
+    root_elem: ET.Element | None = None
+    depth = 0
+    try:
+        for event, elem in ET.iterparse(io.BytesIO(xml_bytes), events=("start", "end")):
+            if event == "start":
+                if depth == 0:
+                    root_elem = elem
+                depth += 1
+                continue
+
+            depth -= 1
+            if depth != 1:
+                continue
+
+            tag = elem.tag
+            if isinstance(tag, str) and tag.startswith("{"):
+                ns, local = tag[1:].split("}", 1)
+                if ns == _XBRLI_NS and local == "context":
+                    cid = (elem.get("id") or "").strip()
+                    if cid:
+                        has_dim = False
+                        entity_el = elem.find(f"{{{_XBRLI_NS}}}entity")
+                        ident_text = ""
+                        if entity_el is not None:
+                            ident_el = entity_el.find(f"{{{_XBRLI_NS}}}identifier")
+                            if ident_el is not None and ident_el.text:
+                                ident_text = ident_el.text.strip()
+                            seg = entity_el.find(f"{{{_XBRLI_NS}}}segment")
+                            if seg is not None and len(seg) > 0:
+                                has_dim = True
+                        scen = elem.find(f"{{{_XBRLI_NS}}}scenario")
+                        if scen is not None and len(scen) > 0:
+                            has_dim = True
+                        if not has_dim:
+                            period_el = elem.find(f"{{{_XBRLI_NS}}}period")
+                            if period_el is not None:
+                                start_t = (
+                                    period_el.findtext(f"{{{_XBRLI_NS}}}startDate") or ""
+                                ).strip()
+                                end_t = (
+                                    period_el.findtext(f"{{{_XBRLI_NS}}}endDate") or ""
+                                ).strip()
+                                inst_t = (
+                                    period_el.findtext(f"{{{_XBRLI_NS}}}instant") or ""
+                                ).strip()
+                                final_end = (end_t or inst_t)[:10]
+                                final_start = start_t[:10] if start_t else None
+                                if final_end:
+                                    contexts[cid] = {
+                                        "start": final_start,
+                                        "end": final_end,
+                                        "cik": _normalize_cik_int(ident_text),
+                                    }
+                elif ns == _XBRLI_NS and local == "unit":
+                    uid = (elem.get("id") or "").strip()
+                    if uid:
+                        measures = [
+                            _strip_measure_prefix(m.text)
+                            for m in elem.findall(f"{{{_XBRLI_NS}}}measure")
+                            if m.text and m.text.strip()
+                        ]
+                        if measures:
+                            units[uid] = measures[0]
+                        else:
+                            num = [
+                                _strip_measure_prefix(m.text)
+                                for m in elem.findall(
+                                    f"{{{_XBRLI_NS}}}divide/{{{_XBRLI_NS}}}unitNumerator/{{{_XBRLI_NS}}}measure"
+                                )
+                                if m.text and m.text.strip()
+                            ]
+                            den = [
+                                _strip_measure_prefix(m.text)
+                                for m in elem.findall(
+                                    f"{{{_XBRLI_NS}}}divide/{{{_XBRLI_NS}}}unitDenominator/{{{_XBRLI_NS}}}measure"
+                                )
+                                if m.text and m.text.strip()
+                            ]
+                            if num and den:
+                                units[uid] = f"{num[0]}/{den[0]}"
+                elif _is_dei_namespace(ns):
+                    if local in {
+                        "DocumentFiscalYearFocus",
+                        "DocumentFiscalPeriodFocus",
+                        "AmendmentDescription",
+                        "EntityCentralIndexKey",
+                    }:
+                        text_val = (elem.text or "").strip()
+                        if text_val and local not in dei_values:
+                            dei_values[local] = text_val
+                else:
+                    tax = _classify_fact_namespace(ns)
+                    if tax is not None and elem.get(_XSI_NIL_ATTR) != "true":
+                        cref = (elem.get("contextRef") or "").strip()
+                        uref = (elem.get("unitRef") or "").strip()
+                        raw_txt = (elem.text or "").strip()
+                        if cref and uref and raw_txt:
+                            try:
+                                num_val = float(raw_txt)
+                            except ValueError:
+                                num_val = math.nan
+                            if math.isfinite(num_val):
+                                val_out: int | float = (
+                                    int(num_val) if num_val.is_integer() else num_val
+                                )
+                                raw_facts.append(
+                                    (
+                                        tax,
+                                        local,
+                                        cref,
+                                        uref,
+                                        val_out,
+                                        _decimals_rank(elem.get("decimals")),
+                                    )
+                                )
+
+            elem.clear()
+            if root_elem is not None:
+                root_elem.remove(elem)
+    except ET.ParseError:
+        base_result["skipped_reason"] = "parse_error"
+        return base_result
+
+    # Guard against Regulation S-X Rule 3-09 / 3-05 / 3-14 separate investee/acquired-business /A filings.
+    if form.endswith("/A"):
+        amend_desc = dei_values.get("AmendmentDescription", "")
+        if amend_desc and _RULE_EXCLUSION_RE.search(amend_desc):
+            base_result["skipped_reason"] = "rule_3_09"
+            return base_result
+
+    dei_cik = _normalize_cik_int(dei_values.get("EntityCentralIndexKey"))
+    if expected_cik is not None and dei_cik is not None and dei_cik != int(expected_cik):
+        base_result["skipped_reason"] = "cik_mismatch"
+        return base_result
+
+    # Resolve fy and fp from DEI metadata, falling back to period_end / filed.
+    fy: int | None = None
+    raw_fy = dei_values.get("DocumentFiscalYearFocus", "")
+    if raw_fy.isdigit():
+        fy = int(raw_fy)
+    elif period_end and len(period_end) >= 4 and period_end[:4].isdigit():
+        fy = int(period_end[:4])
+    elif filed and len(filed) >= 4 and filed[:4].isdigit():
+        fy = int(filed[:4])
+
+    raw_fp = dei_values.get("DocumentFiscalPeriodFocus", "").upper()
+    if raw_fp in {"FY", "Q1", "Q2", "Q3", "Q4"}:
+        fp = raw_fp
+    elif form in _ANNUAL_FORMS:
+        fp = "FY"
+    else:
+        fp = ""
+
+    # Deduplicate by (tax, concept, unit, start_or_none, end) keeping highest precision (decimals).
+    deduped: dict[tuple[str, str, str, str | None, str], tuple[int, dict[str, Any]]] = {}
+    for tax, local, cref, uref, val_out, dec_rank in raw_facts:
+        ctx = contexts.get(cref)
+        unit_name = units.get(uref)
+        if ctx is None or not unit_name:
+            continue
+        if expected_cik is not None and ctx["cik"] is not None and ctx["cik"] != int(expected_cik):
+            continue
+        end_d = str(ctx["end"])
+        start_d: str | None = ctx["start"]
+        if start_d == end_d:
+            start_d = None
+        key = (tax, local, unit_name, start_d, end_d)
+        prev = deduped.get(key)
+        if prev is not None and prev[0] >= dec_rank:
+            continue
+        entry: dict[str, Any] = {
+            "val": val_out,
+            "end": end_d,
+            "fy": fy,
+            "fp": fp,
+            "form": form,
+            "filed": filed,
+            "accn": accn,
+        }
+        if start_d is not None:
+            entry["start"] = start_d
+        deduped[key] = (dec_rank, entry)
+
+    if not deduped:
+        base_result["skipped_reason"] = "empty"
+        return base_result
+
+    out_facts: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {}
+    for (tax, local, unit_name, _start_d, _end_d), (_rank, entry) in sorted(
+        deduped.items(),
+        key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][4], kv[0][3] or ""),
+    ):
+        out_facts.setdefault(tax, {}).setdefault(local, {}).setdefault(unit_name, []).append(entry)
+
+    base_result["facts"] = out_facts
+    return base_result
+
+
+def merge_company_facts_supplements(
+    base_facts: dict[str, Any],
+    supplements: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deterministically merge parsed SEC XBRL XML supplements into a `companyfacts` JSON dict."""
+    if not supplements:
+        return base_facts
+
+    merged = copy.deepcopy(base_facts)
+    facts_root = merged.setdefault("facts", {})
+    if not isinstance(facts_root, dict):
+        facts_root = {}
+        merged["facts"] = facts_root
+
+    changed = False
+    for supp in supplements:
+        supp_facts = supp.get("facts")
+        if not isinstance(supp_facts, dict) or not supp_facts:
+            continue
+        for tax, concepts in supp_facts.items():
+            if not isinstance(concepts, dict):
+                continue
+            tax_block = facts_root.setdefault(tax, {})
+            if not isinstance(tax_block, dict):
+                continue
+            for concept, unit_map in concepts.items():
+                if not isinstance(unit_map, dict):
+                    continue
+                cblock = tax_block.setdefault(concept, {"units": {}})
+                if not isinstance(cblock, dict):
+                    continue
+                units_dict = cblock.setdefault("units", {})
+                if not isinstance(units_dict, dict):
+                    continue
+                for unit_name, new_entries in unit_map.items():
+                    if not isinstance(new_entries, list) or not new_entries:
+                        continue
+                    existing = units_dict.setdefault(unit_name, [])
+                    if not isinstance(existing, list):
+                        continue
+                    seen_keys = {
+                        (
+                            str(e.get("accn") or ""),
+                            str(e.get("start") or ""),
+                            str(e.get("end") or ""),
+                            str(e.get("form") or ""),
+                        )
+                        for e in existing
+                        if isinstance(e, dict)
+                    }
+                    added = False
+                    for entry in new_entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        ek = (
+                            str(entry.get("accn") or ""),
+                            str(entry.get("start") or ""),
+                            str(entry.get("end") or ""),
+                            str(entry.get("form") or ""),
+                        )
+                        if ek in seen_keys:
+                            continue
+                        seen_keys.add(ek)
+                        existing.append(dict(entry))
+                        added = True
+                        changed = True
+                    if added:
+                        existing.sort(
+                            key=lambda e: (
+                                str(e.get("end") or ""),
+                                str(e.get("start") or ""),
+                                str(e.get("filed") or ""),
+                                str(e.get("accn") or ""),
+                                str(e.get("form") or ""),
+                            )
+                        )
+
+    return merged if changed else base_facts
