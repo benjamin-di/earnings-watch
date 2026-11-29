@@ -886,7 +886,7 @@ async def test_worker_asr_adopts_resolved_title_over_generic_and_supersedes_webc
     async def _fake_resolve(*_args, **_kwargs) -> ResolvedWebcastAudio:
         return ResolvedWebcastAudio(
             vendor="media-server",
-            media_url="https://cdn.media-server.com/stream/master.m3u8",
+            media_url="https://cdn.example.net/stream/master.m3u8",
             is_hls=True,
             title="Acme Q3 2026 Earnings Call",
         )

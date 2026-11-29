@@ -1063,7 +1063,7 @@ async def test_earnings_watch_adapter_hygiene_future_webcasts_sec_mirrors_and_ti
             VerifiedDocumentHint(
                 id="ir-10q-mirror",
                 event_id="",
-                url="https://abc.xyz/assets/GOOG-10-Q-Q3-2026.pdf",
+                url="https://ir.example.com/assets/EXM-10-Q-Q3-2026.pdf",
                 title="PDF",
                 category="results_release",
                 role="results_release",
@@ -1072,7 +1072,7 @@ async def test_earnings_watch_adapter_hygiene_future_webcasts_sec_mirrors_and_ti
             VerifiedDocumentHint(
                 id="ir-transcript",
                 event_id="",
-                url="https://abc.xyz/assets/2026_Q3_Earnings_Transcript.pdf",
+                url="https://ir.example.com/assets/2026_Q3_Earnings_Transcript.pdf",
                 title="Transcript",
                 category="transcript",
                 role="transcript",
