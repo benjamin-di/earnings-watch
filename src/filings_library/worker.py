@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import tempfile
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
@@ -33,6 +34,7 @@ from filings_library.models import (
 )
 from filings_library.store import DEFAULT_GLOBAL_CAP_BYTES, FilingsStore, canonicalize_source_url
 from filings_library.targets_client import LibraryTargetsClient
+from filings_library.tls_aia import build_aia_ssl_context, is_missing_issuer_ssl_error
 from filings_library.transcribe import (
     ASR_FORM_TYPE,
     TranscriptionBusyError,
@@ -135,13 +137,17 @@ async def _download_bytes(
     allowed_hosts: Collection[str] | None = None,
     resolver: HostResolver | None = None,
     max_redirects: int = MAX_DOWNLOAD_REDIRECTS,
+    _ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[bytes, str]:
     current_url = url
-    async with httpx.AsyncClient(
-        transport=transport,
-        timeout=timeout,
-        follow_redirects=False,
-    ) as client:
+    client_kwargs: dict[str, object] = {
+        "transport": transport,
+        "timeout": timeout,
+        "follow_redirects": False,
+    }
+    if _ssl_context is not None and transport is None:
+        client_kwargs["verify"] = _ssl_context
+    async with httpx.AsyncClient(**client_kwargs) as client:  # type: ignore[arg-type]
         for hop in range(max_redirects + 1):
             validated_url = validate_public_https_url(
                 current_url,
@@ -153,34 +159,59 @@ async def _download_bytes(
             if sec_user_agent and (host == "sec.gov" or host.endswith(".sec.gov")):
                 headers["User-Agent"] = sec_user_agent
 
-            async with client.stream("GET", validated_url, headers=headers) as resp:
-                if resp.status_code in _REDIRECT_STATUSES and "location" in resp.headers:
-                    if hop >= max_redirects:
-                        raise ValueError(f"Exceeded max redirects ({max_redirects}) for {url}")
-                    current_url = urljoin(validated_url, resp.headers["location"])
-                    continue
+            try:
+                async with client.stream("GET", validated_url, headers=headers) as resp:
+                    if resp.status_code in _REDIRECT_STATUSES and "location" in resp.headers:
+                        if hop >= max_redirects:
+                            raise ValueError(f"Exceeded max redirects ({max_redirects}) for {url}")
+                        current_url = urljoin(validated_url, resp.headers["location"])
+                        continue
 
-                resp.raise_for_status()
+                    resp.raise_for_status()
 
-                content_length = resp.headers.get("content-length")
-                if content_length is not None:
-                    try:
-                        declared_size = int(content_length.strip())
-                    except ValueError:
-                        declared_size = -1
-                    if declared_size > max_bytes:
-                        raise ValueError(
-                            f"Download Content-Length {declared_size} exceeds max_bytes ({max_bytes})"
+                    content_length = resp.headers.get("content-length")
+                    if content_length is not None:
+                        try:
+                            declared_size = int(content_length.strip())
+                        except ValueError:
+                            declared_size = -1
+                        if declared_size > max_bytes:
+                            raise ValueError(
+                                f"Download Content-Length {declared_size} exceeds max_bytes ({max_bytes})"
+                            )
+
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if len(buf) + len(chunk) > max_bytes:
+                            raise ValueError(f"Download body exceeded max_bytes ({max_bytes})")
+                        buf.extend(chunk)
+
+                    content_type = (
+                        resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    )
+                    return bytes(buf), content_type
+            except httpx.ConnectError as exc:
+                if _ssl_context is None and transport is None and is_missing_issuer_ssl_error(exc):
+                    parsed_hop = urlparse(validated_url)
+                    aia_ctx = await build_aia_ssl_context(
+                        host,
+                        port=parsed_hop.port or 443,
+                        timeout=min(timeout, 15.0),
+                        resolver=resolver,
+                    )
+                    if aia_ctx is not None:
+                        return await _download_bytes(
+                            validated_url,
+                            sec_user_agent=sec_user_agent,
+                            transport=None,
+                            timeout=timeout,
+                            max_bytes=max_bytes,
+                            allowed_hosts=allowed_hosts,
+                            resolver=resolver,
+                            max_redirects=max_redirects - hop,
+                            _ssl_context=aia_ctx,
                         )
-
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    if len(buf) + len(chunk) > max_bytes:
-                        raise ValueError(f"Download body exceeded max_bytes ({max_bytes})")
-                    buf.extend(chunk)
-
-                content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                return bytes(buf), content_type
+                raise
 
     raise ValueError(f"Exceeded max redirects ({max_redirects}) for {url}")
 

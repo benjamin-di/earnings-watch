@@ -24,6 +24,7 @@
 - Show matched archived news articles and an inline Markdown reader in the Filings workspace Corporate News tab (`GET /api/companies/{source_key}/news`, `GET /api/news-article`) and include compact article summaries in `earnings_company_brief`.
 
 ### Fixed
+- Recover missing TLS intermediate CA certificates via SSRF-safe RFC 5280 AIA `CA Issuers` chasing in `filings_library` downloads (`tls_aia.py`) when an origin serves an incomplete chain, while keeping full system-root and hostname verification enabled.
 - Unwrap one hop of `#EXT-X-STREAM-INF` HLS master playlists in `_try_stage_single_file_byterange_hls` by selecting the lowest-bandwidth same-host HTTPS variant before staging the single-file `#EXT-X-BYTERANGE` `.key` and `.ts`, preventing `ffmpeg` from downloading 720p HD video over 800+ sequential HTTPS range requests and timing out on video-backed Media-Server webcasts.
 
 ### Upgrade
