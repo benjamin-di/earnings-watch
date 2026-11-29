@@ -908,7 +908,7 @@ def create_app(
         show_holdings: bool,
         news_enabled: bool,
         filings_enabled: bool = False,
-    ) -> str:
+    ) -> tuple[str, str, str]:
         muted = accounts.mutes(settings.db, profile["person"])
         news_mutes = set(profile["settings"].get("news_mutes") or [])
         upcoming_by_source: dict[str, dict] = {}
