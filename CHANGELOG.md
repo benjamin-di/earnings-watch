@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.24.3] - 2026-11-29
+
+### Fixed
+
+- Upgrade `signin-window[oidc]` to `>=0.16.1,<0.17` to store bounded per-state pending OIDC login attempts without clobbering overlapping logins and log static callback rejection reasons.
+- Deduplicate concurrent `401` redirects to `/connections/login` in the Filings WebUI (`app.js`) so simultaneous API calls on an expired browser session trigger only one sign-in navigation.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v0.24.2`.
+
 ## [0.24.2] - 2026-11-29
 
 ### Fixed
