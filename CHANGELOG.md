@@ -11,6 +11,10 @@
 - Add additive `documents.fiscal_period`, `companies.fy_end_month`, and `companies.period_scheme` columns in `filings.sqlite3` with idempotent migration, automatic recomputation when a company's fiscal calendar changes, and preservation of repaired `filing_date`/`fiscal_period` on re-upsert.
 - Add `coverage_verdicts` table in `earnings.db` and bounded agentic metadata normalizer (`normalize_unmatched_filings_metadata`) + overdue-filings gap hunter (`hunt_overdue_filing_gaps`, CLI `earnings-watch gap-hunt`, and end-of-sweep hook) with capture-file corroboration.
 
+- Add `company_news_links` storage (with self-healing v3 table creation and URL-normalized deduplication) and `POST /internal/news-links` bearer-authenticated batch ingestion endpoint (plus `source_key` on `GET /internal/targets`) for verified corporate news attribution.
+- Separate verified Company News and headline matches from body-only passing Archive Mentions in `/api/companies/{source_key}/news`, `earnings_company_brief`, and the Filings WebUI (`Company News` + collapsed `Mentioned in` drawer).
+- Classify material non-earnings corporate announcements on `announcements_url` as `current_report` in `ir_harvest` (with word-boundary matching and LLM-exclusion guard) so non-SEC issuers populate Regulatory & IR Announcements.
+
 ### Fixed
 - Skip future Q4 `GetEventList` items (`> ref_date`) and future `FormFamily.WEBCAST` candidates, treat Q4 `ReportDate` on `10-K`/`10-Q`/`20-F` rows as `period` rather than `published_date`, and skip redundant IR `10-K`/`10-Q`/`20-F` mirrors when `sec_cik` is set so `filings_diff` compares canonical periodic reports.
 - Adopt resolved webcast titles over generic placeholders (`Listen to webcast`) during ASR transcription and supersede duplicate `webcast_replay` stubs once transcribed.
