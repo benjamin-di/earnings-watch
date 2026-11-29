@@ -202,6 +202,12 @@ def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(se
     assert "1 routine refresh omitted." in rendered.html
     assert "2026Q3" not in rendered.html
     assert "2027Q1" not in rendered.html
+    assert "<!--[if mso]>" in rendered.html
+    assert "<!-- BRIEFS_FOOTER -->" not in rendered.html
+
+    slotted = render_email("brief", briefs[0], timezone_name="Asia/Hong_Kong", footer_slot=True)
+    assert "<!--[if mso]>" in slotted.html
+    assert "<!-- BRIEFS_FOOTER -->" in slotted.html
 
 
 def test_brief_skips_quiet_day_when_only_non_material_updates_occur(seeded):

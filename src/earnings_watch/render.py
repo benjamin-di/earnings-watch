@@ -285,6 +285,8 @@ def _wrap_html(
         f'<body class="surface" style="margin:0;background:#ffffff;{_FONT}'
         'font-size:14.5px;line-height:1.55;color:#1b1f24;">'
         f"{preheader_html}"
+        '<!--[if mso]><table role="presentation" width="680" align="center" '
+        'cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->'
         '<table role="presentation" width="100%" align="center" cellpadding="0" '
         'cellspacing="0" border="0" '
         'style="width:100%;max-width:680px;border-collapse:collapse;margin:0 auto;">'
@@ -299,7 +301,7 @@ def _wrap_html(
         "</div>"
         f"{body_html}"
         f"{footer_html}"
-        "</td></tr></table></body></html>"
+        "</td></tr></table><!--[if mso]></td></tr></table><![endif]--></body></html>"
     )
 
 
@@ -653,13 +655,34 @@ def _render_brief(kind: str, payload: dict[str, Any], timezone_name: str) -> Ren
 
 
 def render_email(
-    kind: str, payload: dict[str, Any], *, timezone_name: str = "UTC"
+    kind: str,
+    payload: dict[str, Any],
+    *,
+    timezone_name: str = "UTC",
+    footer_slot: bool = False,
 ) -> RenderedEmail:
     """Render a notification payload into subject, plain text, and dark/light HTML."""
     if kind == "results":
-        return _render_results(payload, timezone_name)
-    if kind == "urgent":
-        return _render_urgent(payload, timezone_name)
-    if kind in {"brief", "weekly_brief"}:
-        return _render_brief(kind, payload, timezone_name)
-    raise ValueError(f"unsupported email notification kind: {kind}")
+        rendered = _render_results(payload, timezone_name)
+    elif kind == "urgent":
+        rendered = _render_urgent(payload, timezone_name)
+    elif kind in {"brief", "weekly_brief"}:
+        rendered = _render_brief(kind, payload, timezone_name)
+    else:
+        raise ValueError(f"unsupported email notification kind: {kind}")
+    if not footer_slot:
+        return rendered
+    slot = "<!-- BRIEFS_FOOTER -->"
+    footer_html = _footer_html(payload)
+    html_out = rendered.html
+    if footer_html and footer_html in html_out:
+        html_out = html_out.replace(footer_html, slot, 1)
+    elif "</td></tr></table><!--[if mso]></td></tr></table><![endif]--></body></html>" in html_out:
+        html_out = html_out.replace(
+            "</td></tr></table><!--[if mso]></td></tr></table><![endif]--></body></html>",
+            f"{slot}</td></tr></table><!--[if mso]></td></tr></table><![endif]--></body></html>",
+            1,
+        )
+    else:
+        html_out = html_out + slot
+    return RenderedEmail(subject=rendered.subject, text=rendered.text, html=html_out)
