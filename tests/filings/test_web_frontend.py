@@ -213,3 +213,17 @@ def test_build_family_pills_and_labels_and_comparable() -> None:
         assert.equal(app.isComparableFamily("webcast"), false);
         """
     )
+
+
+def test_mobile_css_unlocks_page_scroll_for_matrix_and_reader() -> None:
+    css_path = Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
+    css = css_path.read_text(encoding="utf-8")
+    mobile_idx = css.index("@media (max-width: 860px)")
+    mobile_block = css[mobile_idx:]
+    assert ".app-shell { height: auto; min-height: 100dvh; overflow: visible; }" in mobile_block
+    assert ".main-content { overflow: visible; }" in mobile_block
+    assert (
+        ".companies-layout { display: flex; flex-direction: column; height: auto; }" in mobile_block
+    )
+    assert ".matrix-pane, .xbrl-page { overflow-y: visible;" in mobile_block
+    assert ".filing-table-wrap { overflow-x: auto;" in mobile_block

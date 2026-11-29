@@ -1187,16 +1187,22 @@ mark.hit.current-hit {
   }
 }
 @media (max-width: 860px) {
-  .topbar { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+  html, body { height: auto; }
+  .app-shell { height: auto; min-height: 100dvh; overflow: visible; }
+  .topbar { position: static; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
   .topbar-left { flex: 1 1 auto; }
   .topbar-right { margin-left: auto; }
   .cmd-trigger { order: 3; flex: 1 1 100%; max-width: none; }
-  .companies-layout { grid-template-columns: 1fr; }
-  .company-list-pane { max-height: 38vh; border-right: 0; border-bottom: 1px solid var(--rule); }
-  .reader-layout { grid-template-columns: 1fr; }
-  .pane-left { max-height: 30vh; border-right: 0; border-bottom: 1px solid var(--rule); }
-  .matrix-pane, .xbrl-page { padding: 16px; }
+  .main-content { overflow: visible; }
+  .companies-layout { display: flex; flex-direction: column; height: auto; }
+  .company-list-pane { max-height: 30vh; border-right: 0; border-bottom: 1px solid var(--rule); }
+  .reader-layout,
+  .reader-layout.drawer-open { display: flex; flex-direction: column; height: auto; }
+  .pane-left { max-height: 28vh; border-right: 0; border-bottom: 1px solid var(--rule); }
+  .pane-center { overflow-y: visible; }
+  .matrix-pane, .xbrl-page { overflow-y: visible; padding: 16px 14px 48px; }
   .md-content { padding: 16px; }
+  .filing-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 }
 @media (max-width: 560px) {
   .brand-title small,
