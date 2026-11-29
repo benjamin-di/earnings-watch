@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.19.0] - 2026-11-29
+
+### Added
+- Fold `filings_library` into `earnings-watch` as a sibling package behind optional `[filings]` and `[filings,extractor]` extras, keeping the base PyPI stdio install lightweight while adding the `earnings-watch-filings` Docker image target and `filings-library` CLI entrypoint.
+- Add `FilingsStore.open_readonly()` (`mode=ro`, `query_only=ON`, strict `user_version` check) and `ContentAddressedStore(..., readonly=True)` for safe dual-DB serving alongside `earnings.db`.
+- Add directory-backed `InProcessScopeResolver`, strict per-path MCP bearer auth (`/mcp`, `/monitor/mcp`, `/filings/mcp`) with duplicate-header rejection, download-only `/api/documents/{id}/raw` HTML isolation on the write origin, `/api/companies/{source_key}/{calendar,news}`, 3-tab per-company workspace UI (Corporate Calendar · Filings · Corporate News v0), and additive `earnings_company_brief` MCP tool.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.18.0.
+
 ## [0.18.0] - 2026-11-29
 
 ### Added

@@ -5,7 +5,9 @@
     "change": "compatible",
     "from": "earnings-v3",
     "to": "earnings-v3+filings-v1",
-    "rollback_versions": ["0.18.0"]
+    "rollback_versions": [
+      "0.18.0"
+    ]
   },
   "configuration": {
     "change": "none",
@@ -13,7 +15,10 @@
     "to": null
   },
   "rollback_check": {
-    "command": ["make", "rollback-check"],
+    "command": [
+      "make",
+      "rollback-check"
+    ],
     "receipt": ".artifacts/rollback-check.json"
   }
 }
