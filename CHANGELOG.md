@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.25.0] - 2026-11-29
+
+### Added
+- Add shared IR title normalization (`is_generic_ir_title`, `normalize_ir_title`, `is_sec_periodic_ir_mirror`) in `earnings_watch.model.documents` and use it across Q4/deterministic IR harvesting and `EarningsWatchAdapter`.
+- Add metadata-only reconciliation (`FilingsStore.update_document_metadata`) in `filings_library.worker` so existing rows pick up corrected titles, dates, periods, and form families on subsequent syncs instead of staying frozen.
+- Add table-aware SEC 8-K item heading splitting in `html_ixbrl.py` and two-tier SEC title synthesis (canonical 8-K item labels and `period_end` on periodic filings at discovery, plus post-extraction headline enrichment for Item 8.01/7.01 and EX-99.1).
+- Add one-shot named migration tracking in `schema_meta` (`v2_metadata_cleanup`) while keeping `SCHEMA_VERSION = 1`.
+
+### Fixed
+- Skip future Q4 `GetEventList` items (`> ref_date`) and future `FormFamily.WEBCAST` candidates, treat Q4 `ReportDate` on `10-K`/`10-Q`/`20-F` rows as `period` rather than `published_date`, and skip redundant IR `10-K`/`10-Q`/`20-F` mirrors when `sec_cik` is set so `filings_diff` compares canonical periodic reports.
+- Adopt resolved webcast titles over generic placeholders (`Listen to webcast`) during ASR transcription and supersede duplicate `webcast_replay` stubs once transcribed.
+- Default MCP `filings_list_documents` to exclude `webcast` rows when `form_family` is omitted and exclude `webcast` rows from `FilingsService.status()` `latest_filing_date`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.24.4; `SCHEMA_VERSION` remains 1 and `v2_metadata_cleanup` is an idempotent data-only backfill.
+
 ## [0.24.4] - 2026-11-29
 
 ### Fixed
