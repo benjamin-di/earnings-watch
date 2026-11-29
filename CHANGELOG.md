@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.24.2] - 2026-11-29
+
+### Fixed
+
+- Unlock natural full-page vertical scrolling and horizontal table scrolling on mobile (`<= 860px`) in the Filings workspace (`app.css`) so company tables (Calendar, Filings, Corporate News) and the Document Reader are no longer clipped below the company list pane.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 0.24.1; SQLite schemas and existing configuration remain unchanged.
+
 ## [0.24.1] - 2026-11-29
 
 ### Fixed
