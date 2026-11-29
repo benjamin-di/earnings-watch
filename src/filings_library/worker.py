@@ -35,7 +35,9 @@ from filings_library.store import DEFAULT_GLOBAL_CAP_BYTES, FilingsStore, canoni
 from filings_library.targets_client import LibraryTargetsClient
 from filings_library.transcribe import (
     ASR_FORM_TYPE,
+    TranscriptionBusyError,
     normalize_audio_to_wav,
+    normalize_stream_to_wav,
     parse_parakeet_segments,
     run_remote_parakeet,
     segments_to_extracted_document,
@@ -48,6 +50,12 @@ from filings_library.url_safety import (
     SEC_ALLOWED_HOSTS,
     HostResolver,
     validate_public_https_url,
+)
+from filings_library.webcast import (
+    WebcastCaptchaRequiredError,
+    WebcastNotReadyError,
+    is_resolvable_webcast_url,
+    resolve_webcast_audio,
 )
 
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -79,6 +87,8 @@ class SyncConfig:
     max_download_bytes: int = MAX_EXTRACT_BYTES
     parakeet_ssh_config: str | None = None
     max_transcriptions_per_sync: int = 5
+    enable_webcast_asr: bool = False
+    webcast_guestbook_email: str | None = None
 
 
 @dataclass
@@ -174,6 +184,14 @@ async def _download_bytes(
     raise ValueError(f"Exceeded max redirects ({max_redirects}) for {url}")
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(256 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 async def _drain_audio_transcriptions(
     *,
     store: FilingsStore,
@@ -184,7 +202,10 @@ async def _drain_audio_transcriptions(
     url_resolver: HostResolver | None,
     transcriber: Callable[[bytes, str], Awaitable[tuple[bytes, ExtractedDocument]]] | None,
 ) -> None:
-    store.retire_non_direct_audio_jobs(is_direct_audio_url)
+    def _is_transcribable(url: str) -> bool:
+        return is_direct_audio_url(url) or (cfg.enable_webcast_asr and is_resolvable_webcast_url(url))
+
+    store.retire_non_direct_audio_jobs(_is_transcribable)
     ssh_cfg = (
         cfg.parakeet_ssh_config or os.environ.get("FILINGS_PARAKEET_WORKER_SSH_CONFIG", "").strip()
     )
@@ -217,39 +238,86 @@ async def _drain_audio_transcriptions(
             ):
                 store.complete_job(job["id"])
                 continue
-            raw_bytes, fetched_mime = await _download_bytes(
-                source_url,
-                sec_user_agent=cfg.sec_user_agent,
-                transport=download_transport,
-                timeout=max(cfg.download_timeout, 180.0),
-                max_bytes=cfg.max_download_bytes,
-                allowed_hosts=None,
-                resolver=url_resolver,
-            )
-            audio_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-            if transcriber is not None:
-                asr_json_bytes, extracted = await transcriber(
-                    raw_bytes, _filename_from_url(source_url)
+
+            if is_direct_audio_url(source_url):
+                raw_bytes, fetched_mime = await _download_bytes(
+                    source_url,
+                    sec_user_agent=cfg.sec_user_agent,
+                    transport=download_transport,
+                    timeout=max(cfg.download_timeout, 180.0),
+                    max_bytes=cfg.max_download_bytes,
+                    allowed_hosts=None,
+                    resolver=url_resolver,
                 )
+                audio_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                source_bytes = len(raw_bytes)
+                if transcriber is not None:
+                    asr_json_bytes, extracted = await transcriber(
+                        raw_bytes, _filename_from_url(source_url)
+                    )
+                else:
+                    scratch_root = Path(os.environ.get("TMPDIR", "/scratch"))
+                    scratch_dir = (
+                        scratch_root if scratch_root.exists() else Path(tempfile.gettempdir())
+                    )
+                    with tempfile.TemporaryDirectory(prefix="filings-asr-", dir=scratch_dir) as tmpdir:
+                        tdir = Path(tmpdir)
+                        raw_path = tdir / (_filename_from_url(source_url) or "audio.bin")
+                        wav_path = tdir / "audio.wav"
+                        out_json = tdir / "segments.json"
+                        raw_path.write_bytes(raw_bytes)
+                        await normalize_audio_to_wav(raw_path, wav_path)
+                        prov = await run_remote_parakeet(
+                            wav_path, out_json, command=ssh_parakeet_command(ssh_cfg)
+                        )
+                        asr_json_bytes = out_json.read_bytes()
+                        segments = parse_parakeet_segments(asr_json_bytes)
+                        extracted = segments_to_extracted_document(
+                            segments,
+                            converter_version=f"{prov.engine_version}+{prov.model_sha256[:12]}",
+                        )
             else:
-                scratch_root = Path(os.environ.get("TMPDIR", "/scratch"))
-                scratch_dir = scratch_root if scratch_root.exists() else Path(tempfile.gettempdir())
-                with tempfile.TemporaryDirectory(prefix="filings-asr-", dir=scratch_dir) as tmpdir:
-                    tdir = Path(tmpdir)
-                    raw_path = tdir / (_filename_from_url(source_url) or "audio.bin")
-                    wav_path = tdir / "audio.wav"
-                    out_json = tdir / "segments.json"
-                    raw_path.write_bytes(raw_bytes)
-                    await normalize_audio_to_wav(raw_path, wav_path)
-                    prov = await run_remote_parakeet(
-                        wav_path, out_json, command=ssh_parakeet_command(ssh_cfg)
+                try:
+                    resolved = await resolve_webcast_audio(
+                        source_url,
+                        transport=download_transport,
+                        resolver=url_resolver,
+                        guestbook_email=cfg.webcast_guestbook_email,
                     )
-                    asr_json_bytes = out_json.read_bytes()
-                    segments = parse_parakeet_segments(asr_json_bytes)
-                    extracted = segments_to_extracted_document(
-                        segments,
-                        converter_version=f"{prov.engine_version}+{prov.model_sha256[:12]}",
+                except (WebcastNotReadyError, WebcastCaptchaRequiredError):
+                    store.complete_job(job["id"])
+                    continue
+                if resolved.title and (not title or title == "Earnings Call Transcript"):
+                    title = resolved.title
+                fetched_mime = "application/vnd.apple.mpegurl" if resolved.is_hls else "audio/wav"
+                if transcriber is not None:
+                    media_ref = resolved.media_url.encode("utf-8")
+                    audio_sha256 = hashlib.sha256(media_ref).hexdigest()
+                    source_bytes = len(media_ref)
+                    asr_json_bytes, extracted = await transcriber(
+                        media_ref, _filename_from_url(resolved.media_url)
                     )
+                else:
+                    scratch_root = Path(os.environ.get("TMPDIR", "/scratch"))
+                    scratch_dir = (
+                        scratch_root if scratch_root.exists() else Path(tempfile.gettempdir())
+                    )
+                    with tempfile.TemporaryDirectory(prefix="filings-asr-", dir=scratch_dir) as tmpdir:
+                        tdir = Path(tmpdir)
+                        wav_path = tdir / "audio.wav"
+                        out_json = tdir / "segments.json"
+                        await normalize_stream_to_wav(resolved.media_url, wav_path)
+                        audio_sha256 = _sha256_file(wav_path)
+                        source_bytes = wav_path.stat().st_size
+                        prov = await run_remote_parakeet(
+                            wav_path, out_json, command=ssh_parakeet_command(ssh_cfg)
+                        )
+                        asr_json_bytes = out_json.read_bytes()
+                        segments = parse_parakeet_segments(asr_json_bytes)
+                        extracted = segments_to_extracted_document(
+                            segments,
+                            converter_version=f"{prov.engine_version}+{prov.model_sha256[:12]}",
+                        )
 
             md_bytes = extracted.markdown.encode("utf-8")
             quota = store.check_quota(
@@ -282,7 +350,7 @@ async def _drain_audio_transcriptions(
                 source_url=source_url,
                 source_sha256=audio_sha256,
                 source_mime=fetched_mime or "audio/mpeg",
-                source_bytes=len(raw_bytes),
+                source_bytes=source_bytes,
                 refetchable=False,
                 is_amendment=False,
                 supersedes_document_id=None,
@@ -313,6 +381,14 @@ async def _drain_audio_transcriptions(
             store.complete_job(job["id"])
             result.transcriptions_completed += 1
             result.documents_ingested += 1
+        except TranscriptionBusyError:
+            # Worker busy (exit 75): re-queue without burning an attempt and stop draining
+            store.conn.execute(
+                "UPDATE jobs SET status='pending', attempts=MAX(0, attempts-1), lease_owner=NULL, lease_expires_at=NULL WHERE id=?",
+                (job["id"],),
+            )
+            store.conn.commit()
+            break
         except Exception as exc:
             store.fail_job(job["id"], str(exc))
             result.errors.append(f"transcribe {external_id}: {exc}")
@@ -615,7 +691,10 @@ async def sync_once(
                     period_end=cand.period_end,
                     before_filing_date=cand.filing_date,
                 )
-            elif cand.form_family == FormFamily.TRANSCRIPT and cand.form_type != ASR_FORM_TYPE:
+            elif cand.form_family == FormFamily.TRANSCRIPT and cand.form_type not in {
+                ASR_FORM_TYPE,
+                "prepared_remarks",
+            }:
                 supersedes_id = store.find_asr_transcript_to_supersede(
                     source_key=company.source_key,
                     period_end=cand.period_end,
@@ -692,6 +771,9 @@ async def sync_once(
             except Exception as exc:
                 result.errors.append(f"{company.source_key}/companyfacts: {exc}")
 
+    if cfg.enable_webcast_asr:
+        _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)
+
     await _drain_audio_transcriptions(
         store=store,
         cas=cas,
@@ -703,6 +785,63 @@ async def sync_once(
     )
 
     return result
+
+
+def _enqueue_resolvable_webcasts(
+    *,
+    store: FilingsStore,
+    cfg: SyncConfig,
+    result: SyncResult,
+) -> None:
+    """Enqueue ASR jobs for resolvable webcast bookmarks lacking an official or ASR transcript."""
+    if cfg.max_transcriptions_per_sync <= 0:
+        return
+    rows = store.conn.execute(
+        """
+        SELECT source_key, external_id, title, filing_date, period_end, source_url
+        FROM documents
+        WHERE form_type = 'webcast_replay'
+          AND source_url IS NOT NULL
+        ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC,
+                 document_id DESC
+        """
+    ).fetchall()
+    enqueued = 0
+    for row in rows:
+        if enqueued >= cfg.max_transcriptions_per_sync:
+            break
+        source_url = str(row["source_url"] or "").strip()
+        if not is_resolvable_webcast_url(source_url):
+            continue
+        source_key = str(row["source_key"])
+        asr_external_id = f"{row['external_id']}:asr"
+        if (
+            store.get_document_by_external_id(
+                source_key, str(SourceAdapter.EARNINGS_WATCH), asr_external_id
+            )
+            is not None
+        ):
+            continue
+        filing_date = str(row["filing_date"] or "undated")
+        period_end = row["period_end"]
+        if store.has_official_transcript(
+            source_key=source_key, period_end=period_end, filing_date=filing_date
+        ):
+            continue
+        queued_id = store.enqueue_job_if_absent(
+            "audio_transcribe",
+            {
+                "source_key": source_key,
+                "external_id": asr_external_id,
+                "source_url": source_url,
+                "title": str(row["title"] or "Earnings Call Transcript"),
+                "filing_date": filing_date,
+                "period_end": period_end,
+            },
+        )
+        if queued_id is not None:
+            result.transcriptions_queued += 1
+            enqueued += 1
 
 
 def export_markdown(

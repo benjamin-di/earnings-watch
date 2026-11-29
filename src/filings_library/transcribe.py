@@ -28,6 +28,10 @@ class TranscriptionError(RuntimeError):
     """Raised when audio normalization or remote Parakeet transcription fails."""
 
 
+class TranscriptionBusyError(TranscriptionError):
+    """Raised when the remote Parakeet worker is busy (exit code 75 / EX_TEMPFAIL)."""
+
+
 @dataclass(frozen=True)
 class ParakeetProvenance:
     engine_version: str
@@ -148,9 +152,21 @@ async def run_remote_parakeet(
             json_size = _bounded_size(header, "json_size", _MAX_JSON)
             with output_path.open("wb") as segments:
                 await _read_body(proc.stdout, segments, json_size)
-            if await proc.stdout.read(1) or await proc.wait():
+            trailing = await proc.stdout.read(1)
+            rc = await proc.wait()
+            if rc == 75:
+                raise TranscriptionBusyError("parakeet worker is busy (EX_TEMPFAIL)")
+            if trailing or rc:
                 raise TranscriptionError("worker returned an invalid response")
             return ParakeetProvenance(engine_version, digest, threads, revision)
+    except TranscriptionError:
+        if proc.returncode is None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(1.0):
+                    await proc.wait()
+        if proc.returncode == 75:
+            raise TranscriptionBusyError("parakeet worker is busy (EX_TEMPFAIL)") from None
+        raise
     except TimeoutError:
         raise TranscriptionError("parakeet worker command timed out") from None
     except OSError:
@@ -226,6 +242,63 @@ async def normalize_audio_to_wav(
     if proc.returncode != 0 or not wav_path.exists():
         err = (stderr or b"").decode("utf-8", errors="replace")[:300]
         raise TranscriptionError(f"ffmpeg failed ({proc.returncode}): {err}")
+
+
+async def normalize_stream_to_wav(
+    media_url: str,
+    wav_path: Path,
+    *,
+    max_duration_s: int = 9000,
+    timeout_s: float = 600.0,
+) -> None:
+    """Stream a validated HTTPS audio/HLS URL directly into 16 kHz mono PCM WAV via `ffmpeg`.
+
+    Restricts `ffmpeg` to `-protocol_whitelist https,tls,tcp,crypto` so a remote
+    HLS playlist can never reference local `file://` paths.
+    """
+    if not media_url.startswith("https://"):
+        raise TranscriptionError("normalize_stream_to_wav requires an https:// URL")
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "https,tls,tcp,crypto",
+        "-t",
+        str(max_duration_s),
+        "-i",
+        media_url,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise TranscriptionError(f"ffmpeg unavailable: {exc}") from exc
+    try:
+        async with asyncio.timeout(timeout_s):
+            _, stderr = await proc.communicate()
+    except TimeoutError:
+        _kill_group(proc)
+        raise TranscriptionError("ffmpeg stream normalization timed out") from None
+    if proc.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size <= 44:
+        err = (stderr or b"").decode("utf-8", errors="replace")[:300]
+        raise TranscriptionError(f"ffmpeg stream failed ({proc.returncode}): {err}")
 
 
 def _format_ts(seconds: float) -> str:

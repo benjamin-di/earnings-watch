@@ -313,12 +313,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             if args.extractor_url
             else ExtractorClient.in_process()
         )
+        webcast_asr_env = os.environ.get("FILINGS_WEBCAST_ASR_ENABLED", "1").strip().lower()
         cfg = SyncConfig(
             backfill_years=args.backfill_years,
             global_cap_bytes=args.global_cap_bytes,
             per_issuer_cap_bytes=args.per_issuer_cap_bytes,
             per_issuer_max_docs=args.per_issuer_max_docs,
             sec_user_agent=args.sec_user_agent,
+            enable_webcast_asr=webcast_asr_env not in {"0", "false", "no", "off"},
+            webcast_guestbook_email=os.environ.get("FILINGS_WEBCAST_EMAIL", "").strip() or None,
         )
         result = asyncio.run(
             sync_once(

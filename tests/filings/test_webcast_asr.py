@@ -1,0 +1,308 @@
+"""Unit tests for allowlisted webcast audio resolvers, busy-retry, and worker integration."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+from filings_library.cas import ContentAddressedStore
+from filings_library.extractor.app import ExtractorClient
+from filings_library.models import FormFamily
+from filings_library.store import FilingsStore
+from filings_library.targets_client import LibraryTargetsClient
+from filings_library.transcribe import (
+    ASR_FORM_TYPE,
+    TranscriptionBusyError,
+    TranscriptSegment,
+    run_remote_parakeet,
+    segments_to_extracted_document,
+)
+from filings_library.webcast import (
+    WebcastCaptchaRequiredError,
+    WebcastNotReadyError,
+    is_resolvable_webcast_url,
+    resolve_webcast_audio,
+)
+from filings_library.worker import SyncConfig, sync_once
+
+def _public_resolver(_h: str, _p: int) -> list[str]:
+    return ["93.184.216.34"]
+
+
+_PUBLIC_RESOLVER = _public_resolver
+
+
+def test_is_resolvable_webcast_url_allowlist() -> None:
+    assert is_resolvable_webcast_url("https://edge.media-server.com/mmc/p/abc12345")
+    assert is_resolvable_webcast_url("https://edge.media-server.com/mmc/p/abc12345/")
+    assert is_resolvable_webcast_url("https://events.q4inc.com/attendee/123456789")
+    assert not is_resolvable_webcast_url("http://edge.media-server.com/mmc/p/abc12345")
+    assert not is_resolvable_webcast_url("https://youtube.com/watch?v=12345")
+    assert not is_resolvable_webcast_url("https://evil.example.com/mmc/p/abc12345")
+
+
+@pytest.mark.asyncio
+async def test_resolve_media_server_guestbook_and_hls_url() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        if request.method == "GET" and request.url.path == "/mmc/p/exhash01":
+            return httpx.Response(
+                200,
+                text="<script>MMC.player.Env.VERSIONTIME = '1793892791';</script>",
+            )
+        if "/load_content/true/html5/true/" in request.url.path:
+            body = request.content.decode("utf-8", errors="ignore")
+            if "user_data[email]" not in body:
+                return httpx.Response(
+                    200,
+                    json={
+                        "authentication_required": True,
+                        "captcha_challenge_url": None,
+                        "player_view_id": "pv-123",
+                        "language": "en",
+                        "design": {
+                            "content_containers": [
+                                {
+                                    "fields": [
+                                        {"data_name": "firstname", "type": "text", "mandatory": True},
+                                        {"data_name": "lastname", "type": "text", "mandatory": True},
+                                        {"data_name": "email", "type": "email", "mandatory": True},
+                                        {"data_name": "submit", "type": "submit", "mandatory": True},
+                                    ]
+                                }
+                            ]
+                        },
+                    },
+                )
+            assert "research@example.net" in body
+            return httpx.Response(
+                200,
+                json={
+                    "authentication_required": False,
+                    "player_view_id": "pv-123",
+                    "language": "en",
+                    "default_title": "Q3 2026 Example Corp Earnings Call",
+                    "playlists": [{"hash": "pl01", "items": [{"hash": "it01"}]}],
+                },
+            )
+        if "/bw/2000/i/it01/pl/pl01/" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "title": "Q3 2026 Example Corp Earnings Call",
+                        "mode": "ondemand",
+                        "clip": {
+                            "master_path": "https://media.example.net/abc/audio_part1.m3u8",
+                        },
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    resolved = await resolve_webcast_audio(
+        "https://edge.media-server.com/mmc/p/exhash01",
+        transport=httpx.MockTransport(handler),
+        resolver=_PUBLIC_RESOLVER,
+        guestbook_email="research@example.net",
+    )
+    assert resolved.vendor == "media_server"
+    assert resolved.media_url == "https://media.example.net/abc/audio_part1.m3u8"
+    assert resolved.is_hls is True
+    assert resolved.title == "Q3 2026 Example Corp Earnings Call"
+    assert len(calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_resolve_media_server_refuses_captcha() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text="MMC.player.Env.VERSIONTIME = '1793892791';")
+        return httpx.Response(
+            200,
+            json={
+                "authentication_required": True,
+                "captcha_challenge_url": "https://edge.media-server.com/altcha/challenge",
+            },
+        )
+
+    with pytest.raises(WebcastCaptchaRequiredError):
+        await resolve_webcast_audio(
+            "https://edge.media-server.com/mmc/p/exhash02",
+            transport=httpx.MockTransport(handler),
+            resolver=_PUBLIC_RESOLVER,
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_q4_prefers_audio_recording() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://attendees.events.q4inc.com/rest/v1/event/790745385"
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "title": "Example Corp Q4 Earnings Call",
+                    "status": "ENDED",
+                    "customRecordings": [
+                        {
+                            "name": "https://static.events.q4inc.com/example/video.mp4",
+                            "assetType": "VIDEO",
+                            "duration": 3300.0,
+                        },
+                        {
+                            "name": "https://static.events.q4inc.com/example/audio.wav",
+                            "assetType": "AUDIO",
+                            "duration": 3301.5,
+                            "chapters": [{"time": 0, "title": "Opening Remarks"}],
+                        },
+                    ],
+                },
+            },
+        )
+
+    resolved = await resolve_webcast_audio(
+        "https://events.q4inc.com/attendee/790745385",
+        transport=httpx.MockTransport(handler),
+        resolver=_PUBLIC_RESOLVER,
+    )
+    assert resolved.vendor == "q4inc"
+    assert resolved.media_url == "https://static.events.q4inc.com/example/audio.wav"
+    assert resolved.is_hls is False
+    assert resolved.duration_seconds == 3301.5
+    assert len(resolved.chapters) == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_q4_not_ready_when_no_recording() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"status": "ENDED", "customRecordings": [], "broadcastRecordings": []}},
+        )
+
+    with pytest.raises(WebcastNotReadyError):
+        await resolve_webcast_audio(
+            "https://events.q4inc.com/attendee/999000111",
+            transport=httpx.MockTransport(handler),
+            resolver=_PUBLIC_RESOLVER,
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_remote_parakeet_raises_busy_on_exit_75(tmp_path: Path) -> None:
+    busy_script = tmp_path / "busy_parakeet.py"
+    busy_script.write_text("import sys\nsys.exit(75)\n", encoding="utf-8")
+    wav_path = tmp_path / "sample.wav"
+    wav_path.write_bytes(b"RIFF" + b"\x00" * 100)
+    out_json = tmp_path / "segments.json"
+
+    with pytest.raises(TranscriptionBusyError):
+        await run_remote_parakeet(
+            wav_path,
+            out_json,
+            command=(sys.executable, str(busy_script)),
+            timeout_s=10.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path: Path) -> None:
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path)
+
+    def targets_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "schema": 2,
+                "generated_at": "2026-11-05T16:00:00Z",
+                "companies": [
+                    {
+                        "source_key": "example-corp",
+                        "ticker": "EXM",
+                        "exchange": "XNYS",
+                        "name": "Example Corp",
+                        "ir_urls": {},
+                        "verified_documents": [],
+                        "ir_assets": [
+                            {
+                                "id": "wc-q4-1",
+                                "event_id": "",
+                                "url": "https://events.q4inc.com/attendee/790745385",
+                                "title": "Q3 2026 Earnings Call Webcast",
+                                "role": "webcast_page",
+                                "category": "webcast_page",
+                                "published_date": "2026-11-05",
+                                "period": "2026-Q3",
+                                "first_seen": "2026-11-05T15:00:00Z",
+                            }
+                        ],
+                    }
+                ],
+                "scopes": [{"person": "alice", "source_keys": ["example-corp"]}],
+            },
+        )
+
+    def download_handler(request: httpx.Request) -> httpx.Response:
+        if "attendees.events.q4inc.com" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "title": "Q3 2026 Earnings Call",
+                        "status": "ENDED",
+                        "customRecordings": [
+                            {
+                                "name": "https://static.events.q4inc.com/example/audio.wav",
+                                "assetType": "AUDIO",
+                            }
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async def fake_transcriber(media_ref: bytes, filename: str):
+        assert media_ref == b"https://static.events.q4inc.com/example/audio.wav"
+        assert filename == "audio.wav"
+        raw_asr = json.dumps(
+            {"segments": [{"start": 0.0, "end": 12.0, "text": "Welcome to Q3 earnings."}]}
+        ).encode("utf-8")
+        doc = segments_to_extracted_document(
+            [TranscriptSegment(start=0.0, end=12.0, text="Welcome to Q3 earnings.")],
+            converter_version="0.4.1",
+        )
+        return raw_asr, doc
+
+    targets_client = LibraryTargetsClient(
+        base_url="http://hub.example.com",
+        token="t" * 32,
+        transport=httpx.MockTransport(targets_handler),
+        ttl_seconds=0.0,
+    )
+    res = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=targets_client,
+        extractor_client=ExtractorClient.in_process(),
+        config=SyncConfig(enable_webcast_asr=True),
+        download_transport=httpx.MockTransport(download_handler),
+        url_resolver=_PUBLIC_RESOLVER,
+        transcriber=fake_transcriber,
+    )
+    assert res.errors == []
+    assert res.transcriptions_queued == 1
+    assert res.transcriptions_completed == 1
+    docs = {d.external_id: d for d in store.list_documents({"example-corp"})}
+    assert docs["wc-q4-1"].form_family == FormFamily.WEBCAST
+    assert docs["wc-q4-1:asr"].form_family == FormFamily.TRANSCRIPT
+    assert docs["wc-q4-1:asr"].form_type == ASR_FORM_TYPE
