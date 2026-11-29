@@ -1,27 +1,17 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-spa-base="{{SPA_BASE}}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Filings Library</title>
+  <title>{{PAGE_TITLE}}</title>
   <link rel="stylesheet" href="/assets/app.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
     <header class="topbar">
       <div class="topbar-left">
-        <a href="/" class="brand" id="brand-home">
-          <span class="suite-mark h1" aria-hidden="true">F</span>
-          <span class="brand-title">
-            <b>Filings Library</b>
-            <small id="brand-sub">Workspace</small>
-          </span>
-        </a>
-        <nav class="nav-tabs" aria-label="Primary views">
-          <button type="button" class="nav-tab" data-view="companies">Companies</button>
-          <button type="button" class="nav-tab" data-view="reader">Reader</button>
-          <button type="button" class="nav-tab" data-view="xbrl">XBRL Compare</button>
-        </nav>
+        {{BRAND_HTML}}
+        {{NAV_HTML}}
       </div>
       <button type="button" class="cmd-trigger" id="cmd-trigger" aria-label="Search filings (Cmd+K)">
         <span class="cmd-placeholder" id="cmd-trigger-label">Search filings, tickers, phrases…</span>
@@ -81,9 +71,10 @@
           <option value="quarterly_report">Quarterly (10-Q / 6-K)</option>
           <option value="interim_report">Interim</option>
           <option value="results_release">Results Releases</option>
-          <option value="presentation">Presentations</option>
           <option value="transcript">Transcripts</option>
+          <option value="presentation">Presentations</option>
           <option value="databook">Databooks</option>
+          <option value="financial_statements">Financial Statements</option>
           <option value="webcast">Webcasts</option>
           <option value="current_report">Current (8-K / 6-K)</option>
           <option value="proxy">Proxy (DEF 14A)</option>

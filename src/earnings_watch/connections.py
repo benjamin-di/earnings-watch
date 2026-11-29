@@ -503,7 +503,13 @@ def create_app(
         cls = "badge ok" if status == "ir-confirmed" else "badge"
         return f'<span class="{cls}">{html.escape(str(event_row.get("certainty") or ""))}</span>'
 
-    def _render_event_card(event_row: dict, changed: set[str], *, show_holdings: bool) -> str:
+    def _render_event_card(
+        event_row: dict,
+        changed: set[str],
+        *,
+        show_holdings: bool,
+        filings_enabled: bool = False,
+    ) -> str:
         doc_links = "".join(
             '<a href="'
             + html.escape(safe_doc_url, quote=True)
@@ -566,10 +572,21 @@ def create_app(
         if event_row.get("status") == "expected" and event_row.get("typical_lead_days"):
             days = int(event_row["typical_lead_days"])
             lead_hint = f'<span class="muted small">Usually confirms ~{days} days prior</span>'
+        issuer_key = str(event_row.get("issuer_key") or "")
+        if filings_enabled and issuer_key:
+            company_href = html.escape(
+                f"/filings?company={quote(issuer_key, safe='')}", quote=True
+            )
+            company_inner = (
+                f'<a class="event-company-link" href="{company_href}">'
+                f"{html.escape(company_name)}</a>"
+            )
+        else:
+            company_inner = html.escape(company_name)
         return (
             '<li class="event-card"><div class="event-main">'
             '<div class="event-head">'
-            f'<span class="event-company">{html.escape(company_name)}</span>{ticker_label}'
+            f'<span class="event-company">{company_inner}</span>{ticker_label}'
             f'<span class="event-summary">{html.escape(summary)}</span>'
             f"{changed_html}"
             "</div>"
@@ -586,7 +603,13 @@ def create_app(
         )
 
     def _render_upcoming_tab(
-        service, profile, changed: set[str], *, show_holdings: bool, filter_by: str
+        service,
+        profile,
+        changed: set[str],
+        *,
+        show_holdings: bool,
+        filter_by: str,
+        filings_enabled: bool = False,
     ) -> str:
         try:
             local_today = datetime.now(ZoneInfo(profile["timezone"])).date()
@@ -672,7 +695,10 @@ def create_app(
                 continue
             any_upcoming = True
             cards = "".join(
-                _render_event_card(e, visible_changed, show_holdings=show_holdings) for e in bucket
+                _render_event_card(
+                    e, visible_changed, show_holdings=show_holdings, filings_enabled=filings_enabled
+                )
+                for e in bucket
             )
             parts.append(
                 f'<section><h2 class="group-title">{bucket_label} ({len(bucket)})</h2>'
@@ -686,7 +712,9 @@ def create_app(
 
         if recent_events:
             recent_cards = "".join(
-                _render_event_card(e, visible_changed, show_holdings=show_holdings)
+                _render_event_card(
+                    e, visible_changed, show_holdings=show_holdings, filings_enabled=filings_enabled
+                )
                 for e in recent_events
             )
             parts.append(
@@ -701,7 +729,13 @@ def create_app(
         return "".join(parts)
 
     def _render_companies_tab(
-        service, profile, follows: list[dict], *, show_holdings: bool, news_enabled: bool
+        service,
+        profile,
+        follows: list[dict],
+        *,
+        show_holdings: bool,
+        news_enabled: bool,
+        filings_enabled: bool = False,
     ) -> str:
         muted = accounts.mutes(settings.db, profile["person"])
         news_mutes = set(profile["settings"].get("news_mutes") or [])
@@ -974,6 +1008,18 @@ def create_app(
             muted_news_attr = (
                 f' data-muted-news="{str(is_news_muted).lower()}"' if news_enabled else ""
             )
+            source_key = str(item.get("source_key") or "")
+            if filings_enabled and source_key:
+                company_href = html.escape(
+                    f"/filings?company={quote(source_key, safe='')}", quote=True
+                )
+                company_name_html = (
+                    f'<span class="company-name">'
+                    f'<a class="company-name-link" href="{company_href}">{html.escape(name)}</a>'
+                    f"</span>"
+                )
+            else:
+                company_name_html = f'<span class="company-name">{html.escape(name)}</span>'
             row_items.append(
                 '<div class="company-row" '
                 f'data-search="{html.escape(search_blob, quote=True)}" '
@@ -983,7 +1029,7 @@ def create_app(
                 f"{muted_news_attr}>"
                 '<div class="company-main">'
                 '<div class="company-head">'
-                f'<span class="company-name">{html.escape(name)}</span>'
+                f"{company_name_html}"
                 f'<span class="company-ticker">{html.escape(ticker_mic)}</span>'
                 f"{''.join(badges)}"
                 "</div>"
@@ -1369,9 +1415,15 @@ def create_app(
             }
             page_title, page_intro = titles[view]
 
+            filings_enabled = bool(native._filings_service is not None)
             if view == "upcoming":
                 tab_body = _render_upcoming_tab(
-                    service, profile, changed, show_holdings=show_holdings, filter_by=filter_by
+                    service,
+                    profile,
+                    changed,
+                    show_holdings=show_holdings,
+                    filter_by=filter_by,
+                    filings_enabled=filings_enabled,
                 )
             elif view == "companies":
                 tab_body = _render_companies_tab(
@@ -1380,6 +1432,7 @@ def create_app(
                     follows,
                     show_holdings=show_holdings,
                     news_enabled=news_enabled,
+                    filings_enabled=filings_enabled,
                 )
             elif view == "digests":
                 tab_body = _render_digests_tab(
@@ -2010,7 +2063,7 @@ def create_app(
         routes += auth.routes()
     filings_svc = native._filings_service
     if filings_svc is not None:
-        from filings_library.web_api import API_SECURITY_HEADERS, build_web_routes
+        from filings_library.web_api import API_SECURITY_HEADERS, WebShellConfig, build_web_routes
 
         async def _resolve_web_subject(request):
             who = auth.identity(request) if auth is not None else None
@@ -2203,6 +2256,24 @@ def create_app(
             _, _, err = await _resolve_web_subject(request)
             return err
 
+        shell_config = WebShellConfig(
+            brand_label="Earnings Watch",
+            brand_subtitle="Connections",
+            brand_href="/",
+            spa_base="/filings",
+            page_title="Filings · Earnings Watch",
+            nav_links=(
+                ("/?view=upcoming", "Upcoming", False),
+                ("/filings", "Filings", True),
+                ("/?view=companies", "Watchlist", False),
+                *(
+                    (("/?view=digests", "Digests & alerts", False),)
+                    if settings.digests_tab
+                    else ()
+                ),
+                ("/?view=calendar", "Calendar", False),
+            ),
+        )
         routes += [
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
@@ -2216,6 +2287,7 @@ def create_app(
                 include_connections_routes=False,
                 spa_prefix_route="/filings",
                 admission_check=_web_admission_check,
+                shell_config=shell_config,
             ),
         ]
     routes += [Route("/connections/{action}", change, methods=["POST"]), Mount("/", app=native)]

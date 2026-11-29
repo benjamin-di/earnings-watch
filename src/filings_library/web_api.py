@@ -118,6 +118,66 @@ def _sanitize_download_filename(doc: DocumentRecord) -> str:
 WebAuthResolver = Callable[[Request], dict[str, Any] | None]
 
 
+@dataclass(frozen=True)
+class WebShellConfig:
+    brand_label: str = "Earnings Watch"
+    brand_subtitle: str = "Connections"
+    brand_href: str = "/"
+    spa_base: str = "/filings"
+    page_title: str = "Filings · Earnings Watch"
+    nav_links: tuple[tuple[str, str, bool], ...] = ()
+
+
+def _render_spa_shell(template: str, shell_config: WebShellConfig | None) -> str:
+    if shell_config is None:
+        spa_base = "/"
+        page_title = "Filings Library"
+        brand_html = (
+            '<a href="/" class="brand" id="brand-home">'
+            '<span class="suite-mark h1" aria-hidden="true">F</span>'
+            '<span class="brand-title">'
+            "<b>Filings Library</b>"
+            '<small id="brand-sub">Workspace</small>'
+            "</span></a>"
+        )
+        nav_html = (
+            '<nav class="nav-tabs" aria-label="Primary views">'
+            '<button type="button" class="nav-tab" data-view="companies">Companies</button>'
+            '<button type="button" class="nav-tab" data-view="xbrl">XBRL Compare</button>'
+            "</nav>"
+        )
+    else:
+        spa_base = shell_config.spa_base
+        page_title = shell_config.page_title
+        label_text = shell_config.brand_label.strip() or "?"
+        hue = sum(label_text.lower().encode()) % 9
+        hue_class = f" h{hue}" if hue else ""
+        brand_href = html.escape(shell_config.brand_href, quote=True)
+        brand_initial = html.escape(label_text[0], quote=True)
+        brand_label_esc = html.escape(shell_config.brand_label, quote=True)
+        brand_sub_esc = html.escape(shell_config.brand_subtitle, quote=True)
+        brand_html = (
+            f'<a href="{brand_href}" class="brand" id="brand-home">'
+            f'<span class="suite-mark{hue_class}" aria-hidden="true">{brand_initial}</span>'
+            f'<span class="brand-title"><b>{brand_label_esc}</b>'
+            f'<small id="brand-sub">{brand_sub_esc}</small></span></a>'
+        )
+        nav_anchors = "".join(
+            f'<a class="nav-tab{" active" if is_active else ""}" '
+            f'href="{html.escape(href, quote=True)}"'
+            + (' aria-current="page"' if is_active else "")
+            + f">{html.escape(label, quote=True)}</a>"
+            for href, label, is_active in shell_config.nav_links
+        )
+        nav_html = f'<nav class="nav-tabs" aria-label="Page sections">{nav_anchors}</nav>'
+    return (
+        template.replace("{{SPA_BASE}}", html.escape(spa_base, quote=True))
+        .replace("{{PAGE_TITLE}}", html.escape(page_title, quote=True))
+        .replace("{{BRAND_HTML}}", brand_html)
+        .replace("{{NAV_HTML}}", nav_html)
+    )
+
+
 def _serialize_suite(suite: Suite | None) -> dict[str, Any] | None:
     """Serialize a visitor's suite navigation to plain JSON without endpoint rows."""
     if suite is None:
@@ -150,6 +210,7 @@ def build_web_routes(
     include_connections_routes: bool = True,
     spa_prefix_route: str | None = None,
     admission_check: Callable[[Request], Awaitable[Response | None]] | None = None,
+    shell_config: WebShellConfig | None = None,
 ) -> list[BaseRoute]:
     """Build Starlette routes for the strictly read-only Web Workspace and JSON API."""
     resolved_static = static_dir or WEB_STATIC_DIR
@@ -208,6 +269,8 @@ def build_web_routes(
                 "allow_inline_html": allow_inline_html,
                 "has_logout": browser_auth is not None,
                 "suite": suite_payload,
+                "spa_base": shell_config.spa_base if shell_config else "/",
+                "embedded": shell_config is not None,
             }
         )
 
@@ -227,6 +290,7 @@ def build_web_routes(
             return err or _json({"error": "unauthorized"}, 401)
         source_key = request.query_params.get("source_key") or None
         form_family = request.query_params.get("form_family") or None
+        exclude_family = request.query_params.get("exclude_family") or None
         since = request.query_params.get("since") or None
         try:
             limit = clamp_limit(int(request.query_params.get("limit", "100")))
@@ -237,6 +301,7 @@ def build_web_routes(
                 subject,
                 source_key=source_key,
                 form_family=form_family,
+                exclude_family=exclude_family,
                 since=since,
                 limit=limit,
             )
@@ -597,7 +662,7 @@ def build_web_routes(
                 headers=PAGE_HEADERS,
             )
         return HTMLResponse(
-            content=index_file.read_text(encoding="utf-8"),
+            content=_render_spa_shell(index_file.read_text(encoding="utf-8"), shell_config),
             headers=PAGE_SECURITY_HEADERS,
         )
 

@@ -200,6 +200,7 @@ class FilingsService:
         *,
         source_key: str | None = None,
         form_family: FormFamily | str | None = None,
+        exclude_family: FormFamily | str | None = None,
         since: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
@@ -217,6 +218,7 @@ class FilingsService:
                 allowed,
                 source_key=resolved_key,
                 form_family=form_family,
+                exclude_family=exclude_family,
                 since=since,
                 limit=bounded_limit,
             )

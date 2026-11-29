@@ -215,20 +215,19 @@ def hub_page(
     """Render the owned Earnings Watch web shell with external assets and strict CSP."""
     asset_v = html.escape(f"{BUILD.version}-{BUILD.short_revision}", quote=True)
     effective_suite = suite if show_nav else None
-    tabs = [
-        ("upcoming", "Upcoming"),
-        ("companies", "Companies"),
-        *([("digests", "Digests & alerts")] if show_digests_tab else []),
-        ("calendar", "Calendar"),
+    nav_items: list[tuple[str, str, bool]] = [
+        ("/?view=upcoming", "Upcoming", active_view == "upcoming"),
+        *(("/filings", "Filings", False) for _ in (1,) if show_filings_tab),
+        ("/?view=companies", "Watchlist", active_view == "companies"),
+        *(("/?view=digests", "Digests & alerts", active_view == "digests") for _ in (1,) if show_digests_tab),
+        ("/?view=calendar", "Calendar", active_view == "calendar"),
     ]
     nav_links = "".join(
-        f'<a href="/?view={key}"'
-        + (' aria-current="page"' if key == active_view else "")
+        f'<a href="{href}"'
+        + (' aria-current="page"' if is_active else "")
         + f">{html.escape(label)}</a>"
-        for key, label in tabs
+        for href, label, is_active in nav_items
     )
-    if show_filings_tab:
-        nav_links += '<a href="/filings">Filings</a>'
     nav_html = (
         f'<nav class="app-nav" aria-label="Page sections">{nav_links}</nav>' if show_nav else ""
     )

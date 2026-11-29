@@ -766,3 +766,75 @@ def test_cli_serve_configures_browser_auth_root_home(
     browser_auth = captured["browser_auth"]
     assert browser_auth is not None
     assert getattr(browser_auth, "home") == "/"
+
+
+def test_standalone_spa_shell_and_exclude_family_filter(tmp_path: Path) -> None:
+    svc, doc_2026, _doc_2025, doc_beta = _seed_service(tmp_path)
+    # Add webcast documents for both alpha (Alice) and beta (Bob).
+    webcast_sha = svc.cas.put_bytes(b"webcast metadata")
+    for key, doc_id in (("alpha", "doc-alpha-webcast"), ("beta", "doc-beta-webcast")):
+        svc.store.upsert_document(
+            DocumentRecord(
+                document_id=doc_id,
+                source_key=key,
+                adapter=SourceAdapter.EARNINGS_WATCH,
+                external_id=f"ext-{doc_id}",
+                form_type="webcast_replay",
+                form_family=FormFamily.WEBCAST,
+                title=f"{key} Q4 Earnings Webcast",
+                filing_date="2026-03-05",
+                source_url=f"https://events.q4inc.com/{key}/webcast",
+                source_sha256=webcast_sha,
+                source_mime="text/html",
+                source_bytes=16,
+            )
+        )
+
+    app = create_http_app(
+        svc,
+        backend_bearer_token=BEARER,
+        allowed_hosts=["localhost"],
+        web_auth_resolver=_header_auth,
+        public_base_url="https://filings.example.com",
+    )
+    client = TestClient(app, base_url="http://localhost")
+    alice = {"x-test-user": "sub-alice"}
+    bob = {"x-test-user": "sub-bob"}
+
+    # Standalone shell preserves Filings Library title, data-spa-base="/", and drops Reader tab.
+    root_spa = client.get("/", headers=alice)
+    assert root_spa.status_code == 200
+    assert 'data-spa-base="/"' in root_spa.text
+    assert "<title>Filings Library</title>" in root_spa.text
+    assert 'data-view="companies"' in root_spa.text
+    assert 'data-view="xbrl"' in root_spa.text
+    assert 'data-view="reader"' not in root_spa.text
+    assert 'value="transcript"' in root_spa.text
+    assert 'value="webcast"' in root_spa.text
+
+    me = client.get("/api/me", headers=alice)
+    assert me.status_code == 200
+    assert me.json()["spa_base"] == "/"
+    assert me.json()["embedded"] is False
+
+    # Unfiltered list includes alpha's webcast (and never beta's).
+    all_alice = client.get("/api/documents", headers=alice)
+    assert all_alice.status_code == 200
+    alice_ids = {d["document_id"] for d in all_alice.json()["documents"]}
+    assert "doc-alpha-webcast" in alice_ids
+    assert doc_2026 in alice_ids
+    assert doc_beta not in alice_ids
+    assert "doc-beta-webcast" not in alice_ids
+
+    # exclude_family=webcast removes webcasts while preserving per-subject scope isolation.
+    filtered_alice = client.get("/api/documents?exclude_family=webcast", headers=alice)
+    assert filtered_alice.status_code == 200
+    filtered_ids = {d["document_id"] for d in filtered_alice.json()["documents"]}
+    assert "doc-alpha-webcast" not in filtered_ids
+    assert doc_2026 in filtered_ids
+    assert doc_beta not in filtered_ids
+
+    filtered_bob = client.get("/api/documents?exclude_family=webcast", headers=bob)
+    assert filtered_bob.status_code == 200
+    bob_ids = {d["document_id"] for d in filtered_bob.json()["documents"]}
+    assert bob_ids == {doc_beta}

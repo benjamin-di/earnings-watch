@@ -89,7 +89,7 @@ async def test_page_two_people_admission_and_feed_rotation(seeded):
             assert redir.headers["cache-control"] == "no-store"
         assert all(
             label in page.text
-            for label in ("Upcoming", "Companies", "Digests &amp; alerts", "Calendar")
+            for label in ("Upcoming", "Watchlist", "Digests &amp; alerts", "Calendar")
         )
         digests_page = await client.get("/?view=digests")
         assert digests_page.status_code == 200

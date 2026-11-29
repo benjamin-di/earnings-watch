@@ -449,3 +449,108 @@ async def test_unified_web_raw_html_is_attachment_only_and_calendar_news_work(tm
         for path in ("/filings", "/d/doc-acme-10k", "/api/me", "/api/companies"):
             resp = await client.get(path)
             assert resp.status_code == 403, f"expected 403 on {path}, got {resp.status_code}"
+
+
+async def test_embedded_filings_shell_and_ssr_cross_links(tmp_path: Path):
+    import re
+    from datetime import date, timedelta
+
+    from earnings_watch.model.events import Event
+    from earnings_watch.ui import HUB_CSP
+
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+    settings = settings.model_copy(update={"directory_required": False})
+
+    # Seed an upcoming event for acme and a queued company without a source_key for alice.
+    today = date.today()
+    upcoming_day = today + timedelta(days=5)
+    Catalogue(settings.db).commit_issuer(
+        "acme",
+        [
+            Event(
+                id="earnings:acme:2026-Q1",
+                issuer_key="acme",
+                ticker="ACME",
+                type="earnings",
+                period="2026-Q1",
+                status="ir-confirmed",
+                date=upcoming_day,
+                source_url="https://ir.example.com/q1",
+                evidence="IR calendar",
+                first_seen=today,
+                last_verified=today,
+            )
+        ],
+        run_id="seed-1",
+    )
+    PersonalStore(settings.db, "alice").watch("QUEUEDCO", "XNAS", origin="manual")
+
+    class FakeAuth:
+        def identity(self, request):
+            return {"sub": "alice", "name": "Alice"}
+
+        def suite(self, request):
+            return None
+
+        def routes(self, prefix: str = "/connections"):
+            return []
+
+        def middleware(self, app):
+            return app
+
+        def origin_ok(self, request):
+            return True
+
+    app = create_app(settings, "gateway", auth=FakeAuth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        # 1. Embedded /filings and /d/<id> HTML shell checks
+        for spa_path in ("/filings", "/d/doc-acme-10k"):
+            spa = await client.get(spa_path)
+            assert spa.status_code == 200
+            body = spa.text
+            assert 'data-spa-base="/filings"' in body
+            assert "Earnings Watch" in body
+            assert "Upcoming" in body
+            assert "Filings" in body
+            assert "Watchlist" in body
+            assert "Calendar" in body
+            assert 'data-view="reader"' not in body
+            assert ">Reader<" not in body
+            # Zero inline <script> blocks (every <script> tag must carry a src attribute and empty body).
+            scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", body, flags=re.S | re.I)
+            assert scripts, "expected external module script"
+            for attrs, inner in scripts:
+                assert "src=" in attrs
+                assert inner.strip() == ""
+
+        # 2. /api/me reports embedded shell metadata
+        me = await client.get("/api/me")
+        assert me.status_code == 200
+        assert me.json()["spa_base"] == "/filings"
+        assert me.json()["embedded"] is True
+
+        # 3. SSR Upcoming tab: nav order, Watchlist label, cross-link, and HUB_CSP
+        upcoming = await client.get("/?view=upcoming")
+        assert upcoming.status_code == 200
+        assert upcoming.headers["content-security-policy"] == HUB_CSP
+        up_html = upcoming.text
+        assert 'href="/filings?company=acme"' in up_html
+        assert 'class="event-company-link"' in up_html
+        assert (
+            up_html.index('href="/?view=upcoming"')
+            < up_html.index('href="/filings"')
+            < up_html.index('href="/?view=companies"')
+            < up_html.index('href="/?view=calendar"')
+        )
+        assert '>Watchlist</a>' in up_html
+
+        # 4. SSR Watchlist tab: cross-link for registered source_key, plain span for queued company
+        watchlist = await client.get("/?view=companies")
+        assert watchlist.status_code == 200
+        assert watchlist.headers["content-security-policy"] == HUB_CSP
+        wl_html = watchlist.text
+        assert '<a class="company-name-link" href="/filings?company=acme">Acme Corp</a>' in wl_html
+        assert '<span class="company-name">QUEUEDCO</span>' in wl_html
+        assert "/filings?company=QUEUEDCO" not in wl_html

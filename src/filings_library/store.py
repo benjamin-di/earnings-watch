@@ -609,6 +609,7 @@ class FilingsStore:
         *,
         source_key: str | None = None,
         form_family: FormFamily | str | None = None,
+        exclude_family: FormFamily | str | None = None,
         since: str | None = None,
         limit: int = 100,
     ) -> list[DocumentRecord]:
@@ -625,6 +626,9 @@ class FilingsStore:
         if form_family is not None:
             clauses.append("form_family = ?")
             params.append(str(form_family))
+        if exclude_family is not None:
+            clauses.append("form_family != ?")
+            params.append(str(exclude_family))
         if since is not None:
             clauses.append("filing_date != 'undated' AND filing_date >= ?")
             params.append(since)
