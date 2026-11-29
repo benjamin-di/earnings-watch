@@ -103,6 +103,38 @@ def _guestbook_contact(email: str | None = None) -> dict[str, str]:
     }
 
 
+def _pick_field_option(field: dict[str, Any]) -> str | None:
+    """Pick an allowed option value from Media-Server `multiValues` or `value_parameters`."""
+    for key in ("multiValues", "value_parameters"):
+        opts = field.get(key)
+        if not isinstance(opts, list) or not opts:
+            continue
+        parsed_opts: list[tuple[str, str]] = []
+        for opt in opts:
+            if isinstance(opt, dict):
+                raw_val = opt.get("value")
+                if raw_val is None or str(raw_val).strip() == "":
+                    continue
+                val_str = str(raw_val).strip()
+                raw_label = opt.get("label") or opt.get("labels") or ""
+                if isinstance(raw_label, list):
+                    label_str = " ".join(str(x) for x in raw_label).lower()
+                else:
+                    label_str = str(raw_label).lower()
+                parsed_opts.append((val_str, label_str))
+            elif opt is not None and str(opt).strip():
+                val_str = str(opt).strip()
+                parsed_opts.append((val_str, val_str.lower()))
+        if not parsed_opts:
+            continue
+        for pref in ("individual investor", "other"):
+            for val_str, label_str in parsed_opts:
+                if pref in label_str:
+                    return val_str
+        return parsed_opts[0][0]
+    return None
+
+
 async def _resolve_media_server(
     url: str,
     *,
@@ -177,17 +209,13 @@ async def _resolve_media_server(
                     f"Media-Server guestbook {player_hash} includes CAPTCHA field {ftype}"
                 )
             if field.get("mandatory") or data_name in defaults:
-                if data_name in defaults:
+                picked = _pick_field_option(field)
+                if picked is not None:
+                    val = picked
+                elif data_name in defaults:
                     val = defaults[data_name]
                 else:
-                    vp = field.get("value_parameters")
-                    if isinstance(vp, list) and vp:
-                        first = vp[0]
-                        val = (
-                            str(first.get("value") if isinstance(first, dict) else first) or "Other"
-                        )
-                    else:
-                        val = "Other"
+                    val = "Other"
                 multipart_fields[f"user_data[{data_name}]"] = (None, val)
 
         rnd2 = str(random.randint(10_000_000, 99_999_999))

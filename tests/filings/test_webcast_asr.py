@@ -133,6 +133,82 @@ async def test_resolve_media_server_guestbook_and_hls_url() -> None:
 
 
 @pytest.mark.asyncio
+async def test_resolve_media_server_guestbook_multivalues_dropdown() -> None:
+    submitted_bodies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/mmc/p/exdrop01":
+            return httpx.Response(200, text="MMC.player.Env.VERSIONTIME = '1793892791';")
+        if "/load_content/true/html5/true/" in request.url.path:
+            body = request.content.decode("utf-8", errors="ignore")
+            if "user_data[email]" not in body:
+                return httpx.Response(
+                    200,
+                    json={
+                        "authentication_required": True,
+                        "captcha_challenge_url": None,
+                        "player_view_id": "pv-drop",
+                        "language": "en",
+                        "design": {
+                            "content_containers": [
+                                {
+                                    "fields": [
+                                        {"data_name": "email", "type": "email", "mandatory": True},
+                                        {
+                                            "data_name": "custom_2",
+                                            "type": "dropdown",
+                                            "mandatory": True,
+                                            "value_parameters": [],
+                                            "multiValues": [
+                                                {"value": 1, "label": ["Sell-side analyst"]},
+                                                {"value": 4, "label": ["Individual investor"]},
+                                                {"value": 6, "label": ["Other"]},
+                                            ],
+                                        },
+                                    ]
+                                }
+                            ]
+                        },
+                    },
+                )
+            submitted_bodies.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "authentication_required": False,
+                    "player_view_id": "pv-drop",
+                    "language": "en",
+                    "playlists": [{"hash": "pl02", "items": [{"hash": "it02"}]}],
+                },
+            )
+        if "/bw/2000/i/it02/pl/pl02/" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "title": "9M 2026 Example Bank Earnings Call",
+                        "mode": "ondemand",
+                        "clip": {
+                            "master_path": "https://media.example.net/bank/mmccon_hls_.m3u8",
+                        },
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    resolved = await resolve_webcast_audio(
+        "https://edge.media-server.com/mmc/p/exdrop01",
+        transport=httpx.MockTransport(handler),
+        resolver=_PUBLIC_RESOLVER,
+        guestbook_email="research@example.net",
+    )
+    assert resolved.media_url == "https://media.example.net/bank/mmccon_hls_.m3u8"
+    assert len(submitted_bodies) == 1
+    assert 'name="user_data[custom_2]"' in submitted_bodies[0]
+    assert "\r\n\r\n4\r\n" in submitted_bodies[0]
+
+
+@pytest.mark.asyncio
 async def test_resolve_media_server_refuses_captcha() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
