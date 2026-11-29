@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.26.1] - 2026-11-29
+
+### Fixed
+- Prevent `.matrix-pane` flex-column shrinking from vertically clipping `.dossier-tabs` (`Filings | Financials | Events | News`) and wide tables in the Companies dossier by setting `min-width: 0` on `.matrix-pane`, `flex-shrink: 0` on `.matrix-pane > *`, and `flex: 0 0 auto; flex-wrap: wrap` on `.dossier-tabs`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.26.0.
+
 ## [0.26.0] - 2026-11-29
 
 ### Changed
