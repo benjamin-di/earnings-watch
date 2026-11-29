@@ -10,7 +10,7 @@
 
 ### Fixed
 - Fix `latest_filing_date` returning `"undated"` when dated filings exist (`service.status`).
-- Fix ESEF revision parser regex (`[-/](\d+)$`) and add idempotent startup migrations for legacy HKEX HTML `form_type`, mislabeled ESEF language, and duplicate ESEF revision supersession chaining.
+- Fix ESEF revision parser regex to accept both hyphen and slash delimiters and add idempotent startup migrations for legacy HKEX HTML `form_type`, mislabeled ESEF language, and duplicate ESEF revision supersession chaining.
 - Add missing form families (`presentation`, `transcript`, `databook`, `webcast`, `circular`, `offering`) to Web UI filters, fix `.pptx`/`.xlsx` raw viewer downloads, fix `_api_company_facts` `limit=200` accession lookup truncation, and add 24h TTL skipping redundant SEC `companyfacts` re-downloads.
 
 ### Upgrade
