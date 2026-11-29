@@ -4,6 +4,7 @@
 
 ### Fixed
 - Fall back to `certifi.where()` in `test_build_aia_ssl_context_loads_valid_pem_intermediate_and_keeps_verify` when uv-managed standalone Python has an empty default OpenSSL CA store on release runners.
+- Add deterministic top-level HTML transcript, prepared-remarks, direct audio, and allowlisted webcast harvesting in `harvest_ir_assets()` (with `max_links=500`, anchor-only classification to avoid sibling-row false positives, and URL/filename date inference) so non-Q4 IR pages harvest official transcripts and call audio without requiring an LLM runner.
 
 ### Upgrade
 - Action required: none.
