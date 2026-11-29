@@ -266,6 +266,9 @@ def build_web_routes(
                 "person_id": str(claims.get("person_id") or ""),
                 "company_count": st["company_count"],
                 "covered_companies": sum(1 for c in st["companies"] if c["document_count"] > 0),
+                "overdue_periods": int(
+                    st.get("coverage_summary", {}).get("total_overdue_periods", 0)
+                ),
                 "total_documents": sum(int(c["document_count"]) for c in st["companies"]),
                 "public_base_url": public_base_url or "",
                 "allow_inline_html": allow_inline_html,

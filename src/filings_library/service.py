@@ -637,6 +637,28 @@ class FilingsService:
                     adapters=adapters,
                     webcast_urls=webcast_urls,
                 )
+                from filings_library.periods import reconcile_issuer_periods
+
+                doc_cols = {
+                    str(r["name"])
+                    for r in self._store.conn.execute("PRAGMA table_info(documents)").fetchall()
+                }
+                fp_select = (
+                    "fiscal_period" if "fiscal_period" in doc_cols else "NULL AS fiscal_period"
+                )
+                period_doc_rows = self._store.conn.execute(
+                    f"""
+                    SELECT form_family, filing_date, period_end, title, {fp_select}
+                    FROM documents
+                    WHERE source_key = ?
+                    """,
+                    (sk,),
+                ).fetchall()
+                period_coverage = reconcile_issuer_periods(
+                    [dict(r) for r in period_doc_rows],
+                    fy_end_month=company.fy_end_month,
+                    period_scheme=company.period_scheme,
+                )
 
                 issuer_reports.append(
                     {
@@ -650,6 +672,7 @@ class FilingsService:
                         "latest_filing_date": latest_filing_date,
                         "has_company_facts": has_facts,
                         "pack_coverage": pack,
+                        "period_coverage": period_coverage,
                         "webcast_vendors": pack["webcast_vendors"],
                     }
                 )
@@ -672,6 +695,14 @@ class FilingsService:
                     rep["source_key"]
                     for rep in issuer_reports
                     if not rep["pack_coverage"]["has_ir_assets"]
+                ],
+                "total_overdue_periods": sum(
+                    int(rep["period_coverage"]["overdue_count"]) for rep in issuer_reports
+                ),
+                "companies_with_overdue_periods": [
+                    rep["source_key"]
+                    for rep in issuer_reports
+                    if int(rep["period_coverage"]["overdue_count"]) > 0
                 ],
                 "webcast_vendors": dict(sorted(agg_vendors.items())),
             }

@@ -137,6 +137,9 @@ def _upgrade(path: Path) -> None:
                 "CREATE TABLE IF NOT EXISTS ir_assets (id TEXT PRIMARY KEY, source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, event_id TEXT REFERENCES events(id) ON DELETE SET NULL, url TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', published_date TEXT, period TEXT, evidence TEXT NOT NULL DEFAULT '', evidence_url TEXT NOT NULL DEFAULT '', first_seen TEXT NOT NULL, doc TEXT NOT NULL DEFAULT '{}', UNIQUE(source_key, url))"
             )
             db.execute("CREATE INDEX IF NOT EXISTS ir_assets_source ON ir_assets(source_key)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS coverage_verdicts (source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, fiscal_period TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL, evidence_url TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL, next_retry_at TEXT NOT NULL, PRIMARY KEY(source_key, fiscal_period, slot))"
+            )
         elif version != SCHEMA:
             raise EarningsError("temporarily_unavailable", "unsupported database schema")
         db.commit()
@@ -228,6 +231,23 @@ class LibraryReader:
                 return None
             row = db.execute("SELECT doc FROM ir_assets WHERE id=?", (asset_id,)).fetchone()
             return json.loads(row[0]) if row else None
+
+    def coverage_verdicts(self, source_key: str | None = None) -> list[Row]:
+        with connect(self.path) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coverage_verdicts'"
+            ).fetchone():
+                return []
+            if source_key is not None:
+                rows = db.execute(
+                    "SELECT source_key, fiscal_period, slot, status, evidence_url, evidence, checked_at, next_retry_at FROM coverage_verdicts WHERE source_key=?",
+                    (source_key,),
+                )
+            else:
+                rows = db.execute(
+                    "SELECT source_key, fiscal_period, slot, status, evidence_url, evidence, checked_at, next_retry_at FROM coverage_verdicts"
+                )
+            return [dict(r) for r in rows]
 
     def changes(self, seq: int, limit: int) -> list[Row]:
         with connect(self.path) as db:
@@ -542,6 +562,47 @@ class Catalogue(LibraryReader):
                     asset.get("evidence_url", ""),
                     first_seen,
                     encode(asset),
+                ),
+            )
+
+    def put_coverage_verdict(
+        self,
+        *,
+        source_key: str,
+        fiscal_period: str,
+        slot: str,
+        status: str,
+        evidence_url: str = "",
+        evidence: str = "",
+        checked_at: str | None = None,
+        next_retry_at: str,
+    ) -> None:
+        with connect(self.path, write=True) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS coverage_verdicts (source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, fiscal_period TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL, evidence_url TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL, next_retry_at TEXT NOT NULL, PRIMARY KEY(source_key, fiscal_period, slot))"
+            )
+            db.execute(
+                """
+                INSERT INTO coverage_verdicts(
+                    source_key, fiscal_period, slot, status,
+                    evidence_url, evidence, checked_at, next_retry_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(source_key, fiscal_period, slot) DO UPDATE SET
+                    status=excluded.status,
+                    evidence_url=excluded.evidence_url,
+                    evidence=excluded.evidence,
+                    checked_at=excluded.checked_at,
+                    next_retry_at=excluded.next_retry_at
+                """,
+                (
+                    source_key,
+                    fiscal_period,
+                    slot,
+                    status,
+                    evidence_url,
+                    evidence,
+                    checked_at or now(),
+                    next_retry_at,
                 ),
             )
 

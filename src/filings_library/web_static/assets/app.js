@@ -2075,7 +2075,13 @@ async function init() {
     );
 
     const coverageBadge = document.getElementById("coverage-badge");
-    if (coverageBadge) coverageBadge.textContent = `${me.covered_companies}/${me.company_count} live`;
+    if (coverageBadge) {
+      const overdue = Number(me.overdue_periods || 0);
+      coverageBadge.textContent =
+        overdue > 0
+          ? `${me.covered_companies}/${me.company_count} live · ${overdue} overdue`
+          : `${me.covered_companies}/${me.company_count} live`;
+    }
     const accountLabel = (me.suite && me.suite.account) || me.person_id || me.name || "";
     const userLabelEl = document.getElementById("user-label");
     if (userLabelEl) userLabelEl.textContent = accountLabel;

@@ -10,6 +10,7 @@ import math
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
@@ -1088,6 +1089,38 @@ class Maintenance:
                         }
                     )
             counts["calls"] = runner.calls
+            filings_db_path = (
+                settings.filings_data_dir / "filings.sqlite3"
+                if settings.filings_data_dir is not None
+                else None
+            )
+            if (
+                not docs_only
+                and not aborted
+                and extraction_enabled
+                and runner.remaining >= 4
+                and filings_db_path is not None
+                and filings_db_path.is_file()
+            ):
+                from .gap_hunt import hunt_overdue_filing_gaps
+
+                try:
+                    sweep_keys = {s.key for s in sources}
+                    fresh_sources = [s for s in self.catalogue.sources() if s.key in sweep_keys]
+                    gap_res = await hunt_overdue_filing_gaps(
+                        self.catalogue,
+                        fresh_sources,
+                        runner,
+                        filings_db=filings_db_path,
+                        max_hunts=min(5, max(1, runner.remaining // 2)),
+                        model=settings.model,
+                        sec_contact=settings.sec_contact,
+                        dry_run=dry_run,
+                    )
+                    counts["documents"] += int(gap_res.get("assets_added", 0))
+                    counts["calls"] = runner.calls
+                except Exception:
+                    pass
             exit_code = 3 if any(e.get("reason") != "claims_rejected" for e in errors) else 0
             response: dict[str, Any] = {
                 "run_id": run_id,
@@ -1278,3 +1311,55 @@ class Maintenance:
                 "errors": errors,
                 "dry_run": dry_run,
             }
+
+    async def gap_hunt(
+        self,
+        *,
+        only: set[str] | None = None,
+        max_hunts: int = 5,
+        dry_run: bool = False,
+        filings_db: Path | None = None,
+    ) -> dict[str, Any]:
+        """Run bounded agentic gap-hunting for overdue accounting-period filings."""
+        from .gap_hunt import hunt_overdue_filing_gaps
+
+        settings = self.settings
+        with maintenance_lock(settings):
+            if (settings.data_dir / ".paused").exists():
+                return {"state": "paused", "exit": 3}
+            extraction_enabled = not (
+                isinstance(self.runner, CliRunner)
+                and (not self.runner.backends or self.runner.backends[0] == "none")
+            )
+            if not extraction_enabled:
+                return {
+                    "candidates": 0,
+                    "hunts_run": 0,
+                    "assets_added": 0,
+                    "verdicts_recorded": 0,
+                    "hubs_updated": 0,
+                    "errors": [],
+                    "dry_run": dry_run,
+                }
+            active = self.catalogue.active_keys()
+            sources = [
+                s
+                for s in self.catalogue.sources()
+                if s.key in active and (only is None or s.key in only or s.ticker.upper() in only)
+            ]
+            runner = BudgetRunner(self.runner, settings.max_calls_per_run)
+            db_path = filings_db or (
+                settings.filings_data_dir / "filings.sqlite3"
+                if settings.filings_data_dir is not None
+                else None
+            )
+            return await hunt_overdue_filing_gaps(
+                self.catalogue,
+                sources,
+                runner,
+                filings_db=db_path if db_path is not None and db_path.is_file() else None,
+                max_hunts=min(max(0, max_hunts), runner.remaining),
+                model=settings.model,
+                sec_contact=settings.sec_contact,
+                dry_run=dry_run,
+            )

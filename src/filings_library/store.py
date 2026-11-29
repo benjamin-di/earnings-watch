@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS companies (
     sec_cik INTEGER,
     hkex_stock_id TEXT,
     lei TEXT,
+    fy_end_month INTEGER NOT NULL DEFAULT 12,
+    period_scheme TEXT NOT NULL DEFAULT 'calendar-q',
     ir_urls_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
@@ -115,6 +117,7 @@ CREATE TABLE IF NOT EXISTS documents (
     title TEXT NOT NULL,
     filing_date TEXT NOT NULL,
     period_end TEXT,
+    fiscal_period TEXT,
     language TEXT NOT NULL DEFAULT 'en',
     source_url TEXT NOT NULL,
     source_sha256 TEXT NOT NULL,
@@ -514,6 +517,56 @@ class FilingsStore:
 
                 self._mark_migration("v2_metadata_cleanup")
 
+            # 7. Additive companies(fy_end_month, period_scheme) & documents(fiscal_period)
+            #    columns + idempotent canonical period backfill using per-company fiscal config.
+            comp_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(companies)").fetchall()
+            }
+            if "fy_end_month" not in comp_cols:
+                self._conn.execute(
+                    "ALTER TABLE companies ADD COLUMN fy_end_month INTEGER NOT NULL DEFAULT 12"
+                )
+            if "period_scheme" not in comp_cols:
+                self._conn.execute(
+                    "ALTER TABLE companies ADD COLUMN period_scheme TEXT NOT NULL DEFAULT 'calendar-q'"
+                )
+            doc_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(documents)").fetchall()
+            }
+            if "fiscal_period" not in doc_cols:
+                self._conn.execute("ALTER TABLE documents ADD COLUMN fiscal_period TEXT")
+            from filings_library.periods import normalize_fiscal_period
+
+            unfilled = self._conn.execute(
+                """
+                SELECT d.document_id, d.form_family, d.filing_date, d.period_end, d.title,
+                       COALESCE(c.fy_end_month, 12) AS fy_end_month,
+                       COALESCE(c.period_scheme, 'calendar-q') AS period_scheme
+                FROM documents d
+                LEFT JOIN companies c ON c.source_key = d.source_key
+                WHERE d.fiscal_period IS NULL OR d.fiscal_period = ''
+                """
+            ).fetchall()
+            updates: list[tuple[str, str]] = []
+            for row in unfilled:
+                fp = normalize_fiscal_period(
+                    period_end=row["period_end"],
+                    title=row["title"],
+                    filing_date=row["filing_date"],
+                    form_family=str(row["form_family"] or ""),
+                    fy_end_month=int(row["fy_end_month"] or 12),
+                    period_scheme=str(row["period_scheme"] or "calendar-q"),
+                )
+                if fp:
+                    updates.append((fp, str(row["document_id"])))
+            if updates:
+                self._conn.executemany(
+                    "UPDATE documents SET fiscal_period = ? WHERE document_id = ?",
+                    updates,
+                )
+
     def schema_version(self) -> int:
         row = self._conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
@@ -554,14 +607,22 @@ class FilingsStore:
     # Companies
     # ------------------------------------------------------------------
     def upsert_company(self, company: CompanyTarget) -> None:
+        from filings_library.periods import normalize_fiscal_period
+
         now = utc_now_iso()
         with self._tx():
+            prev = self._conn.execute(
+                "SELECT fy_end_month, period_scheme FROM companies WHERE source_key = ?",
+                (company.source_key,),
+            ).fetchone()
+            prev_fy = int(prev["fy_end_month"] or 12) if prev is not None else None
+            prev_scheme = str(prev["period_scheme"] or "calendar-q") if prev is not None else None
             self._conn.execute(
                 """
                 INSERT INTO companies(
                     source_key, ticker, exchange, name, isin, sec_cik,
-                    hkex_stock_id, lei, ir_urls_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    hkex_stock_id, lei, fy_end_month, period_scheme, ir_urls_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source_key) DO UPDATE SET
                     ticker = excluded.ticker,
                     exchange = excluded.exchange,
@@ -570,6 +631,8 @@ class FilingsStore:
                     sec_cik = excluded.sec_cik,
                     hkex_stock_id = excluded.hkex_stock_id,
                     lei = excluded.lei,
+                    fy_end_month = excluded.fy_end_month,
+                    period_scheme = excluded.period_scheme,
                     ir_urls_json = excluded.ir_urls_json,
                     updated_at = excluded.updated_at
                 """,
@@ -582,10 +645,55 @@ class FilingsStore:
                     company.sec_cik,
                     company.hkex_stock_id,
                     company.lei,
+                    company.fy_end_month,
+                    company.period_scheme,
                     json.dumps(company.ir_urls),
                     now,
                 ),
             )
+            if prev is not None and (prev_fy, prev_scheme) != (
+                company.fy_end_month,
+                company.period_scheme,
+            ):
+                doc_rows = self._conn.execute(
+                    """
+                    SELECT document_id, period_end, title, filing_date, form_family, fiscal_period
+                    FROM documents
+                    WHERE source_key = ?
+                    """,
+                    (company.source_key,),
+                ).fetchall()
+                updates: list[tuple[str, str]] = []
+                for dr in doc_rows:
+                    new_fp = normalize_fiscal_period(
+                        period_end=dr["period_end"],
+                        title=dr["title"],
+                        filing_date=dr["filing_date"],
+                        form_family=str(dr["form_family"] or ""),
+                        fy_end_month=company.fy_end_month,
+                        period_scheme=company.period_scheme,
+                    )
+                    if not new_fp:
+                        continue
+                    cur_fp = str(dr["fiscal_period"] or "").strip() or None
+                    if cur_fp == new_fp:
+                        continue
+                    has_pe = bool(str(dr["period_end"] or "").strip())
+                    prev_fp = normalize_fiscal_period(
+                        period_end=dr["period_end"],
+                        title=dr["title"],
+                        filing_date=dr["filing_date"],
+                        form_family=str(dr["form_family"] or ""),
+                        fy_end_month=prev_fy if prev_fy is not None else 12,
+                        period_scheme=prev_scheme or "calendar-q",
+                    )
+                    if has_pe or cur_fp is None or cur_fp == prev_fp:
+                        updates.append((new_fp, str(dr["document_id"])))
+                if updates:
+                    self._conn.executemany(
+                        "UPDATE documents SET fiscal_period = ? WHERE document_id = ?",
+                        updates,
+                    )
 
     def get_company(self, source_key: str) -> CompanyTarget | None:
         row = self._conn.execute(
@@ -608,6 +716,7 @@ class FilingsStore:
 
     @staticmethod
     def _row_to_company(row: sqlite3.Row) -> CompanyTarget:
+        keys = row.keys()
         return CompanyTarget(
             source_key=row["source_key"],
             ticker=row["ticker"],
@@ -617,6 +726,12 @@ class FilingsStore:
             sec_cik=row["sec_cik"],
             hkex_stock_id=row["hkex_stock_id"],
             lei=row["lei"],
+            fy_end_month=int(row["fy_end_month"])
+            if "fy_end_month" in keys and row["fy_end_month"]
+            else 12,
+            period_scheme=str(row["period_scheme"])
+            if "period_scheme" in keys and row["period_scheme"]
+            else "calendar-q",
             ir_urls=json.loads(row["ir_urls_json"] or "[]"),
         )
 
@@ -624,23 +739,39 @@ class FilingsStore:
     # Documents
     # ------------------------------------------------------------------
     def upsert_document(self, doc: DocumentRecord) -> None:
+        from filings_library.periods import normalize_fiscal_period
+
         now = utc_now_iso()
+        comp = self.get_company(doc.source_key)
+        fiscal_period = normalize_fiscal_period(
+            period_end=doc.period_end,
+            title=doc.title,
+            filing_date=doc.filing_date,
+            form_family=str(doc.form_family),
+            fy_end_month=comp.fy_end_month if comp is not None else 12,
+            period_scheme=comp.period_scheme if comp is not None else "calendar-q",
+        )
         with self._tx():
             self._conn.execute(
                 """
                 INSERT INTO documents(
                     document_id, source_key, adapter, external_id, form_type, form_family,
-                    title, filing_date, period_end, language, source_url, source_sha256,
-                    source_mime, source_bytes, refetchable, is_amendment,
+                    title, filing_date, period_end, fiscal_period, language, source_url,
+                    source_sha256, source_mime, source_bytes, refetchable, is_amendment,
                     supersedes_document_id, converter_id, converter_version,
                     markdown_sha256, page_count, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source_key, adapter, external_id) DO UPDATE SET
                     form_type = excluded.form_type,
                     form_family = excluded.form_family,
                     title = excluded.title,
-                    filing_date = excluded.filing_date,
+                    filing_date = CASE
+                        WHEN excluded.filing_date != 'undated' AND excluded.filing_date != ''
+                            THEN excluded.filing_date
+                        ELSE documents.filing_date
+                    END,
                     period_end = excluded.period_end,
+                    fiscal_period = COALESCE(NULLIF(documents.fiscal_period, ''), excluded.fiscal_period),
                     language = excluded.language,
                     source_url = excluded.source_url,
                     source_sha256 = excluded.source_sha256,
@@ -664,6 +795,7 @@ class FilingsStore:
                     doc.title,
                     doc.filing_date,
                     doc.period_end,
+                    fiscal_period,
                     doc.language,
                     doc.source_url,
                     doc.source_sha256,
@@ -705,6 +837,7 @@ class FilingsStore:
         title: str | None = None,
         filing_date: str | None = None,
         period_end: str | None = None,
+        fiscal_period: str | None = None,
         form_family: FormFamily | str | None = None,
         form_type: str | None = None,
         sync_webcast_section: bool = False,
@@ -721,6 +854,13 @@ class FilingsStore:
             updates["filing_date"] = filing_date
         if period_end is not None and period_end != existing.period_end:
             updates["period_end"] = period_end
+        if fiscal_period is not None:
+            cur_fp_row = self._conn.execute(
+                "SELECT fiscal_period FROM documents WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            if cur_fp_row is None or cur_fp_row["fiscal_period"] != fiscal_period:
+                updates["fiscal_period"] = fiscal_period
         if form_family is not None and str(form_family) != str(existing.form_family):
             updates["form_family"] = str(form_family)
         if form_type is not None and form_type != existing.form_type:

@@ -7,6 +7,9 @@
 - Add metadata-only reconciliation (`FilingsStore.update_document_metadata`) in `filings_library.worker` so existing rows pick up corrected titles, dates, periods, and form families on subsequent syncs instead of staying frozen.
 - Add table-aware SEC 8-K item heading splitting in `html_ixbrl.py` and two-tier SEC title synthesis (canonical 8-K item labels and `period_end` on periodic filings at discovery, plus post-extraction headline enrichment for Item 8.01/7.01 and EX-99.1).
 - Add one-shot named migration tracking in `schema_meta` (`v2_metadata_cleanup`) while keeping `SCHEMA_VERSION = 1`.
+- Add canonical accounting-period reconciliation (`filings_library.periods`): rolling 2 completed fiscal years + YTD expected-period ledger (`FY`, `Q1`-`Q3`, `H1`) with 52/53-week fiscal-calendar handling, exposed in `filings_status` (`period_coverage`, `total_overdue_periods`, `companies_with_overdue_periods`) and the Filings Web UI.
+- Add additive `documents.fiscal_period`, `companies.fy_end_month`, and `companies.period_scheme` columns in `filings.sqlite3` with idempotent migration, automatic recomputation when a company's fiscal calendar changes, and preservation of repaired `filing_date`/`fiscal_period` on re-upsert.
+- Add `coverage_verdicts` table in `earnings.db` and bounded agentic metadata normalizer (`normalize_unmatched_filings_metadata`) + overdue-filings gap hunter (`hunt_overdue_filing_gaps`, CLI `earnings-watch gap-hunt`, and end-of-sweep hook) with capture-file corroboration.
 
 ### Fixed
 - Skip future Q4 `GetEventList` items (`> ref_date`) and future `FormFamily.WEBCAST` candidates, treat Q4 `ReportDate` on `10-K`/`10-Q`/`20-F` rows as `period` rather than `published_date`, and skip redundant IR `10-K`/`10-Q`/`20-F` mirrors when `sec_cik` is set so `filings_diff` compares canonical periodic reports.

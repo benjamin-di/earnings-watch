@@ -134,6 +134,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--ticker", action="append")
     p.add_argument("--backfill-events", action="store_true")
+    p = sub.add_parser("gap-hunt")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--ticker", action="append")
+    p.add_argument("--max-hunts", type=int, default=5)
     sub.add_parser("worker")
     p = sub.add_parser("serve")
     p.add_argument("--http", action="store_true")
@@ -335,6 +339,17 @@ def execute(args, settings):
                 only=only,
                 dry_run=args.dry_run,
                 backfill_events=bool(args.backfill_events),
+            )
+        )
+    if command == "gap-hunt":
+        from .maintenance import Maintenance
+
+        only = {t.strip().upper() for t in (args.ticker or []) if t.strip()} or None
+        return asyncio.run(
+            Maintenance(settings).gap_hunt(
+                only=only,
+                max_hunts=args.max_hunts,
+                dry_run=args.dry_run,
             )
         )
     if command == "worker":
