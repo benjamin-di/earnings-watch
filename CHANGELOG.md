@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.24.1] - 2026-11-29
+
+### Fixed
+- Fall back to `certifi.where()` in `test_build_aia_ssl_context_loads_valid_pem_intermediate_and_keeps_verify` when uv-managed standalone Python has an empty default OpenSSL CA store on release runners.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.24.0; SQLite schemas and existing configuration remain unchanged.
+
 ## [0.24.0] - 2026-11-29
 
 ### Added
