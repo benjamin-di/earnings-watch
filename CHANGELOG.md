@@ -7,6 +7,7 @@
 - `filings_facts`: added friendly standardized metric alias resolution (e.g., `revenue`, `capex`, `cash`, `diluted_shares`) and optional `concept_search` discovery mode returning available XBRL concept names, labels, units, and entry counts.
 - `filings_outline`: added `phrase_hits` (exact multi-word phrase count) and `table_count` (markdown table count per chunk) to pinpoint financial statements inside large non-US ESEF and PDF filings.
 - Optional worker-only `earnings-watch[market]` extra backed by `eod-market-data` and a public-only `/data/market.sqlite3` store (keeping the read-only `serve` image pandas-free and zero-egress), plus `Source.market_symbol` / `Source.market_exchange`, `earnings-watch market-sync`, pure `engine/market.py` (`GBp`/`GBX` ÷ 100 normalization on close & market cap, split/dividend-adjusted returns, 52W range, BMO/AMC earnings reactions), `GET /api/companies/{source_key}/market`, `earnings_market_data` MCP tool, `earnings_company_brief` market section, dossier Market Header Strip, collapsible inline SVG chart with `E`/`D`/`S` markers, and Events reaction table.
+- Daily earnings brief (`notify.py`, `render.py`): on Mondays when `weekly_brief` is disabled, expand the upcoming events lookahead from 48h to 7 days (`lookahead_days: 7`) while keeping documents and calendar changes scoped to the 24h delta.
 
 ### Upgrade
 - Action required: none.
