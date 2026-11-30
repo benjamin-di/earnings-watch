@@ -585,3 +585,55 @@ def test_company_facts_periodicity_helper() -> None:
         );
         """
     )
+
+
+def test_company_filings_pane_surfaces_load_error_with_retry_instead_of_empty_state() -> None:
+    _run_node(
+        """
+        const comp = { source_key: "bank-of-cyprus", document_count: 27 };
+
+        // Load error must render explicit error + retry button and must NOT show misleading 0-of-27 empty state
+        const errHtml = app.renderCompanyFilingsPaneHtml({
+          activeComp: comp,
+          companyDocs: [],
+          familyFilter: "",
+          companyDocsError: "HTTP 502",
+        });
+        assert.ok(errHtml.includes("Failed to load filings: HTTP 502"));
+        assert.ok(errHtml.includes('id="retry-company-docs-btn"'));
+        assert.ok(!errHtml.includes("All (0)"));
+        assert.ok(!errHtml.includes("Showing 0 of 27 filings"));
+        assert.ok(!errHtml.includes("No filings stored for this filter yet."));
+
+        // Legitimate empty state (no error) still renders filter pill + empty state
+        const emptyHtml = app.renderCompanyFilingsPaneHtml({
+          activeComp: { source_key: "new-co", document_count: 0 },
+          companyDocs: [],
+          familyFilter: "",
+          companyDocsError: null,
+        });
+        assert.ok(emptyHtml.includes("All (0)"));
+        assert.ok(emptyHtml.includes("No filings stored for this filter yet."));
+        assert.ok(!emptyHtml.includes("retry-company-docs-btn"));
+
+        // Non-empty docs render table + truncation note when document_count > loaded
+        const okHtml = app.renderCompanyFilingsPaneHtml({
+          activeComp: comp,
+          companyDocs: [
+            {
+              document_id: "doc-1",
+              form_family: "results_release",
+              display_form_type: "Results Release",
+              filing_date: "2026-11-05",
+              period_end: "9M 2026",
+              title: "Group Financial Results",
+              adapter: "earnings_watch",
+            },
+          ],
+          familyFilter: "",
+          companyDocsError: null,
+        });
+        assert.ok(okHtml.includes("Showing 1 of 27 filings"));
+        assert.ok(okHtml.includes("Group Financial Results"));
+        """
+    )

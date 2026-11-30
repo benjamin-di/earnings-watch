@@ -94,6 +94,7 @@ const state = {
   familyFilter: "",
   companyDocs: [],
   companyDocsSourceKey: null,
+  companyDocsError: null,
   latestDocs: [],
   latestLoading: false,
   // Reader state
@@ -665,14 +666,25 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   state.articleLoading = false;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
+  let docsError = null;
   const [docsData, calData, mktData] = await Promise.all([
-    apiGet(`/api/documents?${qs}`).catch(() => ({ documents: [] })),
+    apiGet(`/api/documents?${qs}`).catch((err) => {
+      docsError = err?.message || "Failed to load filings";
+      return null;
+    }),
     apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`).catch(() => ({ unavailable: true })),
     apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(state.marketRange)}`).catch(() => null),
   ]);
   if (reqId !== state.companySeq) return;
-  state.companyDocs = docsData.documents || [];
-  state.companyDocsSourceKey = sourceKey;
+  if (docsData && Array.isArray(docsData.documents)) {
+    state.companyDocs = docsData.documents;
+    state.companyDocsSourceKey = sourceKey;
+    state.companyDocsError = null;
+  } else {
+    state.companyDocs = [];
+    state.companyDocsSourceKey = null;
+    state.companyDocsError = docsError || "Failed to load filings";
+  }
   state.companyCalendar = calData;
   state.companyMarket = mktData;
   if (state.companyTab === "news") {
@@ -1215,6 +1227,54 @@ async function loadCompanyMarketRange(sourceKey, rangeKey) {
   }
 }
 
+export function renderCompanyFilingsPaneHtml({ activeComp, companyDocs, familyFilter = "", companyDocsError = null }) {
+  if (companyDocsError) {
+    return `
+      <div class="empty-state">
+        <p>Failed to load filings: ${esc(companyDocsError)}</p>
+        <button type="button" class="btn" id="retry-company-docs-btn">Retry</button>
+      </div>
+    `;
+  }
+  const docs = Array.isArray(companyDocs) ? companyDocs : [];
+  const pills = buildFamilyPills(docs);
+  const visibleDocs = familyFilter
+    ? docs.filter((d) => (d.form_family || "other") === familyFilter)
+    : docs;
+  const totalCount = Number(activeComp?.document_count || 0);
+  const truncatedNote =
+    totalCount > docs.length
+      ? `<div class="doc-sub">Showing ${docs.length} of ${totalCount} filings</div>`
+      : "";
+  return `
+      <div class="filter-pills">
+        ${pills
+          .map(
+            (p) =>
+              `<button type="button" class="pill ${familyFilter === p.key ? "active" : ""}" data-family="${esc(p.key)}">${esc(p.label)} (${p.count})</button>`
+          )
+          .join("")}
+      </div>
+      ${truncatedNote}
+      ${
+        visibleDocs.length
+          ? `
+        <div class="filing-table-wrap">
+          <table class="filing-table">
+            <thead>
+              <tr><th>Form</th><th>Filed</th><th>Period</th><th>Title</th><th>Source</th></tr>
+            </thead>
+            <tbody>
+              ${visibleDocs.map((d) => renderDocumentRow(d)).join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+          : `<div class="empty-state">No filings stored for this filter yet.</div>`
+      }
+      `;
+}
+
 function renderCompaniesView() {
   syncNavTabs();
   const main = document.getElementById("main-content");
@@ -1240,14 +1300,6 @@ function renderCompaniesView() {
   } else if (!activeComp) {
     rightPaneHtml = renderLatestFeedPane();
   } else {
-    const pills = buildFamilyPills(state.companyDocs);
-    const visibleDocs = state.familyFilter
-      ? state.companyDocs.filter((d) => (d.form_family || "other") === state.familyFilter)
-      : state.companyDocs;
-    const truncatedNote =
-      activeComp.document_count > state.companyDocs.length
-        ? `<div class="doc-sub">Showing ${state.companyDocs.length} of ${activeComp.document_count} filings</div>`
-        : "";
     const preloadedNext =
       state.companyCalendar && !state.companyCalendar.unavailable
         ? state.companyCalendar.calendar?.upcoming?.[0] || null
@@ -1274,33 +1326,12 @@ function renderCompaniesView() {
             ? renderCompanyNewsPane()
             : state.companyTab === "financials"
               ? renderCompanyFinancialsPane()
-              : `
-      <div class="filter-pills">
-        ${pills
-          .map(
-            (p) =>
-              `<button type="button" class="pill ${state.familyFilter === p.key ? "active" : ""}" data-family="${esc(p.key)}">${esc(p.label)} (${p.count})</button>`
-          )
-          .join("")}
-      </div>
-      ${truncatedNote}
-      ${
-        visibleDocs.length
-          ? `
-        <div class="filing-table-wrap">
-          <table class="filing-table">
-            <thead>
-              <tr><th>Form</th><th>Filed</th><th>Period</th><th>Title</th><th>Source</th></tr>
-            </thead>
-            <tbody>
-              ${visibleDocs.map((d) => renderDocumentRow(d)).join("")}
-            </tbody>
-          </table>
-        </div>
-      `
-          : `<div class="empty-state">No filings stored for this filter yet.</div>`
-      }
-      `
+              : renderCompanyFilingsPaneHtml({
+                  activeComp,
+                  companyDocs: state.companyDocs,
+                  familyFilter: state.familyFilter,
+                  companyDocsError: state.companyDocsError,
+                })
       }
     `;
   }
@@ -1380,6 +1411,12 @@ function renderCompaniesView() {
 
   document.getElementById("unknown-back-latest")?.addEventListener("click", () => {
     loadLatestFeed({ replaceUrl: false });
+  });
+
+  document.getElementById("retry-company-docs-btn")?.addEventListener("click", () => {
+    if (state.selectedCompany) {
+      selectCompany(state.selectedCompany, { replaceUrl: true, keepFamily: true });
+    }
   });
 
   const switchCompanyTab = (tab) => {
@@ -2764,6 +2801,7 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
         state.unknownCompany = companyParam;
         state.companyDocs = [];
         state.companyDocsSourceKey = null;
+        state.companyDocsError = null;
         state.familyFilter = "";
         updateUrl(replaceUrl);
         renderCompaniesView();
