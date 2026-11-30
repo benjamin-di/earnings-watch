@@ -154,7 +154,7 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
         lower = role.lower()
         if any(code in lower for code in _EXCLUDED_ROLE_CODES):
             continue
-        if ("210000" in lower or "220000" in lower) and "bs" not in roles_out:
+        if ("200000" in lower or "210000" in lower or "220000" in lower) and "bs" not in roles_out:
             roles_out["bs"] = {"role": role, "title": _ESEF_TITLES["bs"]}
         elif ("310000" in lower or "320000" in lower) and "pnl" not in roles_out:
             roles_out["pnl"] = {"role": role, "title": _ESEF_TITLES["pnl"]}
@@ -169,7 +169,11 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
         if (
             "bs" not in roles_out
             and "ifrs-full:Assets" in concepts
-            and ("ifrs-full:Equity" in concepts or "ifrs-full:Liabilities" in concepts)
+            and (
+                "ifrs-full:Equity" in concepts
+                or "ifrs-full:Liabilities" in concepts
+                or "ifrs-full:EquityAndLiabilities" in concepts
+            )
         ):
             roles_out["bs"] = {"role": role, "title": _ESEF_TITLES["bs"]}
         elif "cf" not in roles_out and (

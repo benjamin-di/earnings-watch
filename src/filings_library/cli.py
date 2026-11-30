@@ -671,7 +671,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         SELECT document_id, filing_date, source_sha256
                         FROM documents
                         WHERE source_key = ?
-                          AND (form_family = 'databook' OR LOWER(source_mime) LIKE '%spreadsheetml%')
+                          AND LOWER(source_mime) LIKE '%spreadsheetml%'
                         ORDER BY filing_date DESC, created_at DESC
                         LIMIT 1
                         """,
@@ -681,6 +681,8 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         sha = str(db_doc["source_sha256"] or "")
                         if sha and cas.has(sha):
                             raw_xlsx = cas.get_bytes(sha)
+                            if not raw_xlsx.startswith(b"PK"):
+                                continue
                             sig = compute_databook_signature(raw_xlsx)
                             tmpl, mapping = infer_default_databook_mapping(raw_xlsx)
                             if mapping.get("sheets"):

@@ -323,11 +323,7 @@ def sync_databook_statement_trees_for_company(
         SELECT document_id, title, filing_date, source_sha256, source_mime
         FROM documents
         WHERE source_key = ?
-          AND (
-              form_family = 'databook'
-              OR LOWER(source_mime) LIKE '%spreadsheetml%'
-              OR LOWER(title) LIKE '%xlsx%'
-          )
+          AND LOWER(source_mime) LIKE '%spreadsheetml%'
         ORDER BY filing_date DESC, created_at DESC, document_id DESC
         """,
         (company.source_key,),
@@ -340,6 +336,10 @@ def sync_databook_statement_trees_for_company(
     doc_id = str(doc["document_id"])
     sha = str(doc["source_sha256"] or "")
     if not sha or not cas.has(sha):
+        return 0
+
+    xlsx_bytes = cas.get_bytes(sha)
+    if not xlsx_bytes.startswith(b"PK"):
         return 0
 
     existing = store.get_filing_statement_tree(doc_id)
@@ -355,7 +355,6 @@ def sync_databook_statement_trees_for_company(
             except Exception:
                 pass
 
-    xlsx_bytes = cas.get_bytes(sha)
     tree = extract_databook_balance_sheet_tree(
         xlsx_bytes,
         document_id=doc_id,

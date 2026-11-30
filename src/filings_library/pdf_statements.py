@@ -27,8 +27,8 @@ from filings_library.models import ArtifactKind, CompanyTarget
 from filings_library.printed_numbers import (
     detect_currency_and_scale,
     parse_printed_number,
-    source_precision,
 )
+from filings_library.statement_tieout import infer_verified_calculations
 
 if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
@@ -697,78 +697,13 @@ def _parse_statement_pages(
     if len(data_rows) < 3:
         return None
 
-    prec = source_precision(scale, 0)
-    calculations: list[dict[str, Any]] = []
-    tied_indices: set[int] = set()
-    ncols = len(selected_periods)
-
-    def _matches_all_cols(target_nums: list[float], terms: list[tuple[int, float]]) -> bool:
-        if not terms:
-            return False
-        for c in range(ncols):
-            expected = sum(w * data_rows[idx]["_nums"][c] for idx, w in terms)
-            actual = target_nums[c]
-            tol = max(prec * max(2, len(terms)), abs(actual) * 0.001)
-            if abs(expected - actual) > tol:
-                return False
-        return True
-
-    # Stack of active unconsumed top-level row indices (reset/reduced on each tied subtotal)
-    stack: list[int] = []
-    subtotals_by_concept: dict[str, int] = {}
-
-    for i, row in enumerate(data_rows):
-        target = row["_nums"]
-        matched_terms: list[tuple[int, float]] | None = None
-
-        # 1. Try stack-reduced contiguous suffix of `stack` (handles running totals like Gross profit -> PBT -> Net profit)
-        if len(stack) >= 2 and any(abs(v) > 0 for v in target):
-            for start_pos in range(len(stack) - 2, -1, -1):
-                cand = [(idx, 1.0) for idx in stack[start_pos:]]
-                if _matches_all_cols(target, cand):
-                    matched_terms = cand
-                    # Reduce stack: replace consumed suffix with this subtotal index `i`
-                    stack = stack[:start_pos] + [i]
-                    break
-
-        # 2. If not matched by simple addition, try signed 2-term subtotal identities on BS
-        # (e.g. Net current assets = CA - CL; Net assets = (TA - CL) - NCL or TA - TL)
-        if matched_terms is None and stmt_kind == "bs" and len(subtotals_by_concept) >= 2:
-            sub_indices = list(subtotals_by_concept.values())
-            for a_pos in range(len(sub_indices)):
-                for b_pos in range(a_pos + 1, len(sub_indices)):
-                    ia, ib = sub_indices[a_pos], sub_indices[b_pos]
-                    for wa, wb in ((1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
-                        cand = [(ia, wa), (ib, wb)]
-                        if _matches_all_cols(target, cand):
-                            matched_terms = cand
-                            break
-                    if matched_terms is not None:
-                        break
-                if matched_terms is not None:
-                    break
-            if matched_terms is not None:
-                stack.append(i)
-
-        if matched_terms is not None:
-            row["is_total"] = True
-            tied_indices.add(i)
-            subtotals_by_concept[row["concept"]] = i
-            calculations.append(
-                {
-                    "parent": row["concept"],
-                    "children": [
-                        {"concept": data_rows[idx]["concept"], "weight": w}
-                        for idx, w in matched_terms
-                    ],
-                }
-            )
-        else:
-            # Drop bogus unlabeled rows that failed to tie
-            if row["_unlabeled"]:
-                continue
-            stack.append(i)
-
+    calculations, subtotals_by_concept = infer_verified_calculations(
+        data_rows,
+        stmt_kind=stmt_kind,
+        ncols=len(selected_periods),
+        scale=scale,
+        decimals=0,
+    )
     if not calculations:
         return None
 
@@ -972,6 +907,7 @@ def sync_pdf_statement_trees_for_company(
             pdf_bytes=pdf_bytes,
         )
         if tree is None:
+            store.append_document_warning(doc_id, "pdf_statements:quarantined_no_verified_tables")
             continue
 
         tree_bytes = json.dumps(tree, ensure_ascii=False, sort_keys=True).encode("utf-8")

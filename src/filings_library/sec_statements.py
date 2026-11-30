@@ -113,8 +113,12 @@ def _classify_statement_short_name(short_name: str) -> StatementKind | None:
     lower = re.sub(r"\s+", " ", (short_name or "").strip().lower())
     if not lower:
         return None
-    if any(bad in lower for bad in _EXCLUDE_STATEMENT_KEYWORDS):
-        return None
+    for bad in _EXCLUDE_STATEMENT_KEYWORDS:
+        if bad in lower:
+            # Allow combined P&L + OCI ("Statements of Profit or Loss and Other Comprehensive Income")
+            if bad == "comprehensive" and any(kw in lower for kw in _PNL_KEYWORDS):
+                continue
+            return None
     if any(kw in lower for kw in _CF_KEYWORDS):
         return "cf"
     if any(kw in lower for kw in _BS_KEYWORDS):
@@ -143,8 +147,9 @@ def discover_primary_statement_roles(filing_summary_xml: bytes) -> dict[str, dic
         kind = _classify_statement_short_name(short_name)
         if kind is None:
             continue
-        # Prefer explicit "consolidated" statements, then earliest appearance in FilingSummary
-        priority = 0 if "consolidated" in short_name.lower() else 1
+        # Prefer explicit "consolidated" statements, pure P&L over combined P&L+OCI, then earliest
+        low = short_name.lower()
+        priority = (0 if "consolidated" in low else 2) + (1 if "comprehensive" in low else 0)
         rank = priority * 10_000 + idx
         prev = found.get(kind)
         if prev is None or rank < prev[0]:

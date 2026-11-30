@@ -33,8 +33,8 @@ from filings_library.pdf_statements import (
 from filings_library.printed_numbers import (
     detect_currency_and_scale,
     parse_printed_number,
-    source_precision,
 )
+from filings_library.statement_tieout import infer_verified_calculations
 
 if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
@@ -77,15 +77,6 @@ _STOP_PNL_RE = re.compile(
     r"^(?:other\s+comprehensive\s+(?:income|loss)|earnings\s*/?\s*\(?loss\)?\s*per\s+share"
     r"|net\s+(?:income|loss)\s+per\s+share|basic\s+and\s+diluted\b"
     r"|weighted-?average\s+shares\b|total\s+comprehensive\s+(?:income|loss))",
-    re.IGNORECASE,
-)
-
-_EXPENSE_MAGNITUDE_RE = re.compile(
-    r"^(?:cost\s+of\s+(?:sales|revenues?)|total\s+operating\s+expenses"
-    r"|selling(?:,\s*general)?\s+and\s+(?:administrative|marketing)\s+expenses"
-    r"|research\s+and\s+development\s+expenses|general\s+and\s+administrative\s+expenses"
-    r"|finance\s+(?:expenses|costs)|other\s+expenses"
-    r"|income\s+tax\s+expense|provision\s+for\s+income\s+taxes)$",
     re.IGNORECASE,
 )
 
@@ -522,86 +513,13 @@ def _parse_html_statement_group(
     if len(data_rows) < 3:
         return None
 
-    prec = source_precision(scale, 0)
-    calculations: list[dict[str, Any]] = []
-    subtotals_by_concept: dict[str, int] = {}
-
-    def _matches_all_cols(target_nums: list[float], terms: list[tuple[int, float]]) -> bool:
-        if not terms:
-            return False
-        for c in range(ncols):
-            expected = sum(w * data_rows[idx]["_nums"][c] for idx, w in terms)
-            actual = target_nums[c]
-            tol = max(prec * max(2, len(terms)), abs(actual) * 0.001)
-            if abs(expected - actual) > tol:
-                return False
-        return True
-
-    def _pnl_weight(row_idx: int) -> float:
-        lbl = str(data_rows[row_idx]["label"])
-        if stmt_kind == "pnl" and _EXPENSE_MAGNITUDE_RE.match(lbl):
-            # Only apply -1 weight when printed positive (expense-magnitude convention)
-            if all(v >= 0 for v in data_rows[row_idx]["_nums"]):
-                return -1.0
-        return 1.0
-
-    stack: list[int] = []
-    for i, row in enumerate(data_rows):
-        target = row["_nums"]
-        matched_terms: list[tuple[int, float]] | None = None
-
-        if len(stack) >= 2 and any(abs(v) > 0 for v in target):
-            # 1. Try simple +1 sum on contiguous stack suffix
-            for start_pos in range(len(stack) - 2, -1, -1):
-                cand = [(idx, 1.0) for idx in stack[start_pos:]]
-                if _matches_all_cols(target, cand):
-                    matched_terms = cand
-                    stack = stack[:start_pos] + [i]
-                    break
-            # 2. On P&L, try expense-magnitude weighted sum (e.g. Revenue - Cost of sales = Gross profit)
-            if matched_terms is None and stmt_kind == "pnl":
-                for start_pos in range(len(stack) - 2, -1, -1):
-                    cand = [(idx, _pnl_weight(idx)) for idx in stack[start_pos:]]
-                    if any(w < 0 for _, w in cand) and _matches_all_cols(target, cand):
-                        matched_terms = cand
-                        stack = stack[:start_pos] + [i]
-                        break
-
-        # 3. On BS, try 2- or 3-term subtotal sums (e.g. Total assets = CA + NCA; Total L+ME+E)
-        if matched_terms is None and stmt_kind == "bs" and len(subtotals_by_concept) >= 2:
-            sub_indices = list(subtotals_by_concept.values())
-            for a_pos in range(len(sub_indices)):
-                for b_pos in range(a_pos + 1, len(sub_indices)):
-                    ia, ib = sub_indices[a_pos], sub_indices[b_pos]
-                    for wa, wb in ((1.0, 1.0), (1.0, -1.0)):
-                        cand = [(ia, wa), (ib, wb)]
-                        if _matches_all_cols(target, cand):
-                            matched_terms = cand
-                            break
-                    if matched_terms is not None:
-                        break
-                if matched_terms is not None:
-                    break
-            if matched_terms is not None:
-                stack.append(i)
-
-        if matched_terms is not None:
-            row["is_total"] = True
-            subtotals_by_concept[row["concept"]] = i
-            calculations.append(
-                {
-                    "parent": row["concept"],
-                    "children": [
-                        {"concept": data_rows[idx]["concept"], "weight": w}
-                        for idx, w in matched_terms
-                    ],
-                }
-            )
-        else:
-            if row["_unlabeled"]:
-                continue
-            stack.append(i)
-
+    calculations, subtotals_by_concept = infer_verified_calculations(
+        data_rows,
+        stmt_kind=stmt_kind,
+        ncols=ncols,
+        scale=scale,
+        decimals=0,
+    )
     if not calculations:
         return None
 
@@ -763,6 +681,7 @@ def sync_html_statement_trees_for_company(
             fy_end_month=company.fy_end_month,
         )
         if tree is None:
+            store.append_document_warning(doc_id, "html_statements:quarantined_no_verified_tables")
             continue
 
         tree_bytes = json.dumps(tree, ensure_ascii=False, sort_keys=True).encode("utf-8")

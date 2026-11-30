@@ -444,6 +444,17 @@ def stitch_as_reported_statement(
     anchor_stmt = anchor_tree["statements"][statement]
     title = str(anchor_stmt.get("title") or "")
     dominant_unit = str(anchor_stmt.get("unit") or "")
+    if not dominant_unit:
+        # Fallback unit from sibling statements on the same or any matching tree
+        for t in ordered_trees:
+            stmts_map = t.get("statements") or {}
+            for s_block in stmts_map.values():
+                u = str(s_block.get("unit") or "").strip() if isinstance(s_block, Mapping) else ""
+                if u:
+                    dominant_unit = u
+                    break
+            if dominant_unit:
+                break
 
     # Build canonical row slots anchored on `anchor_stmt["rows"]`
     rows_out: list[dict[str, Any]] = []
@@ -480,6 +491,8 @@ def stitch_as_reported_statement(
     period_meta_map: dict[str, dict[str, Any]] = {}
     calcs_by_period: dict[str, list[dict[str, Any]]] = {}
     calcs_rank_by_period: dict[str, tuple[int, str]] = {}
+    calcs_by_doc: dict[str, list[dict[str, Any]]] = {}
+    precision_by_doc: dict[str, float | None] = {}
     precision_by_period: dict[str, float | None] = {}
 
     for tree in ordered_trees:
@@ -497,6 +510,9 @@ def stitch_as_reported_statement(
             stmt_precision = (
                 float(stmt_source_scale) * (10.0 ** (-max(0, stmt_source_decimals))) / 2.0
             )
+        if doc_id and tree_calcs and doc_id not in calcs_by_doc:
+            calcs_by_doc[doc_id] = list(tree_calcs)
+            precision_by_doc[doc_id] = stmt_precision
 
         for r in stmt_block.get("rows") or ():
             if r.get("is_abstract"):
@@ -763,15 +779,25 @@ def stitch_as_reported_statement(
     checks: list[dict[str, Any]] = []
 
     for p in selected_periods:
-        period_calcs = calcs_by_period.get(p) or anchor_calcs
+        period_doc = str(period_meta_map.get(p, {}).get("document_id") or "")
+        period_calcs = calcs_by_doc.get(period_doc) or calcs_by_period.get(p) or anchor_calcs
         p_statuses: list[str] = []
         for calc in period_calcs:
             parent_c = str(calc.get("parent") or "")
             parent_row = row_by_concept.get(parent_c)
             if parent_row is None or p not in parent_row["values"]:
                 continue
-            actual = float(parent_row["values"][p]["val"])
-            children = calc.get("children") or ()
+            parent_cell = parent_row["values"][p]
+            # Prefer the exact filing's calc definition that owns this parent cell when available
+            cell_doc = str(parent_cell.get("document_id") or "")
+            active_calc = calc
+            if cell_doc and cell_doc != period_doc and cell_doc in calcs_by_doc:
+                for alt in calcs_by_doc[cell_doc]:
+                    if str(alt.get("parent") or "") == parent_c:
+                        active_calc = alt
+                        break
+            actual = float(parent_cell["val"])
+            children = active_calc.get("children") or ()
             if not children:
                 continue
             expected = 0.0
@@ -783,19 +809,21 @@ def stitch_as_reported_statement(
                 if ch_row is not None and p in ch_row["values"]:
                     expected += w * float(ch_row["values"][p]["val"])
                     matched_children += 1
-            if matched_children == 0:
+            # Require complete child coverage so retired/renamed historical lines never trigger false warns
+            if matched_children < len(children):
                 continue
-            # Only enforce when all declared children are present or >= 2 children matched
-            if matched_children < len(children) and matched_children < 2:
-                continue
-            p_prec = precision_by_period.get(p)
+            p_prec = (
+                precision_by_doc.get(cell_doc)
+                if cell_doc in precision_by_doc
+                else precision_by_period.get(p)
+            )
             if p_prec is not None and p_prec > 0:
                 tol = max(p_prec * max(2, len(children)), abs(actual) * 0.001)
             else:
                 tol = max(1_000_000.0, abs(actual) * 0.005)
             diff = round(actual - expected, 2)
             status = "pass" if abs(diff) <= tol else "warn"
-            parent_row["values"][p]["tie_out"] = status
+            parent_cell["tie_out"] = status
             p_statuses.append(status)
             checks.append(
                 {

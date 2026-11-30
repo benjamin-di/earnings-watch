@@ -2204,6 +2204,17 @@ class FilingsStore:
         except json.JSONDecodeError:
             return []
 
+    def append_document_warning(self, document_id: str, warning: str) -> None:
+        """Idempotently append a structured warning tag to `documents.extractor_warnings`."""
+        tag = str(warning or "").strip()
+        if not tag:
+            return
+        existing = self.get_document_warnings(document_id)
+        if tag in existing:
+            return
+        existing.append(tag)
+        self.set_document_warnings(document_id, existing)
+
     # ------------------------------------------------------------------
     # Capital returns: dividend declarations and buyback events
     # ------------------------------------------------------------------
