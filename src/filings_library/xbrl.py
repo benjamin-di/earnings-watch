@@ -105,6 +105,8 @@ STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "cashflow",
         (
             "PaymentsToAcquirePropertyPlantAndEquipment",
+            "PaymentsToAcquireProductiveAssets",
+            "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
             "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
         ),
     ),
@@ -141,7 +143,9 @@ STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ),
 )
 
-_ANNUAL_FORMS = frozenset({"10-K", "20-F", "40-F", "10-K/A", "20-F/A", "40-F/A"})
+_ANNUAL_FORMS = frozenset(
+    {"10-K", "20-F", "40-F", "10-K/A", "20-F/A", "40-F/A", "S-1", "S-1/A", "F-1", "F-1/A"}
+)
 _QUARTERLY_FORMS = frozenset({"10-Q", "10-Q/A"})
 
 
@@ -867,3 +871,425 @@ def merge_company_facts_supplements(
                         )
 
     return merged if changed else base_facts
+
+
+# Expanded US-GAAP + IFRS concept map for the canonical multi-tier observation ledger.
+# Tuple format: (metric_key, label, canonical_statement, concepts)
+EXPANDED_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    # Corporate P&L
+    (
+        "revenue",
+        "Revenue",
+        "pnl",
+        (
+            "Revenues",
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "RevenueFromContractsWithCustomers",
+            "SalesRevenueNet",
+            "SalesRevenueGoodsNet",
+            "Revenue",
+        ),
+    ),
+    (
+        "cost_of_revenue",
+        "Cost of Revenue",
+        "pnl",
+        ("CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfSales"),
+    ),
+    ("gross_profit", "Gross Profit", "pnl", ("GrossProfit",)),
+    ("rd_expense", "R&D Expense", "pnl", ("ResearchAndDevelopmentExpense",)),
+    (
+        "sga_expense",
+        "SG&A Expense",
+        "pnl",
+        (
+            "SellingGeneralAndAdministrativeExpense",
+            "GeneralAndAdministrativeExpense",
+        ),
+    ),
+    (
+        "operating_income",
+        "Operating Income",
+        "pnl",
+        ("OperatingIncomeLoss", "ProfitLossFromOperatingActivities"),
+    ),
+    ("interest_expense", "Interest Expense", "pnl", ("InterestExpense", "FinanceCosts")),
+    (
+        "pretax_income",
+        "Pre-Tax Income",
+        "pnl",
+        (
+            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+            "ProfitLossBeforeTax",
+        ),
+    ),
+    (
+        "income_tax",
+        "Income Tax",
+        "pnl",
+        ("IncomeTaxExpenseBenefit", "IncomeTaxExpenseContinuingOperations"),
+    ),
+    (
+        "net_income",
+        "Net Income",
+        "pnl",
+        ("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent"),
+    ),
+    (
+        "eps_basic",
+        "Basic EPS",
+        "pnl",
+        ("EarningsPerShareBasic", "BasicEarningsLossPerShare"),
+    ),
+    (
+        "eps_diluted",
+        "Diluted EPS",
+        "pnl",
+        ("EarningsPerShareDiluted", "DilutedEarningsLossPerShare"),
+    ),
+    (
+        "diluted_shares",
+        "Diluted Shares",
+        "pnl",
+        (
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "AdjustedWeightedAverageShares",
+        ),
+    ),
+    # Bank P&L concepts (US-GAAP + IFRS)
+    (
+        "net_interest_income",
+        "Net Interest Income",
+        "pnl",
+        (
+            "InterestIncomeExpenseNet",
+            "NetInterestIncome",
+            "InterestRevenueCalculatedUsingEffectiveInterestMethod",
+        ),
+    ),
+    (
+        "net_fee_income",
+        "Net Fee & Commission Income",
+        "pnl",
+        (
+            "FeeAndCommissionIncome",
+            "NetFeeAndCommissionIncome",
+            "NoninterestIncome",
+        ),
+    ),
+    (
+        "loan_loss_provisions",
+        "Loan Loss Provisions",
+        "pnl",
+        (
+            "ProvisionForLoanLeaseAndOtherLosses",
+            "ProvisionForLoanAndLeaseLosses",
+            "ImpairmentLossImpairmentGainAndReversalOfImpairmentLossDeterminedInAccordanceWithIFRS9",
+        ),
+    ),
+    # Corporate & Bank Balance Sheet
+    (
+        "cash",
+        "Cash & Equivalents",
+        "bs",
+        ("CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents"),
+    ),
+    (
+        "short_term_investments",
+        "Short-Term Investments",
+        "bs",
+        (
+            "MarketableSecuritiesCurrent",
+            "ShortTermInvestments",
+            "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+        ),
+    ),
+    (
+        "accounts_receivable",
+        "Accounts Receivable",
+        "bs",
+        ("AccountsReceivableNetCurrent", "TradeAndOtherCurrentReceivables"),
+    ),
+    ("inventory", "Inventory", "bs", ("InventoryNet", "Inventories")),
+    ("current_assets", "Current Assets", "bs", ("AssetsCurrent", "CurrentAssets")),
+    ("total_assets", "Total Assets", "bs", ("Assets",)),
+    (
+        "current_liabilities",
+        "Current Liabilities",
+        "bs",
+        ("LiabilitiesCurrent", "CurrentLiabilities"),
+    ),
+    (
+        "short_term_debt",
+        "Short-Term Debt",
+        "bs",
+        ("ShortTermBorrowings", "LongTermDebtCurrent", "DebtCurrent"),
+    ),
+    (
+        "long_term_debt",
+        "Long-Term Debt",
+        "bs",
+        ("LongTermDebtNoncurrent", "LongTermDebt", "NoncurrentBorrowings"),
+    ),
+    ("total_liabilities", "Total Liabilities", "bs", ("Liabilities",)),
+    (
+        "stockholders_equity",
+        "Stockholders' Equity",
+        "bs",
+        (
+            "StockholdersEquity",
+            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+            "Equity",
+        ),
+    ),
+    (
+        "loans_and_advances",
+        "Loans & Advances to Customers",
+        "bs",
+        ("LoansAndLeasesReceivableNetReportedAmount", "LoansAndAdvancesToCustomers"),
+    ),
+    ("customer_deposits", "Customer Deposits", "bs", ("Deposits", "DepositsFromCustomers")),
+    # Cash Flow
+    (
+        "operating_cash_flow",
+        "Operating Cash Flow",
+        "cf",
+        (
+            "NetCashProvidedByUsedInOperatingActivities",
+            "CashFlowsFromUsedInOperatingActivities",
+        ),
+    ),
+    (
+        "capex",
+        "Capital Expenditures",
+        "cf",
+        (
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "PaymentsToAcquireProductiveAssets",
+            "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
+            "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+        ),
+    ),
+    (
+        "depreciation_amortization",
+        "Depreciation & Amortization",
+        "cf",
+        (
+            "DepreciationDepletionAndAmortization",
+            "DepreciationAndAmortization",
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+        ),
+    ),
+    (
+        "stock_based_comp",
+        "Stock-Based Compensation",
+        "cf",
+        ("ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"),
+    ),
+    (
+        "dividends_paid",
+        "Dividends Paid",
+        "cf",
+        ("PaymentsOfDividends", "PaymentsOfDividendsCommonStock", "DividendsPaid"),
+    ),
+    (
+        "share_repurchases",
+        "Share Repurchases",
+        "cf",
+        ("PaymentsForRepurchaseOfCommonStock", "PurchaseOfTreasuryShares"),
+    ),
+)
+
+_ALL_SEC_FORMS = _ANNUAL_FORMS | _QUARTERLY_FORMS
+
+
+def _classify_flow_duration(start: str, end: str) -> str | None:
+    """Classify a flow entry duration into `'3M'`, `'6M'`, `'9M'`, or `'12M'`."""
+    if not start or not end:
+        return None
+    try:
+        days = (date.fromisoformat(end[:10]) - date.fromisoformat(start[:10])).days
+    except ValueError:
+        return None
+    if 70 <= days <= 105:
+        return "3M"
+    if 160 <= days <= 200:
+        return "6M"
+    if 250 <= days <= 295:
+        return "9M"
+    if 330 <= days <= 385:
+        return "12M"
+    return None
+
+
+def _parse_canonical_fy_fp(canonical: str) -> tuple[int, str] | None:
+    m = re.match(r"^(\d{4})(FY|Q[1-4]|H[12])$", canonical)
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2)
+
+
+def extract_sec_observations(
+    facts_json: dict[str, Any],
+    *,
+    source_key: str,
+    fy_end_month: int = 12,
+    period_scheme: str = "calendar-q",
+    doc_id_by_accn: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract normalized Tier-1 `financial_observations` from SEC `companyfacts` JSON.
+
+    Uses `iso_date_to_fiscal_period` so `fiscal-q` issuers map to true fiscal years/quarters,
+    preserves 3M/6M/9M/12M durations so YTD cash flows and Q4 (`FY - 9M`) can be derived,
+    and includes `S-1`/`F-1` filings for newly listed issuers.
+    """
+    from filings_library.financials import sanitize_filed_date
+    from filings_library.periods import iso_date_to_fiscal_period
+
+    facts_root = facts_json.get("facts")
+    if not isinstance(facts_root, dict):
+        return []
+    accn_map = doc_id_by_accn or {}
+    observations: list[dict[str, Any]] = []
+
+    for metric_key, label, statement, concepts in EXPANDED_XBRL_METRICS:
+        is_flow = statement in ("pnl", "cf")
+        # Collect per unit so we pick the dominant reporting unit per metric (avoiding HKD/USD hijacks)
+        by_unit: dict[str, list[dict[str, Any]]] = {}
+
+        for taxonomy in ("us-gaap", "ifrs-full"):
+            tax_block = facts_root.get(taxonomy)
+            if not isinstance(tax_block, dict):
+                continue
+            for concept_rank, concept in enumerate(concepts):
+                cblock = tax_block.get(concept)
+                if not isinstance(cblock, dict):
+                    continue
+                units = cblock.get("units")
+                if not isinstance(units, dict):
+                    continue
+                for unit_name, entries in units.items():
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        form = str(entry.get("form") or "")
+                        if form not in _ALL_SEC_FORMS:
+                            continue
+                        end = str(entry.get("end") or "").strip()[:10]
+                        val = entry.get("val")
+                        if not end or not isinstance(val, (int, float)) or not math.isfinite(val):
+                            continue
+                        start = str(entry.get("start") or "").strip()[:10]
+                        if is_flow:
+                            duration = _classify_flow_duration(start, end)
+                            if duration is None and not start:
+                                if form in _ANNUAL_FORMS and _is_annual_flow_entry(entry, end):
+                                    duration = "12M"
+                                elif form in _QUARTERLY_FORMS and _is_quarterly_flow_entry(
+                                    entry, end
+                                ):
+                                    duration = "3M"
+                            if duration is None:
+                                continue
+                            form_family = (
+                                "annual_report" if duration == "12M" else "quarterly_report"
+                            )
+                        else:
+                            duration = "instant"
+                            form_family = (
+                                "annual_report" if form in _ANNUAL_FORMS else "quarterly_report"
+                            )
+                        canonical = iso_date_to_fiscal_period(
+                            end,
+                            form_family=form_family,
+                            fy_end_month=fy_end_month,
+                            period_scheme=period_scheme,
+                        )
+                        if not canonical:
+                            continue
+                        parsed = _parse_canonical_fy_fp(canonical)
+                        if parsed is None:
+                            continue
+                        fy, fp = parsed
+                        # Guard: 12M flows belong to FY; 3M/6M/9M flows belong to Q1..Q4/H1
+                        if duration == "12M" and fp != "FY":
+                            fp = "FY"
+                        if duration in ("3M", "6M", "9M") and fp == "FY":
+                            continue
+                        accn = str(entry.get("accn") or "")
+                        filed = sanitize_filed_date(str(entry.get("filed") or ""))
+                        raw_dec = entry.get("decimals")
+                        decimals = int(raw_dec) if isinstance(raw_dec, (int, float)) else None
+                        by_unit.setdefault(unit_name, []).append(
+                            {
+                                "source_key": source_key,
+                                "statement": statement,
+                                "metric_key": metric_key,
+                                "label": label,
+                                "fiscal_year": fy,
+                                "fiscal_period": fp,
+                                "period_end": end,
+                                "duration": duration,
+                                "basis": "reported",
+                                "value": float(val),
+                                "currency": unit_name,
+                                "scale": 1,
+                                "decimals": decimals,
+                                "document_id": accn_map.get(accn, ""),
+                                "locator": "",
+                                "tier": 1,
+                                "source_method": "sec_xbrl",
+                                "concept": f"{taxonomy}:{concept}",
+                                "verification_status": "verified",
+                                "filed_date": filed,
+                                "_rank": concept_rank,
+                                "_form": form,
+                            }
+                        )
+
+        if not by_unit:
+            continue
+
+        # Select dominant reporting unit for this metric
+        def _unit_score(u_name: str) -> tuple[int, str, int, str]:
+            items = by_unit[u_name]
+            periods = {(i["fiscal_year"], i["fiscal_period"]) for i in items}
+            max_filed = max((str(i["filed_date"]) for i in items), default="")
+            return (len(periods), max_filed, len(items), u_name)
+
+        chosen_unit = max(by_unit.keys(), key=_unit_score)
+        # Deduplicate per (fy, fp, duration, document_id) preferring highest precision, latest filed, lowest concept_rank
+        dedup: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+        for item in by_unit[chosen_unit]:
+            dk = (
+                int(item["fiscal_year"]),
+                str(item["fiscal_period"]),
+                str(item["duration"]),
+                str(item["document_id"]),
+            )
+            prev = dedup.get(dk)
+            item_score = (
+                str(item["filed_date"]),
+                int(item["decimals"]) if item["decimals"] is not None else -999,
+                -int(item["_rank"]),
+            )
+            prev_score = (
+                (
+                    str(prev["filed_date"]),
+                    int(prev["decimals"]) if prev["decimals"] is not None else -999,
+                    -int(prev["_rank"]),
+                )
+                if prev is not None
+                else None
+            )
+            if prev is None or (prev_score is not None and item_score > prev_score):
+                dedup[dk] = item
+
+        for item in dedup.values():
+            observations.append({k: v for k, v in item.items() if not k.startswith("_")})
+
+    return observations

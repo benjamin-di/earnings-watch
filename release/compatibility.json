@@ -2,13 +2,23 @@
   "schema": 1,
   "version": "0.28.0",
   "state": {
-    "change": "none",
+    "change": "compatible",
     "from": "earnings-v3+filings-v1",
-    "to": "earnings-v3+filings-v1"
+    "to": "earnings-v3+filings-v1-financials",
+    "rollback_versions": [
+      "0.27.1"
+    ]
   },
   "configuration": {
     "change": "none",
     "from": null,
     "to": null
+  },
+  "rollback_check": {
+    "command": [
+      "make",
+      "rollback-check"
+    ],
+    "receipt": ".artifacts/rollback-check.json"
   }
 }

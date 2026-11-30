@@ -11,6 +11,10 @@ from typing import Any, Literal, Protocol, TypeVar
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
 from filings_library.adapters.sec_edgar import query_facts, search_concepts
 from filings_library.cas import ContentAddressedStore
+from filings_library.financials import (
+    PeriodicityKind,
+    build_financial_statements,
+)
 from filings_library.models import FormFamily
 from filings_library.search import (
     DocumentNotFoundError,
@@ -28,7 +32,8 @@ from filings_library.search import (
 )
 from filings_library.store import FilingsStore
 from filings_library.targets_client import LibraryTargetsClient
-from filings_library.xbrl import STANDARD_METRIC_ALIASES, build_xbrl_statements
+from filings_library.xbrl import STANDARD_METRIC_ALIASES, extract_sec_observations
+from filings_library.xlsx_export import build_financials_xlsx
 
 T = TypeVar("T")
 
@@ -494,14 +499,19 @@ class FilingsService:
         person: str,
         source_key: str,
         *,
-        periodicity: Literal["annual", "quarterly"] = "annual",
+        periodicity: PeriodicityKind = "annual",
         max_periods: int = 8,
+        template: Literal["auto", "corporate", "bank"] = "auto",
+        include_kpis: bool = True,
     ) -> dict[str, Any]:
-        """Return standardized annual or quarterly XBRL financial statements for one issuer."""
+        """Return standardized multi-tier financial statements, KPIs, and tie-out checks for one issuer."""
         allowed = await self._allowed_keys(person)
         bounded_periods = max(1, min(int(max_periods), 20))
-        norm_periodicity: Literal["annual", "quarterly"] = (
-            "quarterly" if str(periodicity).strip().lower() == "quarterly" else "annual"
+        raw_p = str(periodicity).strip().lower()
+        norm_periodicity: PeriodicityKind = (
+            "combined"
+            if raw_p == "combined"
+            else ("quarterly" if raw_p == "quarterly" else "annual")
         )
 
         def _query() -> dict[str, Any]:
@@ -510,53 +520,108 @@ class FilingsService:
                 raise DocumentNotFoundError(f"Company not found: {source_key}")
             company = self._store.get_company(resolved)
             meta = self._store.get_company_facts(resolved)
-            if meta is None or not self._cas.has(str(meta["facts_sha256"])):
+            stored_obs = self._store.list_financial_observations(resolved)
+
+            sec_obs: list[dict[str, Any]] = []
+            if meta is not None and self._cas.has(str(meta["facts_sha256"])):
+                facts_json = json.loads(
+                    self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8")
+                )
+                accn_rows = self._store.conn.execute(
+                    """
+                    SELECT document_id, external_id
+                    FROM documents
+                    WHERE source_key = ?
+                      AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
+                    ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+                    """,
+                    (resolved,),
+                ).fetchall()
+                doc_id_by_accn: dict[str, str] = {}
+                for r in accn_rows:
+                    ext = str(r["external_id"] or "")
+                    did = str(r["document_id"])
+                    doc_id_by_accn.setdefault(ext, did)
+                    if ":" in ext:
+                        doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
+                sec_obs = extract_sec_observations(
+                    facts_json,
+                    source_key=resolved,
+                    fy_end_month=company.fy_end_month if company else 12,
+                    period_scheme=company.period_scheme if company else "calendar-q",
+                    doc_id_by_accn=doc_id_by_accn,
+                )
+
+            all_obs = [*stored_obs, *sec_obs]
+            if not all_obs:
                 return {
                     "source_key": resolved,
                     "ticker": company.ticker if company else "",
                     "name": company.name if company else resolved,
                     "periodicity": norm_periodicity,
+                    "template": "corporate",
                     "has_facts": False,
                     "periods": [],
+                    "period_meta": {},
+                    "statements": {},
                     "rows": [],
+                    "derived_rows": [],
+                    "checks": [],
                 }
-            facts_json = json.loads(self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8"))
-            # Query annual/quarterly docs directly so >200 current_reports never truncate 10-K/20-F links.
-            accn_rows = self._store.conn.execute(
-                """
-                SELECT document_id, external_id
-                FROM documents
-                WHERE source_key = ?
-                  AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
-                ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
-                """,
-                (resolved,),
-            ).fetchall()
-            doc_id_by_accn: dict[str, str] = {}
-            for r in accn_rows:
-                ext = str(r["external_id"] or "")
-                did = str(r["document_id"])
-                doc_id_by_accn.setdefault(ext, did)
-                if ":" in ext:
-                    doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
-            stmts = build_xbrl_statements(
-                facts_json,
-                doc_id_by_accn=doc_id_by_accn,
-                max_periods=bounded_periods,
+
+            tmpl_override = template
+            if tmpl_override == "auto":
+                saved_map = self._store.get_financial_mapping(resolved, "databook_xlsx")
+                if saved_map and saved_map.get("template_kind") in ("bank", "corporate"):
+                    tmpl_override = saved_map["template_kind"]
+
+            stmts = build_financial_statements(
+                all_obs,
                 periodicity=norm_periodicity,
+                template=tmpl_override,
+                include_kpis=include_kpis,
+                max_periods=bounded_periods,
             )
             return {
                 "source_key": resolved,
                 "ticker": company.ticker if company else "",
                 "name": company.name if company else resolved,
-                "cik": int(meta["cik"]),
-                "fetched_at": str(meta["fetched_at"]),
+                "cik": int(meta["cik"])
+                if meta is not None and meta.get("cik") is not None
+                else None,
+                "fetched_at": str(meta["fetched_at"]) if meta is not None else "",
                 "periodicity": norm_periodicity,
                 "has_facts": True,
                 **stmts,
             }
 
         return await self._run_db(_query)
+
+    async def export_financials_xlsx(
+        self,
+        person: str,
+        source_key: str,
+        *,
+        periodicity: PeriodicityKind = "combined",
+        template: Literal["auto", "corporate", "bank"] = "auto",
+    ) -> tuple[str, bytes]:
+        """Build a 3-tab `.xlsx` workbook (`Statements`, `Checks`, `Lineage`) for one authorized issuer."""
+        payload = await self.statements(
+            person,
+            source_key,
+            periodicity=periodicity,
+            template=template,
+            max_periods=12,
+        )
+        ticker = str(payload.get("ticker") or payload.get("source_key") or "company")
+        safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in ticker)
+        filename = f"{safe_slug}_financials_{periodicity}.xlsx"
+        xlsx_bytes = build_financials_xlsx(
+            str(payload.get("name") or source_key),
+            ticker,
+            payload,
+        )
+        return filename, xlsx_bytes
 
     async def facts(
         self,
@@ -701,7 +766,9 @@ class FilingsService:
                 else:
                     latest_filing_date = None
 
-                has_facts = self._store.get_company_facts(sk) is not None
+                has_facts = self._store.get_company_facts(
+                    sk
+                ) is not None or self._store.has_financial_observations(sk)
                 webcast_rows = self._store.conn.execute(
                     """
                     SELECT source_url

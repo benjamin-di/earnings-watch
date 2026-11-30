@@ -1,0 +1,441 @@
+"""Tier 1 ESEF OIM xBRL-JSON parser and rate-limited fetcher (filings.xbrl.org)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import time
+from datetime import date, timedelta
+from typing import Any
+
+import httpx
+
+from filings_library.cas import ContentAddressedStore
+from filings_library.financials import sanitize_filed_date
+from filings_library.models import ArtifactKind, CompanyTarget
+from filings_library.periods import iso_date_to_fiscal_period
+from filings_library.store import FilingsStore
+from filings_library.url_safety import ESEF_ALLOWED_HOSTS, HostResolver, validate_public_https_url
+
+ESEF_API_BASE = "https://filings.xbrl.org"
+ESEF_FILINGS_URL = f"{ESEF_API_BASE}/api/filings"
+DEFAULT_MIN_INTERVAL_SECONDS = 1.5
+
+_CORE_OIM_DIMENSIONS = frozenset({"concept", "entity", "period", "unit"})
+_CANONICAL_RE = re.compile(r"^(\d{4})(FY|Q[1-4]|H[12])$")
+
+# Standard IFRS concept map for EU/UK ESEF annual reports (corporate + bank metrics).
+ESEF_IFRS_CONCEPT_MAP: dict[str, tuple[str, str, str]] = {
+    # Corporate P&L
+    "Revenue": ("revenue", "Revenue", "pnl"),
+    "RevenueFromContractsWithCustomers": ("revenue", "Revenue", "pnl"),
+    "CostOfSales": ("cost_of_revenue", "Cost of Revenue", "pnl"),
+    "GrossProfit": ("gross_profit", "Gross Profit", "pnl"),
+    "ResearchAndDevelopmentExpense": ("rd_expense", "R&D Expense", "pnl"),
+    "ProfitLossFromOperatingActivities": ("operating_income", "Operating Income", "pnl"),
+    "FinanceCosts": ("interest_expense", "Interest Expense", "pnl"),
+    "ProfitLossBeforeTax": ("pretax_income", "Pre-Tax Income", "pnl"),
+    "IncomeTaxExpenseContinuingOperations": ("income_tax", "Income Tax", "pnl"),
+    "ProfitLoss": ("net_income", "Net Income", "pnl"),
+    "ProfitLossAttributableToOwnersOfParent": ("net_income", "Net Income", "pnl"),
+    "BasicEarningsLossPerShare": ("eps_basic", "Basic EPS", "pnl"),
+    "DilutedEarningsLossPerShare": ("eps_diluted", "Diluted EPS", "pnl"),
+    # Bank IFRS P&L
+    "InterestRevenueCalculatedUsingEffectiveInterestMethod": (
+        "_interest_revenue",
+        "Interest Revenue",
+        "pnl",
+    ),
+    "InterestRevenueExpense": ("net_interest_income", "Net Interest Income", "pnl"),
+    "NetInterestIncome": ("net_interest_income", "Net Interest Income", "pnl"),
+    "InterestExpense": ("_interest_expense", "Interest Expense", "pnl"),
+    "FeeAndCommissionIncome": ("net_fee_income", "Net Fee & Commission Income", "pnl"),
+    "NetFeeAndCommissionIncome": ("net_fee_income", "Net Fee & Commission Income", "pnl"),
+    "ImpairmentLossImpairmentGainAndReversalOfImpairmentLossDeterminedInAccordanceWithIFRS9": (
+        "loan_loss_provisions",
+        "Loan Loss Provisions",
+        "pnl",
+    ),
+    # Balance Sheet
+    "CashAndCashEquivalents": ("cash", "Cash & Equivalents", "bs"),
+    "CashAndBalancesWithCentralBanks": (
+        "cash_and_central_bank",
+        "Cash & Central Bank Balances",
+        "bs",
+    ),
+    "LoansAndAdvancesToCustomers": (
+        "loans_and_advances",
+        "Loans & Advances to Customers",
+        "bs",
+    ),
+    "DepositsFromCustomers": ("customer_deposits", "Customer Deposits", "bs"),
+    "Assets": ("total_assets", "Total Assets", "bs"),
+    "CurrentAssets": ("current_assets", "Current Assets", "bs"),
+    "Liabilities": ("total_liabilities", "Total Liabilities", "bs"),
+    "CurrentLiabilities": ("current_liabilities", "Current Liabilities", "bs"),
+    "Equity": ("stockholders_equity", "Stockholders' Equity", "bs"),
+    "EquityAttributableToOwnersOfParent": ("stockholders_equity", "Stockholders' Equity", "bs"),
+    # Cash Flow
+    "CashFlowsFromUsedInOperatingActivities": (
+        "operating_cash_flow",
+        "Operating Cash Flow",
+        "cf",
+    ),
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities": (
+        "capex",
+        "Capital Expenditures",
+        "cf",
+    ),
+    "DividendsPaid": ("dividends_paid", "Dividends Paid", "cf"),
+}
+
+
+def strip_oim_unit(raw_unit: str | None) -> str:
+    """Normalize OIM unit strings (`iso4217:EUR` -> `EUR`, `iso4217:EUR/xbrli:shares` -> `EUR/shares`)."""
+    cleaned = (raw_unit or "").strip()
+    if not cleaned:
+        return ""
+    parts = [p.split(":", 1)[-1] for p in cleaned.split("/")]
+    return "/".join(parts)
+
+
+def normalize_oim_instant(raw_ts: str) -> str | None:
+    """Convert OIM exclusive `T00:00:00` end instant (`2026-01-01T00:00:00`) to inclusive ISO date (`2025-12-31`)."""
+    text = (raw_ts or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        parsed = date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+    if "T00:00:00" in text:
+        parsed = parsed - timedelta(days=1)
+    return parsed.isoformat()
+
+
+def parse_oim_period(raw_period: str) -> tuple[str | None, str | None, str | None]:
+    """Parse OIM `period` dimension into `(start_iso, end_iso, duration)`."""
+    text = (raw_period or "").strip()
+    if not text:
+        return None, None, None
+    if "/" in text:
+        start_raw, end_raw = text.split("/", 1)
+        start_iso = start_raw.strip()[:10]
+        end_iso = normalize_oim_instant(end_raw)
+        if not start_iso or not end_iso:
+            return None, None, None
+        try:
+            days = (date.fromisoformat(end_iso) - date.fromisoformat(start_iso)).days
+        except ValueError:
+            return None, None, None
+        if 330 <= days <= 385:
+            dur = "12M"
+        elif 160 <= days <= 200:
+            dur = "6M"
+        elif 250 <= days <= 295:
+            dur = "9M"
+        elif 70 <= days <= 105:
+            dur = "3M"
+        else:
+            return None, None, None
+        return start_iso, end_iso, dur
+    end_iso = normalize_oim_instant(text)
+    if not end_iso:
+        return None, None, None
+    return None, end_iso, "instant"
+
+
+def extract_compact_esef_numeric_facts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Filter a raw 26-62MB OIM xBRL-JSON down to compact undimensioned numeric facts only."""
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        return []
+    compact: list[dict[str, Any]] = []
+    for fact in facts.values():
+        if not isinstance(fact, dict):
+            continue
+        dims = fact.get("dimensions")
+        if not isinstance(dims, dict):
+            continue
+        # Only undimensioned facts (ignore segment/axis/member breakdowns)
+        if not set(dims.keys()).issubset(_CORE_OIM_DIMENSIONS):
+            continue
+        raw_val = fact.get("value")
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        if isinstance(raw_val, (int, float)):
+            num_val = float(raw_val)
+        elif isinstance(raw_val, str):
+            stripped = raw_val.strip()
+            if not stripped or len(stripped) > 40:
+                continue
+            try:
+                num_val = float(stripped)
+            except ValueError:
+                continue
+        else:
+            continue
+        if not math.isfinite(num_val):
+            continue
+        concept = str(dims.get("concept") or "").strip()
+        period = str(dims.get("period") or "").strip()
+        if not concept or not period:
+            continue
+        raw_dec = fact.get("decimals")
+        decimals: int | None = None
+        if isinstance(raw_dec, int):
+            decimals = raw_dec
+        elif isinstance(raw_dec, str) and raw_dec.lstrip("-").isdigit():
+            decimals = int(raw_dec)
+        compact.append(
+            {
+                "concept": concept,
+                "period": period,
+                "unit": strip_oim_unit(str(dims.get("unit") or "")),
+                "value": num_val,
+                "decimals": decimals,
+            }
+        )
+    return compact
+
+
+def parse_esef_xbrl_json(
+    payload: dict[str, Any] | list[dict[str, Any]],
+    *,
+    source_key: str,
+    fxo_id: str = "",
+    document_id: str = "",
+    filed_date: str = "",
+    fy_end_month: int = 12,
+    period_scheme: str = "calendar-q",
+) -> list[dict[str, Any]]:
+    """Map raw OIM xBRL-JSON (or compact cached facts list) into Tier-1 `financial_observations`."""
+    compact_facts = (
+        payload if isinstance(payload, list) else extract_compact_esef_numeric_facts(payload)
+    )
+    clean_filed = sanitize_filed_date(filed_date)
+    observations: list[dict[str, Any]] = []
+    # Track gross interest revenue/expense per period to derive NII for banks that don't tag NII directly
+    interest_parts: dict[tuple[int, str, str, str], dict[str, float]] = {}
+
+    for item in compact_facts:
+        full_concept = str(item.get("concept") or "")
+        local_name = full_concept.split(":", 1)[-1]
+        mapped = ESEF_IFRS_CONCEPT_MAP.get(local_name)
+        if mapped is None:
+            continue
+        metric_key, label, statement = mapped
+        _start_iso, end_iso, duration = parse_oim_period(str(item.get("period") or ""))
+        if not end_iso or not duration:
+            continue
+        if statement in ("pnl", "cf") and duration == "instant":
+            continue
+        if statement == "bs" and duration != "instant":
+            continue
+        form_family = "annual_report" if duration in ("12M", "instant") else "quarterly_report"
+        canonical = iso_date_to_fiscal_period(
+            end_iso,
+            form_family=form_family,
+            fy_end_month=fy_end_month,
+            period_scheme=period_scheme,
+        )
+        if not canonical:
+            continue
+        m = _CANONICAL_RE.match(canonical)
+        if not m:
+            continue
+        fy, fp = int(m.group(1)), m.group(2)
+        if duration == "12M":
+            fp = "FY"
+        unit = str(item.get("unit") or "")
+        val = float(item["value"])
+
+        if metric_key in ("_interest_revenue", "_interest_expense"):
+            interest_parts.setdefault((fy, fp, end_iso, unit), {})[metric_key] = val
+            continue
+
+        observations.append(
+            {
+                "source_key": source_key,
+                "statement": statement,
+                "metric_key": metric_key,
+                "label": label,
+                "fiscal_year": fy,
+                "fiscal_period": fp,
+                "period_end": end_iso,
+                "duration": duration,
+                "basis": "reported",
+                "value": val,
+                "currency": unit,
+                "scale": 1,
+                "decimals": item.get("decimals"),
+                "document_id": document_id,
+                "locator": f"esef:{fxo_id}" if fxo_id else "",
+                "tier": 1,
+                "source_method": "esef_json",
+                "concept": full_concept,
+                "verification_status": "verified",
+                "filed_date": clean_filed,
+            }
+        )
+
+    # Derive Net Interest Income where gross interest revenue & expense are both present and NII isn't
+    existing_nii = {
+        (o["fiscal_year"], o["fiscal_period"])
+        for o in observations
+        if o["metric_key"] == "net_interest_income"
+    }
+    for (fy, fp, end_iso, unit), parts in interest_parts.items():
+        if (fy, fp) in existing_nii:
+            continue
+        if "_interest_revenue" in parts and "_interest_expense" in parts:
+            nii_val = parts["_interest_revenue"] - abs(parts["_interest_expense"])
+            observations.append(
+                {
+                    "source_key": source_key,
+                    "statement": "pnl",
+                    "metric_key": "net_interest_income",
+                    "label": "Net Interest Income",
+                    "fiscal_year": fy,
+                    "fiscal_period": fp,
+                    "period_end": end_iso,
+                    "duration": "12M" if fp == "FY" else "6M",
+                    "basis": "derived",
+                    "value": nii_val,
+                    "currency": unit,
+                    "scale": 1,
+                    "decimals": None,
+                    "document_id": document_id,
+                    "locator": f"esef:{fxo_id}" if fxo_id else "",
+                    "tier": 1,
+                    "source_method": "esef_json",
+                    "concept": "derived:net_interest_income",
+                    "verification_status": "verified",
+                    "filed_date": clean_filed,
+                }
+            )
+
+    return observations
+
+
+async def sync_esef_json_for_company(
+    company: CompanyTarget,
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    *,
+    min_interval_seconds: float = DEFAULT_MIN_INTERVAL_SECONDS,
+    last_request_ts: list[float] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    resolver: HostResolver | None = None,
+    max_filings: int = 4,
+    timeout: float = 60.0,
+) -> int:
+    """Rate-limited fetch of `filings.xbrl.org` xBRL-JSON per LEI with permanent `fxo_id` caching."""
+    lei = (company.lei or "").strip()
+    if not lei:
+        return 0
+
+    ts_box = last_request_ts if last_request_ts is not None else [0.0]
+
+    async def _throttle() -> None:
+        if min_interval_seconds <= 0:
+            return
+        elapsed = time.monotonic() - ts_box[0]
+        if elapsed < min_interval_seconds:
+            await asyncio.sleep(min_interval_seconds - elapsed)
+        ts_box[0] = time.monotonic()
+
+    written_total = 0
+    async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
+        await _throttle()
+        resp = await client.get(
+            ESEF_FILINGS_URL,
+            params={"filter[entity.identifier]": lei},
+            headers={"Accept": "application/vnd.api+json, application/json"},
+        )
+        if resp.status_code == 429:
+            return 0
+        resp.raise_for_status()
+        listing = resp.json()
+
+        items = listing.get("data") or []
+        if not isinstance(items, list):
+            return 0
+
+        # Newest period_end first; deduplicate by period_end
+        seen_periods: set[str] = set()
+        candidates: list[tuple[str, str, str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            if not isinstance(attrs, dict):
+                continue
+            json_url = str(attrs.get("json_url") or "").strip()
+            if not json_url:
+                continue
+            fxo_id = str(attrs.get("fxo_id") or item.get("id") or "").strip()
+            period_end = str(attrs.get("period_end") or "").strip()[:10]
+            filed = sanitize_filed_date(
+                str(attrs.get("date_added") or attrs.get("processed") or "")
+            )
+            if not fxo_id or not period_end or period_end in seen_periods:
+                continue
+            seen_periods.add(period_end)
+            full_url = (
+                json_url
+                if json_url.startswith(("http://", "https://"))
+                else f"{ESEF_API_BASE}{json_url if json_url.startswith('/') else '/' + json_url}"
+            )
+            candidates.append((period_end, fxo_id, full_url, filed))
+
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        for period_end, fxo_id, full_url, filed in candidates[:max_filings]:
+            cached = store.get_esef_json_cache(fxo_id)
+            compact_facts: list[dict[str, Any]]
+            if cached is not None and cas.has(str(cached["facts_sha256"])):
+                compact_facts = json.loads(
+                    cas.get_bytes(str(cached["facts_sha256"])).decode("utf-8")
+                )
+            else:
+                safe_url = validate_public_https_url(
+                    full_url, allowed_hosts=ESEF_ALLOWED_HOSTS, resolver=resolver
+                )
+                await _throttle()
+                jresp = await client.get(safe_url, headers={"Accept": "application/json"})
+                if jresp.status_code == 429:
+                    break
+                jresp.raise_for_status()
+                raw_json = jresp.json()
+                compact_facts = extract_compact_esef_numeric_facts(raw_json)
+                compact_bytes = json.dumps(compact_facts, separators=(",", ":")).encode("utf-8")
+                sha = cas.put_bytes(compact_bytes)
+                store.put_artifact(
+                    source_sha256=sha,
+                    kind=ArtifactKind.FACTS_JSON,
+                    converter_id="esef-xbrl-json",
+                    converter_version="1.0.0",
+                    artifact_sha256=sha,
+                    byte_size=len(compact_bytes),
+                )
+                store.upsert_esef_json_cache(
+                    fxo_id,
+                    company.source_key,
+                    period_end=period_end,
+                    facts_sha256=sha,
+                    fact_count=len(compact_facts),
+                )
+
+            obs = parse_esef_xbrl_json(
+                compact_facts,
+                source_key=company.source_key,
+                fxo_id=fxo_id,
+                filed_date=filed,
+                fy_end_month=company.fy_end_month,
+                period_scheme=company.period_scheme,
+            )
+            written_total += store.upsert_financial_observations(obs)
+
+    return written_total

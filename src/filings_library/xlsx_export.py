@@ -1,0 +1,167 @@
+"""3-tab Excel (.xlsx) financial workbook exporter (`Statements`, `Checks`, `Lineage`)."""
+
+from __future__ import annotations
+
+import io
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
+
+_HEADER_FILL = PatternFill(start_color="1F2937", end_color="1F2937", fill_type="solid")
+_HEADER_FONT = Font(color="FFFFFF", bold=True)
+_SECTION_FILL = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
+_SECTION_FONT = Font(bold=True)
+_WARN_FILL = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+
+_SECTION_TITLES: dict[str, str] = {
+    "pnl": "Income Statement (P&L)",
+    "bs": "Balance Sheet",
+    "cf": "Cash Flow Statement",
+    "capital": "Capital & Asset Quality",
+    "kpi": "Key Performance Indicators (KPIs)",
+}
+
+
+def build_financials_xlsx(
+    company_name: str,
+    ticker: str,
+    statements_payload: Mapping[str, Any],
+) -> bytes:
+    """Render a 3-tab Excel workbook (`Statements`, `Checks`, `Lineage`) from a statements payload."""
+    wb = openpyxl.Workbook()
+
+    # Tab 1: Statements
+    ws_stmt = wb.active
+    assert ws_stmt is not None
+    ws_stmt.title = "Statements"
+    periods: list[str] = [str(p) for p in statements_payload.get("periods", [])]
+    period_meta: Mapping[str, Mapping[str, Any]] = statements_payload.get("period_meta") or {}
+    grouped: Mapping[str, Sequence[Mapping[str, Any]]] = statements_payload.get("statements") or {}
+    template = str(statements_payload.get("template") or "corporate")
+
+    ws_stmt.append([f"{company_name} ({ticker}) — Historical Financials ({template.title()})"])
+    ws_stmt["A1"].font = Font(size=13, bold=True)
+
+    header_row = ["Line Item", "Unit"]
+    for p in periods:
+        pe = str(period_meta.get(p, {}).get("period_end") or "")
+        header_row.append(f"{p}\n({pe})" if pe else p)
+    ws_stmt.append(header_row)
+    for col_idx in range(1, len(header_row) + 1):
+        cell = ws_stmt.cell(row=2, column=col_idx)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+        cell.alignment = Alignment(horizontal="center" if col_idx > 2 else "left", wrap_text=True)
+
+    # Lineage accumulator for Tab 3
+    lineage_rows: list[list[Any]] = []
+    section_order = (
+        ("pnl", "bs", "capital", "kpi") if template == "bank" else ("pnl", "bs", "cf", "kpi")
+    )
+    for sec_key in section_order:
+        sec_rows = grouped.get(sec_key)
+        if not sec_rows:
+            continue
+        ws_stmt.append([_SECTION_TITLES.get(sec_key, sec_key.upper())])
+        sec_r = ws_stmt.max_row
+        for c_i in range(1, len(header_row) + 1):
+            sc = ws_stmt.cell(row=sec_r, column=c_i)
+            sc.fill = _SECTION_FILL
+            sc.font = _SECTION_FONT
+        for row in sec_rows:
+            label = str(row.get("label") or row.get("key") or "")
+            unit = str(row.get("unit") or "")
+            vals: Mapping[str, Mapping[str, Any]] = row.get("values") or {}
+            out_row: list[Any] = [label, unit]
+            for p in periods:
+                cell_data = vals.get(p)
+                if cell_data is None:
+                    out_row.append(None)
+                else:
+                    out_row.append(cell_data.get("val"))
+                    lineage_rows.append(
+                        [
+                            sec_key,
+                            label,
+                            p,
+                            cell_data.get("end", ""),
+                            cell_data.get("val"),
+                            cell_data.get("unit", ""),
+                            cell_data.get("tier", ""),
+                            cell_data.get("source_method", ""),
+                            cell_data.get("basis", ""),
+                            cell_data.get("verification_status", ""),
+                            cell_data.get("document_id") or "",
+                            cell_data.get("locator", ""),
+                            cell_data.get("filed", ""),
+                        ]
+                    )
+            ws_stmt.append(out_row)
+            r_idx = ws_stmt.max_row
+            for c_i in range(3, len(header_row) + 1):
+                c = ws_stmt.cell(row=r_idx, column=c_i)
+                if isinstance(c.value, (int, float)):
+                    c.number_format = "#,##0.00" if abs(c.value) < 1000 else "#,##0"
+
+    ws_stmt.column_dimensions["A"].width = 36
+    ws_stmt.column_dimensions["B"].width = 14
+    for idx in range(3, len(header_row) + 1):
+        col_letter = openpyxl.utils.get_column_letter(idx)
+        ws_stmt.column_dimensions[col_letter].width = 18
+
+    # Tab 2: Checks
+    ws_chk = wb.create_sheet("Checks")
+    chk_headers = ["Check", "Period", "Status", "Expected", "Actual", "Diff %", "Message"]
+    ws_chk.append(chk_headers)
+    for col_idx in range(1, len(chk_headers) + 1):
+        cell = ws_chk.cell(row=1, column=col_idx)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+    checks: Sequence[Mapping[str, Any]] = statements_payload.get("checks") or []
+    for chk in checks:
+        ws_chk.append(
+            [
+                chk.get("check_id", ""),
+                chk.get("period", ""),
+                chk.get("status", ""),
+                chk.get("expected"),
+                chk.get("actual"),
+                chk.get("diff_pct"),
+                chk.get("message", ""),
+            ]
+        )
+        if chk.get("status") != "pass":
+            for c_i in range(1, len(chk_headers) + 1):
+                ws_chk.cell(row=ws_chk.max_row, column=c_i).fill = _WARN_FILL
+
+    # Tab 3: Lineage
+    ws_lin = wb.create_sheet("Lineage")
+    lin_headers = [
+        "Section",
+        "Line Item",
+        "Period",
+        "Period End",
+        "Value",
+        "Unit",
+        "Tier",
+        "Method",
+        "Basis",
+        "Verification",
+        "Document ID",
+        "Locator",
+        "Filed Date",
+    ]
+    ws_lin.append(lin_headers)
+    for col_idx in range(1, len(lin_headers) + 1):
+        cell = ws_lin.cell(row=1, column=col_idx)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+    for lr in lineage_rows:
+        ws_lin.append(lr)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()

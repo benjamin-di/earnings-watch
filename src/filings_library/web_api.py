@@ -596,21 +596,60 @@ def build_web_routes(
             return err or _json({"error": "unauthorized"}, 401)
         source_key = request.path_params["source_key"]
         raw_periodicity = (request.query_params.get("periodicity") or "annual").strip().lower()
-        periodicity: Literal["annual", "quarterly"] = (
-            "quarterly" if raw_periodicity == "quarterly" else "annual"
+        periodicity: Literal["combined", "annual", "quarterly"] = (
+            "combined"
+            if raw_periodicity == "combined"
+            else ("quarterly" if raw_periodicity == "quarterly" else "annual")
+        )
+        raw_template = (request.query_params.get("template") or "auto").strip().lower()
+        template: Literal["auto", "corporate", "bank"] = (
+            "bank"
+            if raw_template == "bank"
+            else ("corporate" if raw_template == "corporate" else "auto")
         )
         try:
             result = await service.statements(
                 subject,
                 source_key,
                 periodicity=periodicity,
-                max_periods=6,
+                template=template,
+                max_periods=10,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
         except HubUnavailableError as exc:
             return _json({"error": "hub_unavailable", "detail": str(exc)}, 503)
         return _json(result)
+
+    async def _api_company_financials_xlsx(request: Request) -> Response:
+        subject, _, err = _require_subject_api(request)
+        if err is not None or subject is None:
+            return err or _json({"error": "unauthorized"}, 401)
+        source_key = request.path_params["source_key"]
+        raw_periodicity = (request.query_params.get("periodicity") or "combined").strip().lower()
+        periodicity: Literal["combined", "annual", "quarterly"] = (
+            "annual"
+            if raw_periodicity == "annual"
+            else ("quarterly" if raw_periodicity == "quarterly" else "combined")
+        )
+        try:
+            filename, xlsx_bytes = await service.export_financials_xlsx(
+                subject,
+                source_key,
+                periodicity=periodicity,
+            )
+        except DocumentNotFoundError:
+            return _json({"error": "not_found"}, 404)
+        except HubUnavailableError as exc:
+            return _json({"error": "hub_unavailable", "detail": str(exc)}, 503)
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                **API_SECURITY_HEADERS,
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
+        )
 
     async def _api_document_raw(request: Request) -> Response:
         subject, _, err = _require_subject_api(request)
@@ -772,6 +811,11 @@ def build_web_routes(
         Route("/api/me", _guard(_api_me), methods=["GET"]),
         Route("/api/companies", _guard(_api_companies), methods=["GET"]),
         Route("/api/companies/{source_key}/facts", _guard(_api_company_facts), methods=["GET"]),
+        Route(
+            "/api/companies/{source_key}/financials.xlsx",
+            _guard(_api_company_financials_xlsx),
+            methods=["GET"],
+        ),
         Route("/api/documents", _guard(_api_documents), methods=["GET"]),
         Route("/api/documents/{document_id}", _guard(_api_document_detail), methods=["GET"]),
         Route(

@@ -1073,9 +1073,51 @@ async def sync_once(
                     )
                     store.upsert_document(doc_record)
                     store.replace_sections(doc_id, extracted.sections)
+                    if extracted.warnings:
+                        store.set_document_warnings(doc_id, extracted.warnings)
             except Exception as exc:
                 result.errors.append(f"persist {cand.external_id}: {exc}")
                 continue
+            # Tier 2 deterministic databook extraction (openpyxl with merged-header forward-fill)
+            if (
+                cand.form_family == FormFamily.DATABOOK
+                and "spreadsheetml" in (doc_record.source_mime or "").lower()
+            ):
+                try:
+                    from filings_library.databook_extract import (
+                        compute_databook_signature,
+                        extract_databook_observations,
+                        infer_default_databook_mapping,
+                    )
+
+                    sig = compute_databook_signature(raw_bytes)
+                    saved_map = store.get_financial_mapping(
+                        company.source_key, "databook_xlsx", signature=sig
+                    )
+                    if saved_map is not None:
+                        mapping = saved_map["mapping"]
+                    else:
+                        tmpl_kind, mapping = infer_default_databook_mapping(raw_bytes)
+                        if mapping.get("sheets"):
+                            store.upsert_financial_mapping(
+                                company.source_key,
+                                "databook_xlsx",
+                                signature=sig,
+                                template_kind=tmpl_kind,
+                                mapping=mapping,
+                            )
+                    if mapping.get("sheets"):
+                        db_obs = extract_databook_observations(
+                            raw_bytes,
+                            source_key=company.source_key,
+                            mapping=mapping,
+                            document_id=doc_id,
+                            filed_date=cand.filing_date,
+                            fy_end_month=company.fy_end_month,
+                        )
+                        store.upsert_financial_observations(db_obs)
+                except Exception as exc:
+                    result.errors.append(f"{company.source_key}/databook_extract: {exc}")
             result.documents_ingested += 1
             if cand.adapter == SourceAdapter.SEC_EDGAR:
                 sec_docs_ingested_for_company += 1
@@ -1210,11 +1252,37 @@ async def sync_once(
                         store.upsert_company_facts(
                             company.source_key, company.sec_cik, facts_sha256
                         )
+                        from filings_library.xbrl import extract_sec_observations
+
+                        sec_obs = extract_sec_observations(
+                            facts_json,
+                            source_key=company.source_key,
+                            fy_end_month=company.fy_end_month,
+                            period_scheme=company.period_scheme,
+                        )
+                        store.upsert_financial_observations(sec_obs)
                         result.facts_updated += 1
                     else:
                         result.documents_skipped_quota += 1
                 except Exception as exc:
                     result.errors.append(f"{company.source_key}/companyfacts: {exc}")
+
+        # Fetch ESEF OIM xBRL-JSON numeric facts for EU/UK LEI issuers (rate-limited, cached per fxo_id).
+        if esef is not None and company.lei:
+            try:
+                from filings_library.esef_facts import sync_esef_json_for_company
+
+                esef_written = await sync_esef_json_for_company(
+                    company,
+                    store,
+                    cas,
+                    transport=download_transport,
+                    resolver=url_resolver,
+                )
+                if esef_written > 0:
+                    result.facts_updated += 1
+            except Exception as exc:
+                result.errors.append(f"{company.source_key}/esef_json: {exc}")
 
     if cfg.enable_webcast_asr:
         _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)

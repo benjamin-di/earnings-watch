@@ -386,7 +386,7 @@
         "open_world_hint": false,
         "read_only_hint": true
       },
-      "description": "Return standardized annual or quarterly US-GAAP/IFRS financial statements from cached SEC XBRL companyfacts.",
+      "description": "Return standardized multi-tier financial statements, KPIs, and tie-out checks for one issuer.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -397,10 +397,11 @@
           },
           "periodicity": {
             "default": "annual",
-            "description": "Reporting cadence: annual or quarterly.",
+            "description": "Reporting cadence: annual, quarterly, or combined (FY + interims).",
             "enum": [
               "annual",
-              "quarterly"
+              "quarterly",
+              "combined"
             ],
             "type": "string"
           },

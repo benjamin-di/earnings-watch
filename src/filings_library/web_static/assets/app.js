@@ -823,7 +823,10 @@ function renderLatestFeedPane() {
 }
 
 export function normalizeFactsPeriodicity(raw) {
-  return String(raw || "").trim().toLowerCase() === "quarterly" ? "quarterly" : "annual";
+  const norm = String(raw || "").trim().toLowerCase();
+  if (norm === "quarterly") return "quarterly";
+  if (norm === "combined") return "combined";
+  return "annual";
 }
 
 export function companyFactsRequestUrl(sourceKey, periodicity = "annual") {
@@ -831,9 +834,17 @@ export function companyFactsRequestUrl(sourceKey, periodicity = "annual") {
   return `/api/companies/${encodeURIComponent(sourceKey)}/facts?periodicity=${encodeURIComponent(norm)}`;
 }
 
+const STATEMENT_SECTION_LABELS = {
+  pnl: "P&L",
+  bs: "Balance Sheet",
+  cf: "Cash Flow",
+  capital: "Capital & Asset Quality",
+  kpi: "KPIs",
+};
+
 function renderCompanyFinancialsPane() {
   if (state.companyFactsLoading) {
-    return `<div class="empty-state">Loading XBRL financials…</div>`;
+    return `<div class="empty-state">Loading financial statements…</div>`;
   }
   const periodicity = normalizeFactsPeriodicity(state.companyFactsPeriodicity);
   const f =
@@ -843,6 +854,7 @@ function renderCompanyFinancialsPane() {
       : null;
   const toggleHtml = `
     <div class="seg-group" role="group" aria-label="Financials periodicity">
+      <button type="button" class="btn btn-xs${periodicity === "combined" ? " btn-primary" : ""}" data-facts-periodicity="combined">FY + Q</button>
       <button type="button" class="btn btn-xs${periodicity === "annual" ? " btn-primary" : ""}" data-facts-periodicity="annual">Annual</button>
       <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-facts-periodicity="quarterly">Quarterly</button>
     </div>
@@ -851,21 +863,36 @@ function renderCompanyFinancialsPane() {
     return `<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const periods = f.periods || [];
+  const periodMeta = f.period_meta || {};
   const rows = f.rows || [];
-  const periodLabel = periodicity === "quarterly" ? "Quarterly" : "Annual";
+  const checks = f.checks || [];
+  const warnChecks = checks.filter((c) => c.status && c.status !== "pass");
+  const tmpl = f.template === "bank" ? "Bank" : "Corporate";
+  const periodLabel =
+    periodicity === "combined"
+      ? "FY + Interim"
+      : periodicity === "quarterly"
+        ? "Quarterly"
+        : "Annual";
+  const xlsxUrl = `/api/companies/${encodeURIComponent(state.selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
+  const warnBanner = warnChecks.length
+    ? `<div class="doc-sub" style="color:var(--warn, #d97706);margin-bottom:8px;">Check warning: ${esc(warnChecks.map((c) => c.message).join(" · "))}</div>`
+    : "";
   return `
     <div class="xbrl-inline-bar">
-      <div class="doc-sub">${periodLabel} US-GAAP / IFRS facts from SEC XBRL · Click any figure to open its source filing</div>
+      <div class="doc-sub">${periodLabel} ${tmpl} financials · Click any figure to open its source filing</div>
       <div class="toolbar-actions">
         ${toggleHtml}
         ${
           rows.length
-            ? `<button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
+            ? `<a class="btn btn-xs" href="${esc(xlsxUrl)}" download>Download .xlsx</a>
+               <button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
                <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>`
             : ""
         }
       </div>
     </div>
+    ${warnBanner}
     ${
       rows.length
         ? `
@@ -873,22 +900,36 @@ function renderCompanyFinancialsPane() {
       <div class="table-scroll">
         <table class="fin-table" id="company-xbrl-table">
           <thead>
-            <tr><th>Metric</th>${periods.map((p) => `<th>${esc(p)}</th>`).join("")}</tr>
+            <tr><th>Metric</th>${periods
+              .map((p) => {
+                const pe = periodMeta[p]?.period_end || "";
+                return `<th>${esc(p)}${pe ? `<div class="xbrl-sub">${esc(pe)}</div>` : ""}</th>`;
+              })
+              .join("")}</tr>
           </thead>
           <tbody>
             ${rows
               .map(
                 (r) => `
               <tr>
-                <td><strong>${esc(r.label)}</strong><div class="xbrl-sub">${esc(r.concept || "")}</div></td>
+                <td><strong>${esc(r.label)}</strong><div class="xbrl-sub">${esc(
+                  STATEMENT_SECTION_LABELS[r.section] || r.statement || ""
+                )}${r.concept ? ` · ${esc(r.concept)}` : ""}</div></td>
                 ${periods
                   .map((p) => {
                     const cell = r.values[p];
                     if (!cell) return `<td>—</td>`;
                     const txt = formatNumber(cell.val, cell.unit);
+                    const badge =
+                      cell.verification_status && cell.verification_status !== "verified"
+                        ? " !"
+                        : cell.basis === "derived"
+                          ? " ~"
+                          : "";
+                    const title = `${cell.source_method || "xbrl"} · ${cell.basis || "reported"} · ${cell.verification_status || "verified"}`;
                     return cell.document_id
-                      ? `<td><button type="button" class="xbrl-link" data-jump-doc="${esc(cell.document_id)}">${esc(txt)} ↗</button></td>`
-                      : `<td>${esc(txt)}</td>`;
+                      ? `<td><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}">${esc(txt + badge)} ↗</button></td>`
+                      : `<td title="${esc(title)}">${esc(txt + badge)}</td>`;
                   })
                   .join("")}
               </tr>
@@ -902,8 +943,8 @@ function renderCompanyFinancialsPane() {
     `
         : `<div class="empty-state">${
             periodicity === "quarterly"
-              ? "No standardized quarterly facts found for this issuer (quarterly XBRL requires Form 10-Q)."
-              : "No standardized annual facts found for this issuer."
+              ? "No standardized quarterly facts found for this issuer yet."
+              : "No standardized annual facts found for this issuer yet."
           }</div>`
     }
   `;

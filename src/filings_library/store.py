@@ -212,6 +212,57 @@ CREATE TABLE IF NOT EXISTS sec_index_cache (
     fetched_at TEXT NOT NULL,
     PRIMARY KEY(cik, accession_number)
 );
+
+CREATE TABLE IF NOT EXISTS financial_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key TEXT NOT NULL REFERENCES companies(source_key) ON DELETE CASCADE,
+    statement TEXT NOT NULL,
+    metric_key TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    fiscal_year INTEGER NOT NULL,
+    fiscal_period TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    duration TEXT NOT NULL,
+    basis TEXT NOT NULL DEFAULT 'reported',
+    value REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT '',
+    scale INTEGER NOT NULL DEFAULT 1,
+    decimals INTEGER,
+    document_id TEXT NOT NULL DEFAULT '',
+    locator TEXT NOT NULL DEFAULT '',
+    tier INTEGER NOT NULL DEFAULT 1,
+    source_method TEXT NOT NULL DEFAULT 'sec_xbrl',
+    concept TEXT NOT NULL DEFAULT '',
+    verification_status TEXT NOT NULL DEFAULT 'verified',
+    filed_date TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(source_key, statement, metric_key, fiscal_year, fiscal_period, duration, basis, source_method, document_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fin_obs_company_period
+    ON financial_observations(source_key, fiscal_year DESC, fiscal_period);
+
+CREATE INDEX IF NOT EXISTS idx_fin_obs_doc
+    ON financial_observations(document_id);
+
+CREATE TABLE IF NOT EXISTS financial_mappings (
+    source_key TEXT NOT NULL REFERENCES companies(source_key) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL,
+    signature TEXT NOT NULL DEFAULT '',
+    template_kind TEXT NOT NULL DEFAULT 'corporate',
+    mapping_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(source_key, source_kind, signature)
+);
+
+CREATE TABLE IF NOT EXISTS esef_json_cache (
+    fxo_id TEXT PRIMARY KEY,
+    source_key TEXT NOT NULL REFERENCES companies(source_key) ON DELETE CASCADE,
+    period_end TEXT,
+    facts_sha256 TEXT NOT NULL,
+    fact_count INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL
+);
 """
 
 
@@ -315,6 +366,16 @@ class FilingsStore:
         from filings_library.adapters.sec_edgar import classify_6k_family
 
         with self._tx():
+            # 0. Additive column for extractor warnings (preserves SCHEMA_VERSION == 1).
+            doc_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(documents)").fetchall()
+            }
+            if "extractor_warnings" not in doc_cols:
+                self._conn.execute(
+                    "ALTER TABLE documents ADD COLUMN extractor_warnings TEXT NOT NULL DEFAULT '[]'"
+                )
+
             # 1. Purge leftover retired `issuer_ir` rows (documents, sections, FTS)
             #    and pending `ir_gap_backfill` jobs without touching CAS or other adapters.
             self._conn.execute(
@@ -1733,3 +1794,219 @@ class FilingsStore:
         if not status.allowed:
             raise QuotaExceededError(status.reason or "Storage quota exceeded")
         return status
+
+    # ------------------------------------------------------------------
+    # Multi-tier financial observations, mappings, ESEF cache & warnings
+    # ------------------------------------------------------------------
+    def upsert_financial_observations(self, observations: Sequence[dict[str, Any]]) -> int:
+        """Idempotently upsert canonical financial observations; returns count written."""
+        if not observations:
+            return 0
+        now = utc_now_iso()
+        rows: list[tuple[Any, ...]] = []
+        for obs in observations:
+            rows.append(
+                (
+                    str(obs["source_key"]),
+                    str(obs["statement"]),
+                    str(obs["metric_key"]),
+                    str(obs.get("label") or ""),
+                    int(obs["fiscal_year"]),
+                    str(obs["fiscal_period"]).upper(),
+                    str(obs["period_end"]),
+                    str(obs["duration"]),
+                    str(obs.get("basis") or "reported"),
+                    float(obs["value"]),
+                    str(obs.get("currency") or ""),
+                    int(obs.get("scale") or 1),
+                    int(obs["decimals"]) if obs.get("decimals") is not None else None,
+                    str(obs.get("document_id") or ""),
+                    str(obs.get("locator") or ""),
+                    int(obs.get("tier") or 1),
+                    str(obs.get("source_method") or "sec_xbrl"),
+                    str(obs.get("concept") or ""),
+                    str(obs.get("verification_status") or "verified"),
+                    str(obs.get("filed_date") or ""),
+                    now,
+                )
+            )
+        with self._tx():
+            self._conn.executemany(
+                """
+                INSERT INTO financial_observations (
+                    source_key, statement, metric_key, label, fiscal_year, fiscal_period,
+                    period_end, duration, basis, value, currency, scale, decimals,
+                    document_id, locator, tier, source_method, concept,
+                    verification_status, filed_date, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(
+                    source_key, statement, metric_key, fiscal_year, fiscal_period,
+                    duration, basis, source_method, document_id
+                ) DO UPDATE SET
+                    label = excluded.label,
+                    period_end = excluded.period_end,
+                    value = excluded.value,
+                    currency = excluded.currency,
+                    scale = excluded.scale,
+                    decimals = excluded.decimals,
+                    locator = excluded.locator,
+                    tier = excluded.tier,
+                    concept = excluded.concept,
+                    verification_status = excluded.verification_status,
+                    filed_date = excluded.filed_date,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def list_financial_observations(
+        self,
+        source_key: str,
+        *,
+        statements: Sequence[str] | None = None,
+        basis: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return stored financial observations for `source_key`."""
+        clauses = ["source_key = ?"]
+        params: list[Any] = [source_key]
+        if statements:
+            placeholders = ", ".join("?" for _ in statements)
+            clauses.append(f"statement IN ({placeholders})")
+            params.extend(str(s) for s in statements)
+        if basis:
+            clauses.append("basis = ?")
+            params.append(basis)
+        sql = (
+            "SELECT * FROM financial_observations "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY fiscal_year DESC, fiscal_period DESC, tier ASC, id DESC"
+        )
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def has_financial_observations(self, source_key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM financial_observations WHERE source_key = ? LIMIT 1",
+            (source_key,),
+        ).fetchone()
+        return row is not None
+
+    def upsert_financial_mapping(
+        self,
+        source_key: str,
+        source_kind: str,
+        *,
+        signature: str = "",
+        template_kind: str = "corporate",
+        mapping: dict[str, Any],
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx():
+            self._conn.execute(
+                """
+                INSERT INTO financial_mappings (
+                    source_key, source_kind, signature, template_kind, mapping_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_key, source_kind, signature) DO UPDATE SET
+                    template_kind = excluded.template_kind,
+                    mapping_json = excluded.mapping_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    source_key,
+                    source_kind,
+                    signature,
+                    template_kind,
+                    json.dumps(mapping, sort_keys=True),
+                    now,
+                ),
+            )
+
+    def get_financial_mapping(
+        self,
+        source_key: str,
+        source_kind: str,
+        *,
+        signature: str | None = None,
+    ) -> dict[str, Any] | None:
+        if signature is not None:
+            row = self._conn.execute(
+                """
+                SELECT * FROM financial_mappings
+                WHERE source_key = ? AND source_kind = ? AND signature = ?
+                """,
+                (source_key, source_kind, signature),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                """
+                SELECT * FROM financial_mappings
+                WHERE source_key = ? AND source_kind = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (source_key, source_kind),
+            ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["mapping"] = json.loads(str(out.get("mapping_json") or "{}"))
+        return out
+
+    def upsert_esef_json_cache(
+        self,
+        fxo_id: str,
+        source_key: str,
+        *,
+        period_end: str | None,
+        facts_sha256: str,
+        fact_count: int,
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx():
+            self._conn.execute(
+                """
+                INSERT INTO esef_json_cache (
+                    fxo_id, source_key, period_end, facts_sha256, fact_count, fetched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fxo_id) DO UPDATE SET
+                    source_key = excluded.source_key,
+                    period_end = excluded.period_end,
+                    facts_sha256 = excluded.facts_sha256,
+                    fact_count = excluded.fact_count,
+                    fetched_at = excluded.fetched_at
+                """,
+                (fxo_id, source_key, period_end, facts_sha256, int(fact_count), now),
+            )
+
+    def get_esef_json_cache(self, fxo_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM esef_json_cache WHERE fxo_id = ?",
+            (fxo_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def set_document_warnings(self, document_id: str, warnings: Sequence[str]) -> None:
+        """Persist extractor warnings on a document so truncations are never silent."""
+        payload = json.dumps([str(w) for w in warnings if str(w).strip()])
+        with self._tx():
+            self._conn.execute(
+                "UPDATE documents SET extractor_warnings = ? WHERE document_id = ?",
+                (payload, document_id),
+            )
+
+    def get_document_warnings(self, document_id: str) -> list[str]:
+        row = self._conn.execute(
+            "SELECT extractor_warnings FROM documents WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            return []
+        try:
+            parsed = json.loads(str(row["extractor_warnings"] or "[]"))
+            return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            return []

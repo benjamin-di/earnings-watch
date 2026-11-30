@@ -59,7 +59,7 @@ FormFamilyLiteral = Literal[
     "webcast",
     "other",
 ]
-PeriodicityLiteral = Literal["annual", "quarterly"]
+PeriodicityLiteral = Literal["annual", "quarterly", "combined"]
 StatusDetailLiteral = Literal["summary", "full"]
 DiffFormatLiteral = Literal["hunks", "markdown"]
 
@@ -496,17 +496,20 @@ def create_mcp_server(
         ],
         periodicity: Annotated[
             PeriodicityLiteral,
-            Field(description="Reporting cadence: annual or quarterly."),
+            Field(description="Reporting cadence: annual, quarterly, or combined (FY + interims)."),
         ] = "annual",
         max_periods: Annotated[
             int,
             Field(description="Maximum fiscal periods to return (1-20, default 8)."),
         ] = 8,
     ) -> dict[str, Any]:
-        """Return standardized annual or quarterly US-GAAP/IFRS financial statements from cached SEC XBRL companyfacts."""
+        """Return standardized multi-tier financial statements, KPIs, and tie-out checks for one issuer."""
         person = _require_subject()
-        norm_periodicity: Literal["annual", "quarterly"] = (
-            "quarterly" if str(periodicity).strip().lower() == "quarterly" else "annual"
+        raw_p = str(periodicity).strip().lower()
+        norm_periodicity: Literal["annual", "quarterly", "combined"] = (
+            "combined"
+            if raw_p == "combined"
+            else ("quarterly" if raw_p == "quarterly" else "annual")
         )
         return await _call_service(
             service.statements(
