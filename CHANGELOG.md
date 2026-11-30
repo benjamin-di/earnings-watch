@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.30.0] - 2026-11-30
+
+### Added
+- `filings_library`: add SEC XBRL linkbase (`FilingSummary.xml`, `_pre.xml`, `_cal.xml`, `_lab.xml`) + streaming `_htm.xml` As-Reported primary statement extractor (`sec_statements.py`), additive `filing_statement_trees` table, incremental worker sync, and `filings-library backfill-statements` CLI.
+- `filings_library`: add multi-period As-Reported statement stitcher with `_cal.xml` subtotal tie-out checks, quarterly Cash Flow YTD vs. standalone modes, `% of Revenue` and `YoY %` ratios, `/api/companies/{source_key}/as-reported` (+ `.xlsx` multi-tab export), and Financials UI sub-tabs (`Income Statement | Balance Sheet | Cash Flow | Standardized`).
+
+### Upgrade
+- Action required: none (run `filings-library backfill-statements` to populate historical SEC statement trees immediately; worker also syncs incrementally).
+- Rollback: compatible with 0.29.2 (additive `CREATE TABLE IF NOT EXISTS filing_statement_trees` only).
+
 ## [0.29.2] - 2026-11-30
 
 ### Fixed

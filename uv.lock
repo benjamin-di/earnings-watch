@@ -648,7 +648,7 @@ wheels = [
 
 [[package]]
 name = "earnings-watch"
-version = "0.29.2"
+version = "0.30.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
