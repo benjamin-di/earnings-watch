@@ -969,8 +969,9 @@ export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) 
               ? ` <span class="fin-tieout-warn" title="Calculation subtotal mismatch">⚠</span>`
               : "";
           const title = `${r.concept || ""} · ${cell.duration || ""} · ${cell.end || ""}`;
+          const locAttr = cell.locator ? ` data-jump-locator="${esc(cell.locator)}"` : "";
           return cell.document_id
-            ? `<td class="${numCls}"><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}">${esc(txt)} ↗</button>${tieMark}</td>`
+            ? `<td class="${numCls}"><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${locAttr}>${esc(txt)} ↗</button>${tieMark}</td>`
             : `<td class="${numCls}" title="${esc(title)}">${esc(txt)}${tieMark}</td>`;
         })
         .join("");

@@ -969,6 +969,41 @@ async def sync_once(
                 result.errors.append(f"download {cand.source_url}: {exc}")
                 continue
 
+            # ASX displayAnnouncement.do serves an HTML terms gate containing a hidden `pdfURL`.
+            if (
+                cand.adapter == SourceAdapter.ASX
+                and cand.source_mime == "application/pdf"
+                and not raw_bytes.lstrip().startswith(b"%PDF")
+            ):
+                from filings_library.adapters.asx import (
+                    is_asx_terms_gate_html,
+                    resolve_asx_pdf_url,
+                )
+
+                html_text = raw_bytes.decode("utf-8", errors="replace")
+                resolved_pdf = resolve_asx_pdf_url(html_text, resolver=url_resolver)
+                if resolved_pdf:
+                    try:
+                        raw_bytes, fetched_mime = await _download_bytes(
+                            resolved_pdf,
+                            sec_user_agent=sec_ua,
+                            transport=download_transport,
+                            timeout=cfg.download_timeout,
+                            max_bytes=cfg.max_download_bytes,
+                            allowed_hosts=_ADAPTER_ALLOWED_HOSTS.get(cand.adapter),
+                            resolver=url_resolver,
+                        )
+                    except Exception as exc:
+                        result.errors.append(f"download resolved ASX pdf {resolved_pdf}: {exc}")
+                        continue
+                if not raw_bytes.lstrip().startswith(b"%PDF") and is_asx_terms_gate_html(
+                    raw_bytes.decode("utf-8", errors="replace")
+                ):
+                    result.errors.append(
+                        f"skipped ASX terms-gate HTML ({fetched_mime}) for {cand.source_url}"
+                    )
+                    continue
+
             raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             if store.has_document_by_sha256(company.source_key, raw_sha256):
                 result.documents_skipped_existing += 1
@@ -1347,6 +1382,25 @@ async def sync_once(
                 )
             except Exception as exc:
                 result.errors.append(f"{company.source_key}/esef_statements: {exc}")
+
+        # Deterministic databook Balance Sheet tree (newest edition)
+        try:
+            from filings_library.databook_statements import (
+                sync_databook_statement_trees_for_company,
+            )
+
+            sync_databook_statement_trees_for_company(company, store, cas)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/databook_statements: {exc}")
+
+        # Deterministic PDF primary statement trees for non-SEC issuers without XBRL trees
+        if not company.sec_cik:
+            try:
+                from filings_library.pdf_statements import sync_pdf_statement_trees_for_company
+
+                sync_pdf_statement_trees_for_company(company, store, cas, max_filings=6)
+            except Exception as exc:
+                result.errors.append(f"{company.source_key}/pdf_statements: {exc}")
 
     if cfg.enable_webcast_asr:
         _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)

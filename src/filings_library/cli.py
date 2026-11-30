@@ -277,7 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
     # backfill-statements
     p_stmts = sub.add_parser(
         "backfill-statements",
-        help="Fetch and cache SEC XBRL linkbase As-Reported statement trees for ingested 10-K/10-Q/20-F filings",
+        help="Build and cache As-Reported statement trees (SEC XBRL, ESEF, PDF layout, Excel databooks)",
     )
     _add_common_data_args(p_stmts)
     p_stmts.add_argument(
@@ -289,7 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-filings-per-company",
         type=int,
         default=12,
-        help="Maximum SEC filings to parse per company (default: 12)",
+        help="Maximum filings to parse per company (default: 12)",
     )
     p_stmts.add_argument(
         "--sec-user-agent",
@@ -297,6 +297,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="SEC EDGAR User-Agent with contact email (env: FILINGS_SEC_USER_AGENT)",
     )
     p_stmts.add_argument("--json", action="store_true", dest="as_json")
+
+    # repair-asx-html
+    p_asx = sub.add_parser(
+        "repair-asx-html",
+        help="Guarded repair removing only ASX text/html terms-gate documents so sync re-fetches real PDFs",
+    )
+    _add_common_data_args(p_asx)
+    p_asx.add_argument(
+        "--source-key",
+        default=None,
+        help="Optional source_key to restrict repair to one company",
+    )
+    p_asx.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report matched ASX gate-page documents without deleting",
+    )
+    p_asx.add_argument("--json", action="store_true", dest="as_json")
 
     # backup
     p_backup = sub.add_parser("backup", help="Create a verified SQLite online backup")
@@ -592,18 +610,20 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
 
 
 def _cmd_backfill_statements(args: argparse.Namespace) -> int:
+    from filings_library.databook_extract import (
+        compute_databook_signature,
+        extract_databook_observations,
+        infer_default_databook_mapping,
+    )
+    from filings_library.databook_statements import sync_databook_statement_trees_for_company
     from filings_library.esef_statements import sync_esef_statement_trees_for_company
+    from filings_library.pdf_statements import sync_pdf_statement_trees_for_company
     from filings_library.sec_statements import sync_sec_statement_trees_for_company
 
     store, cas = _open_store_and_cas(args.data_dir)
     try:
         sk_rows = store.conn.execute(
-            """
-            SELECT source_key
-            FROM companies
-            WHERE sec_cik IS NOT NULL OR (lei IS NOT NULL AND lei != '')
-            ORDER BY source_key ASC
-            """
+            "SELECT source_key FROM companies ORDER BY source_key ASC"
         ).fetchall()
         companies = []
         for r in sk_rows:
@@ -641,6 +661,72 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         )
                     except Exception as exc:
                         errors.append(f"{comp.source_key}/esef: {exc}")
+
+                # Backfill databook Balance Sheet tree + standardized Group observations
+                try:
+                    n_comp += sync_databook_statement_trees_for_company(comp, store, cas)
+                    db_docs = store.conn.execute(
+                        """
+                        SELECT document_id, filing_date, source_sha256
+                        FROM documents
+                        WHERE source_key = ?
+                          AND (form_family = 'databook' OR LOWER(source_mime) LIKE '%spreadsheetml%')
+                        ORDER BY filing_date DESC, created_at DESC
+                        LIMIT 1
+                        """,
+                        (comp.source_key,),
+                    ).fetchall()
+                    for db_doc in db_docs:
+                        sha = str(db_doc["source_sha256"] or "")
+                        if sha and cas.has(sha):
+                            raw_xlsx = cas.get_bytes(sha)
+                            sig = compute_databook_signature(raw_xlsx)
+                            tmpl, mapping = infer_default_databook_mapping(raw_xlsx)
+                            if mapping.get("sheets"):
+                                store.upsert_financial_mapping(
+                                    comp.source_key,
+                                    "databook_xlsx",
+                                    signature=sig,
+                                    template_kind=tmpl,
+                                    mapping=mapping,
+                                )
+                                obs = extract_databook_observations(
+                                    raw_xlsx,
+                                    source_key=comp.source_key,
+                                    mapping=mapping,
+                                    document_id=str(db_doc["document_id"]),
+                                    filed_date=str(db_doc["filing_date"] or ""),
+                                    fy_end_month=comp.fy_end_month,
+                                )
+                                if obs:
+                                    store.upsert_financial_observations(obs)
+                except Exception as exc:
+                    errors.append(f"{comp.source_key}/databook: {exc}")
+
+                # Deterministic PDF statements for issuers without SEC/ESEF XBRL trees
+                existing_trees = store.list_filing_statement_trees(comp.source_key, limit=1)
+                has_xbrl = False
+                if existing_trees:
+                    ex_sha = str(existing_trees[0].get("tree_sha256") or "")
+                    if ex_sha and cas.has(ex_sha):
+                        try:
+                            ex_method = json.loads(cas.get_bytes(ex_sha).decode("utf-8")).get(
+                                "source_method"
+                            )
+                            has_xbrl = ex_method in {"sec_xbrl", "esef_xbrl"} or ex_method is None
+                        except Exception:
+                            pass
+                if not has_xbrl and not comp.sec_cik:
+                    try:
+                        n_comp += sync_pdf_statement_trees_for_company(
+                            comp,
+                            store,
+                            cas,
+                            max_filings=args.max_filings_per_company,
+                        )
+                    except Exception as exc:
+                        errors.append(f"{comp.source_key}/pdf: {exc}")
+
                 per_company[comp.source_key] = n_comp
                 total_written += n_comp
             return {
@@ -657,6 +743,26 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
             text_formatter=lambda d: (
                 f"Scanned {d['companies_scanned']} company(ies): "
                 f"trees_written={d['trees_written']}, errors={len(d['errors'])}"
+            ),
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def _cmd_repair_asx_html(args: argparse.Namespace) -> int:
+    store, _cas = _open_store_and_cas(args.data_dir)
+    try:
+        payload = store.repair_asx_gate_documents(
+            source_key=args.source_key,
+            dry_run=bool(args.dry_run),
+        )
+        _print_output(
+            payload,
+            as_json=args.as_json,
+            text_formatter=lambda d: (
+                f"Matched {d['matched']} ASX gate-page HTML doc(s), deleted={d['deleted']}"
+                + (" [dry-run]" if d["dry_run"] else "")
             ),
         )
         return 0
@@ -807,6 +913,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "rebuild-fts": _cmd_rebuild_fts,
         "backfill-capital-returns": _cmd_backfill_capital_returns,
         "backfill-statements": _cmd_backfill_statements,
+        "repair-asx-html": _cmd_repair_asx_html,
         "backup": _cmd_backup,
         "serve": _cmd_serve,
         "extractor": _cmd_extractor,

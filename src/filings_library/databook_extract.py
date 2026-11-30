@@ -49,6 +49,7 @@ _QUARTER_WORD_MAP: dict[str, str] = {
 # Built-in default row-label map for common corporate & European bank databooks.
 DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     "net interest income": ("net_interest_income", "Net Interest Income", "pnl", False),
+    "o/w net interest income": ("net_interest_income", "Net Interest Income", "pnl", False),
     "net fee and commission income": (
         "net_fee_income",
         "Net Fee & Commission Income",
@@ -56,6 +57,7 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
         False,
     ),
     "net fees and commissions": ("net_fee_income", "Net Fee & Commission Income", "pnl", False),
+    "o/w net commission income": ("net_fee_income", "Net Fee & Commission Income", "pnl", False),
     "operating income": ("operating_income", "Total Operating Income", "pnl", False),
     "total operating income": ("operating_income", "Total Operating Income", "pnl", False),
     "total revenues": ("revenue", "Revenue", "pnl", False),
@@ -64,25 +66,54 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     "operating expenses": ("operating_expenses", "Operating Expenses", "pnl", False),
     "operating margin": ("pre_provision_profit", "Pre-Provision Profit", "pnl", False),
     "pre-provision profit": ("pre_provision_profit", "Pre-Provision Profit", "pnl", False),
+    "operating result": ("operating_income", "Operating Result", "pnl", False),
     "net adjustments to loans": ("loan_loss_provisions", "Loan Loss Provisions", "pnl", False),
     "loan loss provisions": ("loan_loss_provisions", "Loan Loss Provisions", "pnl", False),
+    "risk result": ("loan_loss_provisions", "Risk Result / Provisions", "pnl", False),
     "net income": ("net_income", "Net Income", "pnl", False),
     "net profit": ("net_income", "Net Profit", "pnl", False),
+    "consolidated result attributable to commerzbank shareholders": (
+        "net_income",
+        "Net Income (Attributable)",
+        "pnl",
+        False,
+    ),
     "gross income": ("pretax_income", "Pre-Tax Income", "pnl", False),
     "profit before tax": ("pretax_income", "Pre-Tax Profit", "pnl", False),
+    "profit before taxes": ("pretax_income", "Pre-Tax Profit", "pnl", False),
     "total assets": ("total_assets", "Total Assets", "bs", False),
+    "total assets / liabilities": ("total_assets", "Total Assets", "bs", False),
     "total liabilities": ("total_liabilities", "Total Liabilities", "bs", False),
     "shareholders' equity": ("stockholders_equity", "Total Equity", "bs", False),
     "total equity": ("stockholders_equity", "Total Equity", "bs", False),
     "loans to customers": ("loans_and_advances", "Loans & Advances to Customers", "bs", False),
+    "loans and advances (amortised cost)": (
+        "loans_and_advances",
+        "Loans & Advances (Amortised Cost)",
+        "bs",
+        False,
+    ),
     "customer deposits": ("customer_deposits", "Customer Deposits", "bs", False),
+    "deposits (amortised cost)": ("customer_deposits", "Deposits (Amortised Cost)", "bs", False),
     "cet1 ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
     "common equity tier 1 ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "cet1 ratio (fully loaded)": ("cet1_ratio", "CET1 Ratio", "capital", True),
     "cost/income ratio": ("cost_to_income", "Cost / Income Ratio", "capital", True),
     "cost / income": ("cost_to_income", "Cost / Income Ratio", "capital", True),
+    "cost/income ratio (excl. compulsory contributions)": (
+        "cost_to_income",
+        "Cost / Income Ratio",
+        "capital",
+        True,
+    ),
     "rote": ("rote", "Return on Tangible Equity (RoTE)", "capital", True),
+    "net rote": ("rote", "Return on Tangible Equity (RoTE)", "capital", True),
     "risk-weighted assets": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
 }
+
+_CONSOLIDATED_SHEET_NAMES = frozenset(
+    {"group", "consolidated", "group p&l", "income statement", "p&l", "total group"}
+)
 
 
 def _slugify(name: str) -> str:
@@ -284,12 +315,24 @@ def compute_databook_signature(xlsx_bytes: bytes) -> str:
 
 
 def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, Any]]:
-    """Build a declarative mapping dict for sheets matching known corporate/bank row aliases."""
+    """Build a declarative mapping dict for sheets matching known corporate/bank row aliases.
+
+    When a workbook contains a dedicated consolidated sheet (e.g. `Group`), divisional/segment
+    sheets (`CC`, `PSBC`, `mBank`, etc.) are excluded so segment revenues never collide with
+    group-level standardized metrics.
+    """
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
     sheets_map: dict[str, dict[str, Any]] = {}
     bank_hits = 0
     try:
+        has_consolidated = any(
+            _norm_label(name) in _CONSOLIDATED_SHEET_NAMES for name in wb.sheetnames
+        )
         for name in wb.sheetnames:
+            norm_name = _norm_label(name)
+            is_bs_sheet = "balance" in norm_name
+            if has_consolidated and not is_bs_sheet and norm_name not in _CONSOLIDATED_SHEET_NAMES:
+                continue
             ws = wb[name]
             row_map: dict[str, dict[str, Any]] = {}
             for idx, row in enumerate(ws.iter_rows(values_only=True)):
@@ -311,7 +354,7 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
                         bank_hits += 1
             if row_map:
                 sheets_map[name] = {
-                    "is_balance_sheet": "balance" in name.lower(),
+                    "is_balance_sheet": is_bs_sheet,
                     "rows": row_map,
                 }
     finally:

@@ -35,6 +35,49 @@ _ASX_LINK_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ASX_PDF_URL_INPUT_RE = re.compile(
+    r'<input\b[^>]*\bname=["\']pdfURL["\'][^>]*\bvalue=["\']([^"\']+)["\']'
+    r'|<input\b[^>]*\bvalue=["\']([^"\']+)["\'][^>]*\bname=["\']pdfURL["\']',
+    re.IGNORECASE,
+)
+
+
+def is_asx_terms_gate_html(text: str) -> bool:
+    """Return True if `text` is the ASX `displayAnnouncement.do` General Conditions gate page."""
+    lower = (text or "").lower()
+    if not lower:
+        return False
+    return "general conditions" in lower and (
+        "access to this site" in lower or "commercial purpose" in lower or "pdfurl" in lower
+    )
+
+
+def resolve_asx_pdf_url(
+    html_body: str,
+    *,
+    base_url: str = ASX_WEB_BASE,
+    resolver: HostResolver | None = None,
+) -> str | None:
+    """Extract and SSRF-validate the hidden `pdfURL` target from an ASX announcement gate page."""
+    if not html_body:
+        return None
+    m = _ASX_PDF_URL_INPUT_RE.search(html_body)
+    if not m:
+        return None
+    raw = html.unescape((m.group(1) or m.group(2) or "").strip())
+    if not raw:
+        return None
+    if raw.startswith("/"):
+        raw = urljoin(base_url, raw)
+    try:
+        return validate_public_https_url(
+            raw,
+            allowed_hosts=ASX_ALLOWED_HOSTS,
+            resolver=resolver,
+        )
+    except UnsafeUrlError:
+        return None
+
 
 _REJECTED_ASX_SUBSTRINGS = (
     "appendix 3y",
@@ -200,12 +243,29 @@ class AsxAdapter:
             transport=self._transport,
             timeout=self._timeout,
         ) as client:
-            candidates = await self._discover_markit(client, company, code, cutoff=cutoff)
-            if candidates:
-                return candidates
-            return await self._discover_html_fallback(
+            markit = await self._discover_markit(client, company, code, cutoff=cutoff) or []
+            html_cands = await self._discover_html_fallback(
                 client, company, code, ref_date=ref_date, cutoff=cutoff
             )
+            if not markit:
+                return html_cands
+            # Merge MarkitDigital (direct CDN PDFs) with HTML history fallback so a short
+            # MarkitDigital window never hides historical Annual/Half-Year reports.
+            merged: list[FilingCandidate] = list(markit)
+            seen_keys = {
+                (c.filing_date, re.sub(r"\s+", " ", c.title.strip().lower())[:48]) for c in markit
+            }
+            seen_ids = {c.external_id for c in markit}
+            for cand in html_cands:
+                # Strip trailing " 172 pages 25.2MB" size suffix from HTML titles when deduping
+                clean_title = re.sub(r"\s+\d+\s+pages?\b.*$", "", cand.title, flags=re.I)
+                key = (cand.filing_date, re.sub(r"\s+", " ", clean_title.strip().lower())[:48])
+                if cand.external_id in seen_ids or key in seen_keys:
+                    continue
+                seen_ids.add(cand.external_id)
+                seen_keys.add(key)
+                merged.append(cand)
+            return merged
 
     async def _discover_markit(
         self,

@@ -17,11 +17,56 @@ from filings_library.financials import sanitize_filed_date
 from filings_library.periods import iso_date_to_fiscal_period
 
 StatementKind = Literal["pnl", "bs", "cf"]
-Periodicity = Literal["annual", "quarterly"]
+Periodicity = Literal["annual", "quarterly", "interim"]
 CashFlowMode = Literal["ytd", "standalone"]
 
-_ANNUAL_FORMS = frozenset({"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A", "ESEF"})
-_QUARTERLY_FORMS = frozenset({"10-Q", "10-Q/A"})
+_ANNUAL_FORMS = frozenset(
+    {
+        "10-K",
+        "10-K/A",
+        "20-F",
+        "20-F/A",
+        "40-F",
+        "40-F/A",
+        "ESEF",
+        "ANNUAL REPORT",
+        "APPENDIX 4E",
+        "ANNUAL RESULTS",
+    }
+)
+_QUARTERLY_FORMS = frozenset({"10-Q", "10-Q/A", "QUARTERLY REPORT"})
+_INTERIM_FORMS = frozenset({"INTERIM REPORT", "HALF-YEAR REPORT", "APPENDIX 4D", "INTERIM RESULTS"})
+
+
+def _classify_tree_family(tree: Mapping[str, Any]) -> str:
+    """Resolve canonical form family (`annual_report`, `interim_report`, `quarterly_report`, `results_release`, `databook`)."""
+    ff = str(tree.get("form_family") or "").strip().lower()
+    if ff in {"annual_report", "interim_report", "quarterly_report", "results_release", "databook"}:
+        return ff
+    ft = str(tree.get("form_type") or "").strip().upper()
+    if ft in _ANNUAL_FORMS or "ANNUAL" in ft or "4E" in ft:
+        return "annual_report"
+    if ft in _QUARTERLY_FORMS or "QUARTER" in ft or "10-Q" in ft:
+        return "quarterly_report"
+    if ft in _INTERIM_FORMS or "INTERIM" in ft or "HALF" in ft or "4D" in ft:
+        return "interim_report"
+    if "DATABOOK" in ft or "XLSX" in ft:
+        return "databook"
+    if "RESULTS" in ft:
+        return "results_release"
+    return "other"
+
+
+def _form_family_priority(family: str) -> int:
+    """Higher wins when two filings cover the same (row, period) on the same or nearby date."""
+    return {
+        "annual_report": 4,
+        "interim_report": 3,
+        "quarterly_report": 3,
+        "databook": 2,
+        "results_release": 1,
+    }.get(family, 0)
+
 
 _CURRENCY_SYMBOL = {
     "USD": "$",
@@ -86,6 +131,7 @@ def _value_period_label(
     periodicity: Periodicity,
     cf_mode: CashFlowMode,
     form_type: str,
+    form_family: str = "",
     end: str,
     duration: str,
     fy_end_month: int,
@@ -95,12 +141,15 @@ def _value_period_label(
     if not end or len(end) < 10:
         return None
 
-    is_annual_form = form_type in _ANNUAL_FORMS
-    is_quarterly_form = form_type in _QUARTERLY_FORMS
+    fam = form_family or _classify_tree_family({"form_type": form_type})
+    is_annual_form = fam == "annual_report" or form_type in _ANNUAL_FORMS
+    is_results_release = fam == "results_release"
+    is_databook = fam == "databook"
+    is_sec_10q = form_type in {"10-Q", "10-Q/A"}
 
     if periodicity == "annual":
         if statement in ("pnl", "cf"):
-            if duration != "12M" or not is_annual_form:
+            if duration != "12M" or not (is_annual_form or is_results_release or is_databook):
                 return None
             canonical = iso_date_to_fiscal_period(
                 end,
@@ -112,9 +161,24 @@ def _value_period_label(
             if parsed is None:
                 return None
             return f"FY{parsed[0]}", "12M"
-        # Balance sheet annual: instant from annual report (or FY end)
-        if duration != "instant" or not is_annual_form:
+        # Balance sheet annual: instant from annual report, results release, or databook at FY end
+        if duration != "instant":
             return None
+        if not (is_annual_form or is_results_release or is_databook):
+            # Also allow comparative FY-end column printed inside an interim/quarterly report
+            try:
+                end_month = int(end[5:7])
+            except ValueError:
+                return None
+            if end_month != fy_end_month:
+                return None
+        elif is_databook or is_results_release:
+            try:
+                end_month = int(end[5:7])
+            except ValueError:
+                return None
+            if end_month != fy_end_month:
+                return None
         canonical = iso_date_to_fiscal_period(
             end,
             form_family="annual_report",
@@ -126,11 +190,69 @@ def _value_period_label(
             return None
         return f"FY{parsed[0]}", "instant"
 
-    # Quarterly view
+    # Interim (half-year + annual) view
+    if periodicity == "interim":
+        if statement == "bs":
+            if duration != "instant":
+                return None
+            try:
+                end_month = int(end[5:7])
+            except ValueError:
+                return None
+            is_fy = end_month == fy_end_month
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="annual_report" if is_fy else "interim_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            if parsed is None:
+                return None
+            fy, fp = parsed
+            if is_fy or fp == "FY":
+                return f"FY{fy}", "instant"
+            if fp in ("H1", "Q2"):
+                return f"{fy}-H1", "instant"
+            return f"{fy}-{fp}", "instant"
+        if duration == "12M":
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="annual_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            return (f"FY{parsed[0]}", "12M") if parsed else None
+        if duration == "6M":
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="interim_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            return (f"{parsed[0]}-H1 (6M)", "6M") if parsed else None
+        if duration == "9M":
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="quarterly_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            return (f"{parsed[0]}-Q3 (9M YTD)", "9M") if parsed else None
+        return None
+
+    # Quarterly view (also surfaces 6M H1 and 9M YTD for non-10-Q interim/quarterly filers)
     if statement == "bs":
         if duration != "instant":
             return None
-        ff = "annual_report" if is_annual_form else "quarterly_report"
+        ff = (
+            "annual_report"
+            if is_annual_form
+            else ("interim_report" if fam == "interim_report" else "quarterly_report")
+        )
         canonical = iso_date_to_fiscal_period(
             end,
             form_family=ff,
@@ -146,28 +268,51 @@ def _value_period_label(
         return f"{fy}-{fp}", "instant"
 
     if statement == "pnl":
-        if duration != "3M":
-            return None
-        canonical = iso_date_to_fiscal_period(
-            end,
-            form_family="quarterly_report",
-            fy_end_month=fy_end_month,
-            period_scheme=period_scheme,
-        )
-        parsed = _parse_canonical_fy_fp(canonical or "")
-        if parsed is None:
-            return None
-        fy, fp = parsed
-        if fp == "FY":
-            return None
-        return f"{fy}-{fp}", "3M"
-
-    # Cash Flow quarterly
-    if not is_quarterly_form:
+        if duration == "3M":
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="quarterly_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            if parsed is None:
+                return None
+            fy, fp = parsed
+            if fp == "FY":
+                return None
+            return f"{fy}-{fp}", "3M"
+        if not is_sec_10q and duration == "6M":
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="interim_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            if parsed is None:
+                return None
+            return f"{parsed[0]}-H1 (6M)", "6M"
+        if not is_sec_10q and duration == "9M":
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="quarterly_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            if parsed is None:
+                return None
+            return f"{parsed[0]}-Q3 (9M YTD)", "9M"
         return None
+
+    # Cash Flow quarterly / interim
+    if is_annual_form:
+        return None
+    ff_cf = "interim_report" if (not is_sec_10q and duration == "6M") else "quarterly_report"
     canonical = iso_date_to_fiscal_period(
         end,
-        form_family="quarterly_report",
+        form_family=ff_cf,
         fy_end_month=fy_end_month,
         period_scheme=period_scheme,
     )
@@ -178,9 +323,11 @@ def _value_period_label(
     if fp == "FY":
         return None
 
-    if cf_mode == "ytd":
+    if cf_mode == "ytd" or not is_sec_10q:
         if fp == "Q1" and duration == "3M":
             return f"{fy}-Q1 (3M)", "3M"
+        if fp == "H1" and duration == "6M":
+            return f"{fy}-H1 (6M)", "6M"
         if fp == "Q2" and duration == "6M":
             return f"{fy}-Q2 (6M YTD)", "6M"
         if fp == "Q3" and duration == "9M":
@@ -254,24 +401,26 @@ def stitch_as_reported_statement(
             "checks": [],
         }
 
-    def _tree_sort_key(t: Mapping[str, Any]) -> tuple[str, str, int]:
+    def _tree_sort_key(t: Mapping[str, Any]) -> tuple[str, int, str]:
         pe = sanitize_filed_date(str(t.get("period_end") or ""))
         fd = sanitize_filed_date(str(t.get("filing_date") or ""))
-        # Prefer annual anchor when periodicity == annual, else newest period_end
-        is_ann = 1 if str(t.get("form_type") or "") in _ANNUAL_FORMS else 0
-        return (pe, fd, is_ann if periodicity == "annual" else 0)
+        fam = _classify_tree_family(t)
+        prio = _form_family_priority(fam)
+        if periodicity == "annual" and fam == "annual_report":
+            prio += 2
+        return (pe, prio, fd)
 
     ordered_trees = sorted(matching_trees, key=_tree_sort_key, reverse=True)
     # Anchor row hierarchy on newest matching form family when available
     anchor_tree = ordered_trees[0]
     if periodicity == "annual":
         for t in ordered_trees:
-            if str(t.get("form_type") or "") in _ANNUAL_FORMS:
+            if _classify_tree_family(t) == "annual_report":
                 anchor_tree = t
                 break
-    else:
+    elif periodicity == "quarterly":
         for t in ordered_trees:
-            if str(t.get("form_type") or "") in _QUARTERLY_FORMS:
+            if _classify_tree_family(t) in ("quarterly_report", "interim_report"):
                 anchor_tree = t
                 break
 
@@ -307,20 +456,30 @@ def stitch_as_reported_statement(
         if lp not in idx_by_label_parent:
             idx_by_label_parent[lp] = row_idx
 
-    # Collect observations per (row_idx, period_key) preferring latest filing_date
+    # Collect observations per (row_idx, period_key) preferring authoritative form family then latest filing_date
     # For quarterly CF standalone mode, also accumulate raw (fy, fp, dur) per row_idx
-    cell_rank: dict[tuple[int, str], tuple[str, str]] = {}
-    cf_ytd_slots: dict[tuple[int, int, str, str], tuple[tuple[str, str], dict[str, Any]]] = {}
+    cell_rank: dict[tuple[int, str], tuple[int, str, str]] = {}
+    cf_ytd_slots: dict[tuple[int, int, str, str], tuple[tuple[int, str, str], dict[str, Any]]] = {}
     period_meta_map: dict[str, dict[str, Any]] = {}
     calcs_by_period: dict[str, list[dict[str, Any]]] = {}
-    calcs_rank_by_period: dict[str, str] = {}
+    calcs_rank_by_period: dict[str, tuple[int, str]] = {}
+    precision_by_period: dict[str, float | None] = {}
 
     for tree in ordered_trees:
         stmt_block = tree["statements"][statement]
         form_type = str(tree.get("form_type") or "")
+        form_family = _classify_tree_family(tree)
+        fam_prio = _form_family_priority(form_family)
         filing_date = sanitize_filed_date(str(tree.get("filing_date") or ""))
         doc_id = str(tree.get("document_id") or "")
         tree_calcs = stmt_block.get("calculations") or []
+        stmt_source_scale = stmt_block.get("source_scale")
+        stmt_source_decimals = int(stmt_block.get("source_decimals") or 0)
+        stmt_precision: float | None = None
+        if isinstance(stmt_source_scale, (int, float)) and stmt_source_scale > 0:
+            stmt_precision = (
+                float(stmt_source_scale) * (10.0 ** (-max(0, stmt_source_decimals))) / 2.0
+            )
 
         for r in stmt_block.get("rows") or ():
             if r.get("is_abstract"):
@@ -348,6 +507,7 @@ def stitch_as_reported_statement(
                     periodicity=periodicity,
                     cf_mode=cf_mode,
                     form_type=form_type,
+                    form_family=form_family,
                     end=end,
                     duration=dur,
                     fy_end_month=fy_end_month,
@@ -383,7 +543,8 @@ def stitch_as_reported_statement(
             for pkey, eff_dur, v in matched_entries:
                 unit = str(v.get("unit") or dominant_unit)
                 end = str(v.get("end") or "").strip()[:10]
-                rank = (filing_date, end)
+                loc = str(v.get("locator") or "").strip() or None
+                rank = (fam_prio, filing_date, end)
 
                 if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
                     # Store raw (fy, fp, eff_dur) for standalone derivation
@@ -400,6 +561,7 @@ def stitch_as_reported_statement(
                                     "val": float(v["val"]),
                                     "unit": unit,
                                     "document_id": doc_id or None,
+                                    "locator": loc,
                                     "end": end,
                                     "duration": eff_dur,
                                     "form_type": form_type,
@@ -415,6 +577,7 @@ def stitch_as_reported_statement(
                         "val": float(v["val"]),
                         "unit": unit,
                         "document_id": doc_id or None,
+                        "locator": loc,
                         "end": end,
                         "duration": eff_dur,
                         "derived": False,
@@ -423,7 +586,11 @@ def stitch_as_reported_statement(
                         "tie_out": None,
                     }
                     prev_pm = period_meta_map.get(pkey)
-                    if prev_pm is None or filing_date > str(prev_pm.get("_filed") or ""):
+                    pm_rank = (fam_prio, filing_date)
+                    if prev_pm is None or pm_rank > (
+                        int(prev_pm.get("_prio") or 0),
+                        str(prev_pm.get("_filed") or ""),
+                    ):
                         period_meta_map[pkey] = {
                             "label": pkey,
                             "period_end": end,
@@ -432,10 +599,12 @@ def stitch_as_reported_statement(
                             "document_id": doc_id or None,
                             "tie_out": None,
                             "_filed": filing_date,
+                            "_prio": fam_prio,
                         }
-                    if tree_calcs and filing_date >= calcs_rank_by_period.get(pkey, ""):
-                        calcs_rank_by_period[pkey] = filing_date
+                    if tree_calcs and pm_rank >= calcs_rank_by_period.get(pkey, (-1, "")):
+                        calcs_rank_by_period[pkey] = pm_rank
                         calcs_by_period[pkey] = list(tree_calcs)
+                        precision_by_period[pkey] = stmt_precision
 
     # Derive standalone Q1/Q2/Q3 Cash Flow when cf_mode == "standalone"
     if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
@@ -602,7 +771,11 @@ def stitch_as_reported_statement(
             # Only enforce when all declared children are present or >= 2 children matched
             if matched_children < len(children) and matched_children < 2:
                 continue
-            tol = max(1_000_000.0, abs(actual) * 0.005)
+            p_prec = precision_by_period.get(p)
+            if p_prec is not None and p_prec > 0:
+                tol = max(p_prec * max(2, len(children)), abs(actual) * 0.001)
+            else:
+                tol = max(1_000_000.0, abs(actual) * 0.005)
             diff = round(actual - expected, 2)
             status = "pass" if abs(diff) <= tol else "warn"
             parent_row["values"][p]["tie_out"] = status

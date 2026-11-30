@@ -661,8 +661,10 @@ def build_web_routes(
             "bs" if raw_stmt == "bs" else ("cf" if raw_stmt == "cf" else "pnl")
         )
         raw_periodicity = (request.query_params.get("periodicity") or "annual").strip().lower()
-        periodicity: Literal["annual", "quarterly"] = (
-            "quarterly" if raw_periodicity == "quarterly" else "annual"
+        periodicity: Literal["annual", "quarterly", "interim"] = (
+            "quarterly"
+            if raw_periodicity == "quarterly"
+            else ("interim" if raw_periodicity == "interim" else "annual")
         )
         raw_cf_mode = (request.query_params.get("cf_mode") or "ytd").strip().lower()
         cf_mode: Literal["ytd", "standalone"] = (
@@ -689,8 +691,10 @@ def build_web_routes(
             return err or _json({"error": "unauthorized"}, 401)
         source_key = request.path_params["source_key"]
         raw_periodicity = (request.query_params.get("periodicity") or "annual").strip().lower()
-        periodicity: Literal["annual", "quarterly"] = (
-            "quarterly" if raw_periodicity == "quarterly" else "annual"
+        periodicity: Literal["annual", "quarterly", "interim"] = (
+            "quarterly"
+            if raw_periodicity == "quarterly"
+            else ("interim" if raw_periodicity == "interim" else "annual")
         )
         raw_cf_mode = (request.query_params.get("cf_mode") or "ytd").strip().lower()
         cf_mode: Literal["ytd", "standalone"] = (

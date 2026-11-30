@@ -2095,6 +2095,59 @@ class FilingsStore:
             out.append(item)
         return out
 
+    def repair_asx_gate_documents(
+        self,
+        *,
+        source_key: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Remove ONLY ASX `text/html` documents whose text matches the ASX terms-gate marker."""
+        from filings_library.adapters.asx import is_asx_terms_gate_html
+
+        clauses = ["adapter = 'asx'", "LOWER(source_mime) LIKE '%html%'"]
+        params: list[Any] = []
+        if source_key:
+            clauses.append("source_key = ?")
+            params.append(source_key)
+        rows = self._conn.execute(
+            f"SELECT document_id, source_key, title, source_url FROM documents WHERE {' AND '.join(clauses)}",
+            params,
+        ).fetchall()
+        matched: list[dict[str, str]] = []
+        for row in rows:
+            doc_id = str(row["document_id"])
+            sec_rows = self._conn.execute(
+                "SELECT markdown FROM sections WHERE document_id = ? ORDER BY ordinal LIMIT 3",
+                (doc_id,),
+            ).fetchall()
+            sample = "\n".join(str(sr["markdown"] or "") for sr in sec_rows)
+            if is_asx_terms_gate_html(sample):
+                matched.append(
+                    {
+                        "document_id": doc_id,
+                        "source_key": str(row["source_key"]),
+                        "title": str(row["title"] or ""),
+                    }
+                )
+        if not dry_run and matched:
+            with self._tx():
+                for item in matched:
+                    did = item["document_id"]
+                    self._conn.execute("DELETE FROM sections WHERE document_id = ?", (did,))
+                    if self._has_table("fts_chunks"):
+                        self._conn.execute("DELETE FROM fts_chunks WHERE document_id = ?", (did,))
+                    if self._has_table("filing_statement_trees"):
+                        self._conn.execute(
+                            "DELETE FROM filing_statement_trees WHERE document_id = ?", (did,)
+                        )
+                    self._conn.execute("DELETE FROM documents WHERE document_id = ?", (did,))
+        return {
+            "matched": len(matched),
+            "deleted": 0 if dry_run else len(matched),
+            "dry_run": dry_run,
+            "documents": matched,
+        }
+
     def upsert_esef_json_cache(
         self,
         fxo_id: str,

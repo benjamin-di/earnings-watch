@@ -670,7 +670,7 @@ class FilingsService:
         source_key: str,
         *,
         statement: Literal["pnl", "bs", "cf"] = "pnl",
-        periodicity: Literal["annual", "quarterly"] = "annual",
+        periodicity: Literal["annual", "quarterly", "interim"] = "annual",
         cf_mode: Literal["ytd", "standalone"] = "ytd",
         max_periods: int = 8,
     ) -> dict[str, Any]:
@@ -717,7 +717,7 @@ class FilingsService:
         person: str,
         source_key: str,
         *,
-        periodicity: Literal["annual", "quarterly"] = "annual",
+        periodicity: Literal["annual", "quarterly", "interim"] = "annual",
         cf_mode: Literal["ytd", "standalone"] = "ytd",
     ) -> tuple[str, bytes]:
         """Build a multi-tab As-Reported `.xlsx` workbook (`Income Statement`, `Balance Sheet`, `Cash Flow`, `Tie-Out Checks`)."""
