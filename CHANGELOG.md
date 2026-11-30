@@ -14,6 +14,12 @@
 - `filings_diff` section-level change overview when `locator` is omitted and optional `format="markdown"` compact redline output.
 - `filings_list_documents` optional `form_families` filter plus enriched `display_form_type`, `transcript_origin`, `webcast_vendor`, and `viewer_url` fields.
 - Golden MCP surface snapshot `tests/filings/surface.json` with schema/annotation/size-budget checks.
+- Add an `Annual | Quarterly` periodicity toggle to the Company Financials tab in the Web UI.
+
+### Fixed
+- Backfill missing SEC periodic XBRL filings (`10-K`/`20-F`/`40-F`/`10-Q` and `/A`) from per-filing `*_htm.xml` instances when SEC EDGAR `companyfacts` lags behind indexed filings (including IFRS `20-F` issuers such as Nu Holdings and Prenetics), using taxonomy-scoped (`us-gaap`/`ifrs-full`) accession gap detection, streaming XML parsing, `dei` fiscal year/period metadata, precision-aware deduplication, Regulation S-X Rule 3-09/3-05/3-14 amendment guards, and per-accession CAS caching.
+- Select the dominant reporting unit per metric in `build_xbrl_statements` instead of locking to the first-seen alphabetical unit key under `sort_keys=True`.
+- Map `ifrs-full:RevenueFromContractsWithCustomers` to standardized Revenue in `STANDARD_XBRL_METRICS` and include `40-F`/`40-F/A` in SEC EDGAR form discovery.
 
 ### Upgrade
 - Action required: none.
