@@ -25,9 +25,22 @@ VOLUME /data
 HEALTHCHECK --interval=60s --timeout=10s CMD ["earnings-watch", "health", "--json"]
 ENTRYPOINT ["earnings-watch"]
 CMD ["serve", "--http", "--host", "0.0.0.0"]
+FROM base AS worker-deps
+COPY --from=uv /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
+RUN uv sync --locked --no-dev --extra filings --extra market --no-install-project
+COPY src ./src
+COPY scripts/stamp-build-identity.py scripts/check-build-identity.py /tmp/
+ARG SOURCE_REVISION
+ARG PRODUCT_VERSION
+RUN test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
+    python /tmp/stamp-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION" --root /app && \
+    uv sync --locked --no-dev --extra filings --extra market --no-editable && \
+    /app/.venv/bin/python -I /tmp/check-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION"
 FROM serve AS worker
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=worker-deps /app/.venv /app/.venv
 COPY --from=clis /usr/local/bin/node /usr/local/bin/node
 COPY --from=clis /opt/clis /opt/clis
 ENV PATH=/opt/clis/node_modules/.bin:$PATH

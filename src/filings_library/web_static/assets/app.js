@@ -86,6 +86,9 @@ const state = {
   mobileShowList: false,
   companyCalendar: null,
   companyNews: null,
+  companyMarket: null,
+  marketRange: "1y",
+  marketChartOpen: false,
   activeArticle: null,
   articleLoading: false,
   familyFilter: "",
@@ -657,18 +660,21 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   }
   state.companyCalendar = null;
   state.companyNews = null;
+  state.companyMarket = null;
   state.activeArticle = null;
   state.articleLoading = false;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
-  const [docsData, calData] = await Promise.all([
+  const [docsData, calData, mktData] = await Promise.all([
     apiGet(`/api/documents?${qs}`).catch(() => ({ documents: [] })),
     apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`).catch(() => ({ unavailable: true })),
+    apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(state.marketRange)}`).catch(() => null),
   ]);
   if (reqId !== state.companySeq) return;
   state.companyDocs = docsData.documents || [];
   state.companyDocsSourceKey = sourceKey;
   state.companyCalendar = calData;
+  state.companyMarket = mktData;
   if (state.companyTab === "news") {
     loadCompanyNews(sourceKey);
   } else if (state.companyTab === "financials") {
@@ -718,6 +724,18 @@ function renderCompanyListItems(filterVal) {
         <div class="company-row-sub">${esc(c.name)}</div>
       </div>
       <div class="company-row-right">
+        ${
+          c.market && c.market.close != null
+            ? `<span class="rail-mkt">
+                <span class="mono">${esc(formatMarketPrice(c.market.close, c.market.currency))}</span>
+                ${
+                  c.market.change_1d_pct != null
+                    ? `<span class="mkt-delta ${c.market.change_1d_pct >= 0 ? "pos" : "neg"}">${esc(formatSignedPct(c.market.change_1d_pct))}</span>`
+                    : ""
+                }
+              </span>`
+            : ""
+        }
         ${
           Number(c.document_count || 0) > 0
             ? `<span class="badge badge-blue">${c.document_count}</span>`
@@ -923,6 +941,239 @@ export function renderCompanyHeaderHtml(activeComp, { nextEvent = null, embedded
   `;
 }
 
+function formatMarketPrice(val, currency) {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  const num = Number(val);
+  const symMap = { USD: "$", EUR: "€", GBP: "£", HKD: "HK$", AUD: "A$", KRW: "₩", JPY: "¥", CHF: "CHF " };
+  const prefix = symMap[String(currency || "").toUpperCase()] || (currency ? `${currency} ` : "");
+  const decimals = Math.abs(num) >= 1000 ? 0 : Math.abs(num) >= 10 ? 2 : 3;
+  return `${prefix}${num.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
+}
+
+function formatMarketCap(val, currency) {
+  if (val == null || !Number.isFinite(Number(val)) || Number(val) <= 0) return "";
+  const num = Number(val);
+  const symMap = { USD: "$", EUR: "€", GBP: "£", HKD: "HK$", AUD: "A$", KRW: "₩", JPY: "¥" };
+  const prefix = symMap[String(currency || "").toUpperCase()] || "";
+  if (num >= 1e12) return `${prefix}${(num / 1e12).toFixed(2)}T`;
+  if (num >= 1e9) return `${prefix}${(num / 1e9).toFixed(1)}B`;
+  if (num >= 1e6) return `${prefix}${(num / 1e6).toFixed(0)}M`;
+  return `${prefix}${num.toFixed(0)}`;
+}
+
+function formatSignedPct(val) {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  const num = Number(val);
+  const sign = num > 0 ? "+" : "";
+  return `${sign}${num.toFixed(2)}%`;
+}
+
+function renderMarketChartSvg(marketData) {
+  const series = Array.isArray(marketData?.series) ? marketData.series : [];
+  if (series.length < 2) {
+    return `<div class="doc-sub">Not enough historical bars to plot chart.</div>`;
+  }
+  const W = 720;
+  const H = 200;
+  const padL = 54;
+  const padR = 14;
+  const padT = 16;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const closes = series.map((p) => Number(p.close));
+  const minC = Math.min(...closes);
+  const maxC = Math.max(...closes);
+  const spanC = maxC > minC ? maxC - minC : Math.max(1, minC * 0.1);
+  const lo = minC - spanC * 0.06;
+  const hi = maxC + spanC * 0.06;
+
+  const xFor = (i) => padL + (i / (series.length - 1)) * plotW;
+  const yFor = (v) => padT + ((hi - v) / (hi - lo)) * plotH;
+
+  const pointsAttr = series.map((p, i) => `${xFor(i).toFixed(1)},${yFor(Number(p.close)).toFixed(1)}`).join(" ");
+  const areaPath = `M ${xFor(0).toFixed(1)},${(padT + plotH).toFixed(1)} L ${pointsAttr
+    .split(" ")
+    .join(" L ")} L ${xFor(series.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+
+  const isUp = closes[closes.length - 1] >= closes[0];
+  const strokeColor = isUp ? "var(--ok, #16a34a)" : "var(--danger, #dc2626)";
+
+  const dateToIdx = new Map(series.map((p, i) => [p.date, i]));
+  const markers = Array.isArray(marketData?.markers) ? marketData.markers : [];
+  const markerNodes = markers
+    .map((m) => {
+      let idx = dateToIdx.get(m.date);
+      if (idx === undefined) {
+        idx = series.findIndex((p) => p.date >= m.date);
+      }
+      if (idx < 0 || idx >= series.length) return "";
+      const cx = xFor(idx).toFixed(1);
+      const cy = yFor(Number(series[idx].close)).toFixed(1);
+      const code = esc(m.code || "E");
+      const cls = m.kind === "earnings" ? "mkt-pin-e" : m.kind === "split" ? "mkt-pin-s" : "mkt-pin-d";
+      const moveTxt = m.move_1d_pct != null ? ` (${formatSignedPct(m.move_1d_pct)})` : "";
+      const title = esc(`${m.date} · ${m.label || m.kind}${moveTxt}`);
+      const jumpAttr = m.kind === "earnings" ? ` data-jump-events="1"` : "";
+      return `
+        <g class="mkt-pin ${cls}"${jumpAttr}>
+          <title>${title}</title>
+          <circle cx="${cx}" cy="${cy}" r="7"></circle>
+          <text x="${cx}" y="${(Number(cy) + 3).toFixed(1)}" text-anchor="middle">${code}</text>
+        </g>
+      `;
+    })
+    .join("");
+
+  const ccy = marketData?.summary?.currency || "";
+  const midVal = (lo + hi) / 2;
+  const firstDate = series[0].date;
+  const midDate = series[Math.floor(series.length / 2)].date;
+  const lastDate = series[series.length - 1].date;
+
+  return `
+    <svg class="mkt-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Split-adjusted EOD price chart">
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" class="mkt-grid"/>
+      <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" class="mkt-grid"/>
+      <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" class="mkt-grid"/>
+      <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" class="mkt-axis">${esc(formatMarketPrice(hi, ccy))}</text>
+      <text x="${padL - 6}" y="${(padT + plotH / 2 + 4).toFixed(1)}" text-anchor="end" class="mkt-axis">${esc(formatMarketPrice(midVal, ccy))}</text>
+      <text x="${padL - 6}" y="${padT + plotH + 4}" text-anchor="end" class="mkt-axis">${esc(formatMarketPrice(lo, ccy))}</text>
+      <text x="${padL}" y="${H - 6}" text-anchor="start" class="mkt-axis">${esc(firstDate)}</text>
+      <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" class="mkt-axis">${esc(midDate)}</text>
+      <text x="${W - padR}" y="${H - 6}" text-anchor="end" class="mkt-axis">${esc(lastDate)}</text>
+      <path d="${areaPath}" fill="${strokeColor}" fill-opacity="0.09"></path>
+      <polyline points="${pointsAttr}" fill="none" stroke="${strokeColor}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></polyline>
+      ${markerNodes}
+    </svg>
+  `;
+}
+
+function renderMarketHeaderStrip(marketData) {
+  const s = marketData?.summary;
+  if (!s || s.close == null) {
+    if (marketData?.status === "unmapped") {
+      return "";
+    }
+    return "";
+  }
+  const ccy = s.currency || "";
+  const pill = (label, val) => {
+    if (val == null) return "";
+    const cls = val >= 0 ? "pos" : "neg";
+    return `<span class="mkt-chip"><em>${esc(label)}</em> <strong class="mkt-delta ${cls}">${esc(formatSignedPct(val))}</strong></span>`;
+  };
+  const mcap = formatMarketCap(s.market_cap, ccy);
+  const rangeBar =
+    s.low_52w != null && s.high_52w != null && s.range_52w_pct != null
+      ? `<span class="mkt-range" title="52-week range">
+           <span class="mono">${esc(formatMarketPrice(s.low_52w, ccy))}</span>
+           <span class="mkt-range-track"><span class="mkt-range-dot" style="left:${Math.max(0, Math.min(100, Number(s.range_52w_pct)))}%"></span></span>
+           <span class="mono">${esc(formatMarketPrice(s.high_52w, ccy))}</span>
+         </span>`
+      : "";
+  const provParts = [s.market_exchange, s.as_of, s.provider].filter(Boolean);
+  const chartBlock = state.marketChartOpen
+    ? `
+      <div class="mkt-chart-box">
+        <div class="mkt-chart-head">
+          <div class="mkt-range-tabs">
+            ${["1y", "3y", "5y", "max"]
+              .map(
+                (rk) =>
+                  `<button type="button" class="pill ${state.marketRange === rk ? "active" : ""}" data-mkt-range="${rk}">${rk.toUpperCase()}</button>`
+              )
+              .join("")}
+          </div>
+          <div class="mkt-legend">
+            <span class="mkt-leg-dot mkt-leg-e">E</span> Earnings
+            <span class="mkt-leg-dot mkt-leg-d">D</span> Div
+            <span class="mkt-leg-dot mkt-leg-s">S</span> Split
+          </div>
+        </div>
+        ${renderMarketChartSvg(marketData)}
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="mkt-strip-wrap">
+      <div class="mkt-strip">
+        <div class="mkt-price-block">
+          <span class="mkt-price mono">${esc(formatMarketPrice(s.close, ccy))}</span>
+          ${s.change_1d_pct != null ? `<span class="mkt-delta ${s.change_1d_pct >= 0 ? "pos" : "neg"}">${esc(formatSignedPct(s.change_1d_pct))}</span>` : ""}
+        </div>
+        <div class="mkt-chips">
+          ${pill("1M", s.change_1m_pct)}
+          ${pill("YTD", s.change_ytd_pct)}
+          ${pill("1Y", s.change_1y_pct)}
+          ${mcap ? `<span class="mkt-chip"><em>Mkt Cap</em> <strong>${esc(mcap)}</strong></span>` : ""}
+        </div>
+        ${rangeBar}
+        <div class="mkt-strip-right">
+          ${provParts.length ? `<span class="mkt-prov">${esc(provParts.join(" · "))}</span>` : ""}
+          <button type="button" class="btn btn-xs" id="toggle-mkt-chart-btn">${state.marketChartOpen ? "Hide chart ▴" : "Chart ▾"}</button>
+        </div>
+      </div>
+      ${chartBlock}
+    </div>
+  `;
+}
+
+function renderEarningsReactionsSection(marketData) {
+  const reactions = Array.isArray(marketData?.reactions) ? marketData.reactions : [];
+  if (!reactions.length) return "";
+  const avg = marketData?.avg_abs_earnings_move_pct;
+  const fmtCell = (val) => {
+    if (val == null) return `<td class="mono">—</td>`;
+    const cls = val >= 0 ? "pos" : "neg";
+    return `<td class="mono mkt-delta ${cls}">${esc(formatSignedPct(val))}</td>`;
+  };
+  return `
+    <div class="events-section">
+      <div class="events-section-head">
+        Earnings Reactions <span class="badge badge-muted">${reactions.length}</span>
+        ${avg != null ? `<span class="badge badge-blue">Avg |1D| ${esc(Number(avg).toFixed(2))}%</span>` : ""}
+      </div>
+      <div class="filing-table-wrap">
+        <table class="filing-table events-table">
+          <thead>
+            <tr><th>Date</th><th>Period</th><th>Window</th><th>1D Move</th><th>5D Drift</th><th>30D Drift</th></tr>
+          </thead>
+          <tbody>
+            ${reactions
+              .map(
+                (r) => `
+              <tr>
+                <td class="mono">${esc(r.date || "—")}</td>
+                <td><strong>${esc(r.period || "Earnings")}</strong></td>
+                <td class="doc-sub">${esc(r.window || r.timing || "—")}</td>
+                ${fmtCell(r.move_1d_pct)}
+                ${fmtCell(r.drift_5d_pct)}
+                ${fmtCell(r.drift_30d_pct)}
+              </tr>
+            `
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+async function loadCompanyMarketRange(sourceKey, rangeKey) {
+  state.marketRange = rangeKey;
+  const data = await apiGet(
+    `/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(rangeKey)}`
+  ).catch(() => null);
+  if (state.selectedCompany === sourceKey) {
+    state.companyMarket = data;
+    renderCompaniesView();
+  }
+}
+
 function renderCompaniesView() {
   syncNavTabs();
   const main = document.getElementById("main-content");
@@ -964,6 +1215,7 @@ function renderCompaniesView() {
 
     rightPaneHtml = `
       ${renderCompanyHeaderHtml(activeComp, { nextEvent, embedded: Boolean(state.me?.embedded) })}
+      ${renderMarketHeaderStrip(state.companyMarket)}
       <div class="dossier-tabs" role="tablist" aria-label="Company sections">
         <button type="button" role="tab" aria-selected="${state.companyTab === "filings" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
         ${
@@ -1114,6 +1366,17 @@ function renderCompaniesView() {
   });
   main.querySelectorAll("[data-jump-events]").forEach((el) => {
     el.addEventListener("click", () => switchCompanyTab("events"));
+  });
+  document.getElementById("toggle-mkt-chart-btn")?.addEventListener("click", () => {
+    state.marketChartOpen = !state.marketChartOpen;
+    renderCompaniesView();
+  });
+  main.querySelectorAll("[data-mkt-range]").forEach((el) => {
+    el.addEventListener("click", () => {
+      if (state.selectedCompany && el.dataset.mktRange) {
+        loadCompanyMarketRange(state.selectedCompany, el.dataset.mktRange);
+      }
+    });
   });
 
   main.querySelectorAll("[data-family]").forEach((el) => {
@@ -1349,6 +1612,10 @@ export function renderCompanyEventsHtml(calendarData) {
         ${renderEventsTable(past, true)}
       </div>
     `);
+  }
+  const reactionsHtml = renderEarningsReactionsSection(state.companyMarket);
+  if (reactionsHtml) {
+    sections.push(reactionsHtml);
   }
   if (irAssets.length) {
     sections.push(`

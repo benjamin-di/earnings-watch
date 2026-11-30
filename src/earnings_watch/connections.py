@@ -2449,6 +2449,55 @@ def create_app(
                 headers=API_SECURITY_HEADERS,
             )
 
+        async def api_company_market(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            source_key = str(request.path_params["source_key"]).strip()
+            range_key = str(request.query_params.get("range") or "1y").strip().lower()
+            from filings_library.targets_client import HubUnavailableError
+
+            from .engine.market import build_market_payload
+            from .store.market import read_bars, read_corporate_actions, read_instrument
+
+            try:
+                allowed = await filings_svc._allowed_keys(subject)
+                if source_key not in allowed:
+                    return JSONResponse(
+                        {"error": "not_found", "detail": "Company not accessible"},
+                        status_code=404,
+                        headers=API_SECURITY_HEADERS,
+                    )
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+
+            def _load_market() -> dict:
+                instrument = read_instrument(settings.market_db, source_key)
+                bars = read_bars(settings.market_db, source_key)
+                actions = read_corporate_actions(settings.market_db, source_key)
+                events = [
+                    ev
+                    for ev in LibraryReader(settings.db).events()
+                    if str(ev.get("issuer_key") or "") == source_key
+                ]
+                return build_market_payload(
+                    source_key=source_key,
+                    instrument=instrument,
+                    bars=bars,
+                    actions=actions,
+                    events=events,
+                    range_key=range_key,
+                )
+
+            payload = await asyncio.to_thread(_load_market)
+            return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
+
         async def api_news_article(request):
             subject, _, err = await _resolve_web_subject(request)
             if err is not None or subject is None:
@@ -2575,10 +2624,32 @@ def create_app(
                         "next_event": next_event_by_key.get(sk),
                     }
 
+                from datetime import timedelta
+
+                from .engine.market import build_market_summary
+                from .store.market import (
+                    read_all_actions_for_summary,
+                    read_all_bars_for_summary,
+                    read_all_instruments,
+                )
+
+                since_iso = (datetime.now(timezone.utc).date() - timedelta(days=400)).isoformat()
+                mkt_instruments = read_all_instruments(settings.market_db)
+                mkt_bars = read_all_bars_for_summary(settings.market_db, since_date=since_iso)
+                mkt_actions = read_all_actions_for_summary(settings.market_db, since_date=since_iso)
+
                 merged = sorted(
                     companies_by_key.values(),
                     key=lambda c: str(c.get("name") or c.get("source_key") or "").lower(),
                 )
+                for c in merged:
+                    sk = str(c.get("source_key") or "")
+                    inst = mkt_instruments.get(sk)
+                    bars = mkt_bars.get(sk, [])
+                    acts = mkt_actions.get(sk, [])
+                    summary = build_market_summary(inst, bars, acts)
+                    if summary is not None:
+                        c["market"] = summary
                 return {
                     **status_payload,
                     "companies": merged,
@@ -2612,6 +2683,7 @@ def create_app(
             Route("/api/companies", api_unified_companies, methods=["GET"]),
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
+            Route("/api/companies/{source_key}/market", api_company_market, methods=["GET"]),
             Route("/api/news-article", api_news_article, methods=["GET"]),
             *build_web_routes(
                 filings_svc,

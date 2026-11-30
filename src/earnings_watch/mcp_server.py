@@ -41,7 +41,7 @@ DocRoleLiteral = Literal[
     "webcast",
     "other",
 ]
-BriefSectionLiteral = Literal["calendar", "filings", "financials", "news"]
+BriefSectionLiteral = Literal["calendar", "filings", "financials", "news", "market"]
 PeriodicityLiteral = Literal["annual", "quarterly"]
 ResponseFormatLiteral = Literal["concise", "detailed"]
 
@@ -332,7 +332,9 @@ def create(settings: Settings) -> FastMCP:
         brief = service().company_brief_calendar(company)
         source_key = brief["company"]["source_key"]
         requested = (
-            set(include) if include is not None else {"calendar", "filings", "financials", "news"}
+            set(include)
+            if include is not None
+            else {"calendar", "filings", "financials", "news", "market"}
         )
         is_detailed = response_format == "detailed"
         doc_limit = 15 if is_detailed else 8
@@ -350,6 +352,7 @@ def create(settings: Settings) -> FastMCP:
         want_filings = "filings" in requested
         want_financials = "financials" in requested
         want_news = "news" in requested
+        want_market = "market" in requested
 
         filings_section: dict[str, Any] = {"available": False}
         news_section: dict[str, Any] = {"available": False}
@@ -596,7 +599,86 @@ def create(settings: Settings) -> FastMCP:
             brief["news"] = news_section
         if want_filings or want_financials:
             brief["filings"] = filings_section
+
+        if want_market:
+            from .engine.market import build_market_payload
+            from .store.database import LibraryReader as _MktLibraryReader
+            from .store.market import read_bars, read_corporate_actions, read_instrument
+
+            mkt_inst = read_instrument(settings.market_db, source_key)
+            mkt_bars = read_bars(settings.market_db, source_key)
+            if mkt_inst is not None or mkt_bars:
+                mkt_acts = read_corporate_actions(settings.market_db, source_key)
+                mkt_events = [
+                    ev
+                    for ev in _MktLibraryReader(settings.db).events()
+                    if str(ev.get("issuer_key") or "") == source_key
+                ]
+                mkt_payload = build_market_payload(
+                    source_key=source_key,
+                    instrument=mkt_inst,
+                    bars=mkt_bars,
+                    actions=mkt_acts,
+                    events=mkt_events,
+                    range_key="1y",
+                )
+                brief["market"] = {
+                    "available": mkt_payload["status"] == "ok",
+                    "status": mkt_payload["status"],
+                    "summary": mkt_payload["summary"],
+                    "avg_abs_earnings_move_pct": mkt_payload["avg_abs_earnings_move_pct"],
+                    "recent_reactions": mkt_payload["reactions"][:4],
+                }
         return brief
+
+    @server.tool(
+        title="Company EOD market data",
+        annotations={
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    )
+    def earnings_market_data(
+        company: Annotated[str, Field(description="Ticker, source_key, or company name.")],
+        period: Annotated[
+            Literal["1y", "3y", "5y", "max"],
+            Field(description="Chart lookback window."),
+        ] = "1y",
+    ) -> dict[str, Any]:
+        """Return EOD market summary, price series, and BMO/AMC earnings reactions for a company."""
+        from .engine.market import build_market_payload
+        from .store.database import LibraryReader as _MktLibraryReader
+        from .store.market import read_bars, read_corporate_actions, read_instrument
+
+        cal_brief = service().company_brief_calendar(company)
+        source_key = str((cal_brief.get("company") or {}).get("source_key") or "").strip()
+        if not source_key:
+            return {"status": "not_found"}
+        mkt_inst = read_instrument(settings.market_db, source_key)
+        mkt_bars = read_bars(settings.market_db, source_key)
+        mkt_acts = read_corporate_actions(settings.market_db, source_key)
+        mkt_events = [
+            ev
+            for ev in _MktLibraryReader(settings.db).events()
+            if str(ev.get("issuer_key") or "") == source_key
+        ]
+        payload = build_market_payload(
+            source_key=source_key,
+            instrument=mkt_inst,
+            bars=mkt_bars,
+            actions=mkt_acts,
+            events=mkt_events,
+            range_key=period,
+        )
+        # Keep MCP response compact while preserving full metrics and reactions.
+        if len(payload.get("series", [])) > 90:
+            pts = payload["series"]
+            step = (len(pts) - 1) / 89.0
+            idxs = sorted({0, len(pts) - 1, *(int(round(i * step)) for i in range(1, 89))})
+            payload["series"] = [pts[i] for i in idxs]
+        return payload
 
     @server.resource("earnings://upcoming.ics", mime_type="text/calendar")
     def upcoming_ics() -> str:

@@ -88,7 +88,7 @@ async def test_real_stdio_wire_uses_the_same_bounded_service(seeded):
         env=dict(os.environ, EARNINGS_WATCH_DATA_DIR=str(seeded.data_dir)),
     )
     async with Client(transport) as client:
-        assert len(await client.list_tools()) == 12
+        assert len(await client.list_tools()) == 13
         result = await client.call_tool("earnings_upcoming", {"days": 30})
         assert result.data["ok"] and result.data["events"][0]["ticker"] == "ALPHA"
 

@@ -17,7 +17,7 @@ async def test_mcp_tools_prompts_resource_and_readonly_annotations(seeded):
     assert "has_full_text" in (server.instructions or "")
     async with Client(server) as client:
         tools = await client.list_tools()
-        assert len(tools) == 12
+        assert len(tools) == 13
         assert {t.name for t in tools} >= {
             "earnings_calendar_plan",
             "earnings_calendar_ack",

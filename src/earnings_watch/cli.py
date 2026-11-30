@@ -138,6 +138,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--ticker", action="append")
     p.add_argument("--max-hunts", type=int, default=5)
+    p = sub.add_parser("market-sync")
+    p.add_argument("--source", action="append")
+    p.add_argument("--backfill-years", type=int, default=5)
+    p.add_argument("--force", action="store_true")
     sub.add_parser("worker")
     p = sub.add_parser("serve")
     p.add_argument("--http", action="store_true")
@@ -566,6 +570,16 @@ def execute(args, settings):
             with maintenance_lock(settings):
                 return {"files": asyncio.run(downloads())}
         return rows
+    if command == "market-sync":
+        from .market_sync import sync_market_data
+
+        with maintenance_lock(settings):
+            return sync_market_data(
+                settings,
+                source_keys=args.source,
+                backfill_years=args.backfill_years,
+                force=args.force,
+            )
     if command == "status":
         return service.status()
     raise EarningsError("invalid_argument", "unknown command")

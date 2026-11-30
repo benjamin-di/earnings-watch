@@ -110,6 +110,10 @@ class Settings(BaseModel):
     def db(self) -> Path:
         return self.data_dir / "earnings.db"
 
+    @property
+    def market_db(self) -> Path:
+        return self.data_dir / "market.sqlite3"
+
 
 def load(path: Path | None = None) -> Settings:
     path = path or Path(os.environ.get("EARNINGS_WATCH_CONFIG", "earnings-watch.toml"))

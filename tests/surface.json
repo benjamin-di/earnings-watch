@@ -591,7 +591,8 @@
                 "calendar",
                 "filings",
                 "financials",
-                "news"
+                "news",
+                "market"
               ],
               "type": "string"
             },
@@ -632,6 +633,50 @@
         "type": "object"
       },
       "title": "Company brief"
+    },
+    {
+      "annotations": {
+        "destructive_hint": false,
+        "idempotent_hint": true,
+        "open_world_hint": false,
+        "read_only_hint": true
+      },
+      "description": "Return EOD market summary, price series, and BMO/AMC earnings reactions for a company.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "company": {
+            "description": "Ticker, source_key, or company name.",
+            "type": "string"
+          },
+          "period": {
+            "default": "1y",
+            "description": "Chart lookback window.",
+            "enum": [
+              "1y",
+              "3y",
+              "5y",
+              "max"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "company"
+        ],
+        "type": "object"
+      },
+      "meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "name": "earnings_market_data",
+      "output_schema": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "title": "Company EOD market data"
     }
   ]
 }
