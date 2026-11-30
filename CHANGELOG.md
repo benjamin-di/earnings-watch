@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.28.2] - 2026-11-30
+
+### Fixed
+- `gap_hunt`: merge multiple captures sharing the same SPA URL in `_load_captures()` (unioning verified links and appending distinct text within budget) so paginated or year-tabbed captures no longer overwrite each other.
+- `research_server`: prioritize official document (`.pdf`/`.xlsx`/`.pptx`/`.csv`) and IR-archive links ahead of navigation chrome before slicing `open_page` links to 100, and validate optional bounded `actions` (up to 4 steps, 160 chars each) for client-side archive traversal.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.28.1.
+
 ## [0.28.1] - 2026-11-30
 
 ### Fixed
