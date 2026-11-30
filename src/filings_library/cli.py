@@ -293,10 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stmts.add_argument(
         "--sec-user-agent",
-        default=os.environ.get(
-            "FILINGS_SEC_USER_AGENT", "earnings-watch/1.0 (filings@dickgiesser.net)"
-        ),
-        help="SEC EDGAR User-Agent header",
+        default=os.environ.get("FILINGS_SEC_USER_AGENT"),
+        help="SEC EDGAR User-Agent with contact email (env: FILINGS_SEC_USER_AGENT)",
     )
     p_stmts.add_argument("--json", action="store_true", dest="as_json")
 
@@ -596,6 +594,8 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
 def _cmd_backfill_statements(args: argparse.Namespace) -> int:
     from filings_library.sec_statements import sync_sec_statement_trees_for_company
 
+    if not args.sec_user_agent:
+        raise ValueError("FILINGS_SEC_USER_AGENT or --sec-user-agent is required")
     store, cas = _open_store_and_cas(args.data_dir)
     try:
         sk_rows = store.conn.execute(

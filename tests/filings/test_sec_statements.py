@@ -119,7 +119,7 @@ _INSTANCE_XML = b"""<?xml version="1.0" encoding="utf-8"?>
 <xbrli:xbrl
     xmlns:xbrli="http://www.xbrl.org/2003/instance"
     xmlns:xbrldi="http://xbrl.org/2006/xbrldi"
-    xmlns:us-gaap="http://fasb.org/us-gaap/2025"
+    xmlns:us-gaap="http://example.com/us-gaap/2025"
     xmlns:ext="http://example.com/20260930">
   <xbrli:context id="c_q3">
     <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001018724</xbrli:identifier></xbrli:entity>
