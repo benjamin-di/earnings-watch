@@ -1016,3 +1016,68 @@ def test_buyback_skips_remaining_authorization_status_only_paragraphs() -> None:
         "source_sha256": "ccc333",
     }
     assert extract_buyback_events(doc, status_md) == []
+
+
+def test_eu_bank_undated_launch_completion_italian_and_share_cancellation() -> None:
+    """Continental EU bank patterns: undated PDF launch, completed-over-begun, Italian miliardi, share cancellation."""
+    # 1. Undated interim report with newly launched EUR 1.2bn tranche (began 4 September 2026)
+    launch_md = (
+        "Interim report as at 30 September 2026\n\n"
+        "Delta Bank has launched another share buyback programme. Following approval by the ECB, "
+        "the Board decided on 3 September 2026 to launch another share buyback programme of €1.2bn. "
+        "The buyback began on 4 September 2026 and shares repurchased will be cancelled."
+    )
+    doc_launch = {
+        "document_id": "doc-delta-q3",
+        "source_key": "delta-bank",
+        "form_family": "results_release",
+        "title": "Interim report as at 30 September 2026",
+        "filing_date": "undated",
+        "source_url": "https://ir.delta-bank.example.com/q3-2026.pdf",
+        "source_sha256": "ddd444",
+    }
+    ev_launch = extract_buyback_events(doc_launch, launch_md)
+    assert len(ev_launch) == 1
+    assert ev_launch[0]["event_kind"] == "commenced"
+    assert ev_launch[0]["authorized_amount"] == 1_200_000_000.0
+    assert ev_launch[0]["currency"] == "EUR"
+    assert ev_launch[0]["window_start"] == "2026-09-04"
+    assert ev_launch[0]["announced_date"] == "2026-09-03"
+    assert ev_launch[0]["program_key"] == "2026-eur-1.2b"
+
+    # 2. Completion report mentioning when the programme "had begun" must classify as completed
+    comp_md = (
+        "Delta Bank completed a share buyback. On 9 March 2026, Delta Bank successfully completed "
+        "its sixth share buyback programme. Delta Bank had begun the buyback, with a volume of "
+        "€524m, on 12 February 2026."
+    )
+    doc_comp = {**doc_launch, "document_id": "doc-delta-q1", "title": "Q1 2026 Interim Report"}
+    ev_comp = extract_buyback_events(doc_comp, comp_md)
+    assert len(ev_comp) == 1
+    assert ev_comp[0]["event_kind"] == "completed"
+    assert ev_comp[0]["authorized_amount"] == 524_000_000.0
+    assert ev_comp[0]["announced_date"] == "2026-03-09"
+
+    # 3. Italian buyback paragraph with "2,3 miliardi" and "concluso"
+    it_md = (
+        "Resoconto intermedio al 30 settembre 2026\n\n"
+        "Nel corso del terzo trimestre è stato portato avanti e successivamente concluso il "
+        "programma di acquisto di azioni proprie finalizzato all'annullamento (buyback), "
+        "autorizzato dalla BCE e approvato dall'Assemblea del 30 aprile 2026 per un esborso "
+        "complessivo massimo di 2,3 miliardi."
+    )
+    doc_it = {
+        "document_id": "doc-epsilon-q3",
+        "source_key": "epsilon-bank",
+        "form_family": "results_release",
+        "title": "Resoconto intermedio al 30 settembre 2026",
+        "filing_date": "undated",
+        "source_url": "https://ir.epsilon-bank.example.com/q3.pdf",
+        "source_sha256": "eee555",
+    }
+    ev_it = extract_buyback_events(doc_it, it_md)
+    assert len(ev_it) == 1
+    assert ev_it[0]["event_kind"] == "completed"
+    assert ev_it[0]["authorized_amount"] == 2_300_000_000.0
+    assert ev_it[0]["currency"] == "EUR"
+    assert ev_it[0]["announced_date"] == "2026-04-30"

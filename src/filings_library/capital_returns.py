@@ -42,7 +42,8 @@ _BUYBACK_PROGRAM_RE = re.compile(
     r"extension\s+of\b[^.\n]{0,60}\bbuy-?back|"
     r"authoriz\w*\b[^.\n]{0,60}\brepurchase|"
     r"buy-?back\s+(?:program(?:me)?|tranche)|"
-    r"repurchase\s+authorization"
+    r"repurchase\s+authorization|"
+    r"programma\s+di\s+acquisto\s+di\s+azioni\s+proprie"
     r")\b",
     re.IGNORECASE,
 )
@@ -117,6 +118,8 @@ _PROGRAM_AMOUNT_RE = re.compile(
     r"|"
     r"\b(?P<iso_cur>USD|EUR|GBP|HKD|RMB|CNY|AUD|CAD|CHF|JPY|SGD|SEK|DKK|NOK|KRW|TWD|ZAR)\s*"
     r"(?P<iso_val>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"|"
+    r"\b(?P<it_val>\d+(?:,\d+)?)\s*(?P<it_scale>miliard[io]|milion[ei])\b"
     r")\s*(?P<scale>billion|bn|b|million|mn|m)?\b",
     re.IGNORECASE,
 )
@@ -204,7 +207,7 @@ _WINDOW_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _WINDOW_START_RE = re.compile(
-    rf"(?:commenc(?:e|es|ed|ing)|start(?:s|ed|ing)?|begin(?:s|ning)?|effective)\s+"
+    rf"(?:commenc(?:e|es|ed|ing)|start(?:s|ed|ing)?|begin(?:s|ning)?|began|launch(?:ed|es|ing)?|effective)\s+"
     rf"(?:on\s+|from\s+)?{_DATE_PAT}",
     re.IGNORECASE,
 )
@@ -525,9 +528,9 @@ def _dividend_richness(row: Mapping[str, Any]) -> int:
 
 def _scale_multiplier(scale: str | None) -> float:
     low = (scale or "").strip().lower()
-    if low in {"billion", "bn", "b"}:
+    if low in {"billion", "bn", "b", "miliardi", "miliardo"}:
         return 1_000_000_000.0
-    if low in {"million", "mn", "m"}:
+    if low in {"million", "mn", "m", "milioni", "milione"}:
         return 1_000_000.0
     if low == "thousand":
         return 1_000.0
@@ -544,6 +547,10 @@ def _extract_buyback_amount(text: str) -> tuple[float | None, str]:
         elif match.group("iso_val") is not None:
             raw_val = float(match.group("iso_val").replace(",", ""))
             cur = _normalize_currency(match.group("iso_cur"))
+        elif match.group("it_val") is not None:
+            raw_val = float(match.group("it_val").replace(",", "."))
+            scale = match.group("it_scale")
+            cur = "EUR"
         else:
             continue
         amount = raw_val * _scale_multiplier(scale)
@@ -557,7 +564,8 @@ def _extract_buyback_amount(text: str) -> tuple[float | None, str]:
         if scale:
             score += 2
         if re.search(
-            r"\b(?:buy-?back|repurchase|up\s+to|aggregate|authoriz|program|tranche)\b", ctx
+            r"\b(?:buy-?back|repurchase|up\s+to|aggregate|authoriz|program|tranche|esborso|azioni\s+proprie)\b",
+            ctx,
         ):
             score += 3
         if best is None or score > best[0]:
@@ -575,25 +583,89 @@ def _extract_max_shares(text: str) -> float | None:
     return raw_val * _scale_multiplier(match.group("scale"))
 
 
+_PROGRAM_CANCELLED_RE = re.compile(
+    r"\b(?:program(?:me)?|buy-?back|repurchase|tranche|authoriz\w*)\s+"
+    r"(?:has\s+been\s+|was\s+|is\s+)?(?:cancel(?:led|ed)|terminat(?:ed|ing)|revok(?:ed|ing)|suspend(?:ed|ing))\b",
+    re.IGNORECASE,
+)
+_COMPLETION_LEAD_RE = re.compile(
+    r"\b(?:complet(?:ed|ion)|conclud(?:ed|ing)|concluso)\b",
+    re.IGNORECASE,
+)
+_CHAINED_COMMENCE_RE = re.compile(
+    r"\b(?:will\s+commence|future\s+commencement|commencement\s+of\b[^.\n]{0,60}\bbuy-?back|"
+    r"(?:has\s+launched|decided\s+to\s+launch|new\s+[^\n]{0,30}buy-?back))\b",
+    re.IGNORECASE,
+)
+_ITALIAN_MONTHS: dict[str, int] = {
+    "gennaio": 1,
+    "febbraio": 2,
+    "marzo": 3,
+    "aprile": 4,
+    "maggio": 5,
+    "giugno": 6,
+    "luglio": 7,
+    "agosto": 8,
+    "settembre": 9,
+    "ottobre": 10,
+    "novembre": 11,
+    "dicembre": 12,
+}
+_ITALIAN_DATE_RE = re.compile(
+    r"\b(?P<d>\d{1,2})\s+(?P<m>gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\s+(?P<y>\d{4})\b",
+    re.IGNORECASE,
+)
+_DMY_SLASH_RE = re.compile(r"\b(?P<d>[0-3]?\d)/(?P<m>[01]?\d)/(?P<y>20\d{2})\b")
+
+
+def _parse_any_date(text: str) -> str | None:
+    m = _DATE_RE.search(text)
+    if m is not None:
+        iso = _parse_date_match(m)
+        if iso:
+            return iso
+    mi = _ITALIAN_DATE_RE.search(text)
+    if mi is not None:
+        try:
+            return date(
+                int(mi.group("y")),
+                _ITALIAN_MONTHS[mi.group("m").lower()],
+                int(mi.group("d")),
+            ).isoformat()
+        except ValueError:
+            pass
+    ms = _DMY_SLASH_RE.search(text)
+    if ms is not None:
+        try:
+            return date(int(ms.group("y")), int(ms.group("m")), int(ms.group("d"))).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
 def _classify_buyback_event_kind(text: str, title: str) -> str:
     combined = f"{title} {text}"
-    # Check commencement/launch first so "commencement of tranche following completion of prior tranche"
-    # is classified as "commenced", not "completed".
+    lead = f"{title} {text[:220]}"
+    # Chained commencement ("Future commencement ... following completion of prior tranche")
+    # must stay "commenced".
+    if _CHAINED_COMMENCE_RE.search(lead):
+        return "commenced"
+    # Completion reports that mention when the programme "had begun" / "was launched" are "completed".
+    if _COMPLETION_LEAD_RE.search(lead):
+        return "completed"
     if re.search(
-        r"\b(?:commenc(?:e|es|ed|ement|ing)|launch(?:es|ed|ing)?|initiat(?:e|es|ed|ing)|begin(?:s|ning)?)\b",
+        r"\b(?:commenc(?:e|es|ed|ement|ing)|launch(?:es|ed|ing)?|initiat(?:e|es|ed|ing)|begin(?:s|ning)?|began)\b",
         combined,
         re.IGNORECASE,
     ):
         return "commenced"
     if re.search(r"\bexten(?:d|ds|ded|sion|ding)\b", combined, re.IGNORECASE):
         return "extended"
-    if re.search(
-        r"\b(?:cancel(?:led|ed|lation|s)?|terminat(?:e|es|ed|ion))\b", combined, re.IGNORECASE
-    ):
+    if _PROGRAM_CANCELLED_RE.search(combined):
         return "cancelled"
-    if re.search(r"\b(?:complet(?:ed|ion)|conclud(?:ed|ing))\b", combined, re.IGNORECASE):
+    if _COMPLETION_LEAD_RE.search(combined):
         return "completed"
-    if re.search(r"\bapprov(?:ed|al)\b", combined, re.IGNORECASE):
+    if re.search(r"\bapprov(?:ed|al|ato)\b", combined, re.IGNORECASE):
         return "approved"
     return "authorized"
 
@@ -668,11 +740,13 @@ def extract_buyback_events(
     source_sha256 = str(doc.get("source_sha256") or "").strip()
     filing_date = _valid_iso_date(str(doc.get("filing_date") or ""))
 
+    doc_fallback_date = _parse_any_date(f"{title} {markdown[:600]}")
+
     raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", markdown) if p.strip()]
     selected_indices: list[int] = []
     for idx, para in enumerate(raw_paras):
         if _BUYBACK_PROGRAM_RE.search(para) or re.search(
-            r"\b(?:buy-?back|repurchase)\b", para, re.IGNORECASE
+            r"\b(?:buy-?back|repurchase|azioni\s+proprie)\b", para, re.IGNORECASE
         ):
             if idx not in selected_indices:
                 selected_indices.append(idx)
@@ -680,74 +754,94 @@ def extract_buyback_events(
             if idx + 1 < len(raw_paras) and (idx + 1) not in selected_indices:
                 nxt = raw_paras[idx + 1]
                 if re.search(
-                    r"\b(?:program(?:me)?|tranche|no\s+later\s+than|through|until|from|commenc|shares)\b",
+                    r"\b(?:program(?:me)?|tranche|no\s+later\s+than|through|until|from|commenc|began|shares)\b",
                     nxt,
                     re.IGNORECASE,
                 ):
                     selected_indices.append(idx + 1)
-    matched_paras = [raw_paras[i] for i in selected_indices[:4]]
-    if not matched_paras:
+    if not selected_indices:
         return []
 
-    combined_text = _clean_text(" ".join(matched_paras))
-    if not combined_text or _DAILY_BUYBACK_EXCLUDE_RE.search(combined_text):
-        return []
+    # Group contiguous/adjacent paragraphs so multi-tranche results releases emit separate events.
+    groups: list[list[int]] = []
+    for idx in selected_indices:
+        if not groups or idx - groups[-1][-1] > 2:
+            groups.append([idx])
+        elif len(groups[-1]) < 3:
+            groups[-1].append(idx)
 
-    # Skip pure historical remaining-authorization disclosures when no new program action occurred.
-    if re.search(
-        r"\bremaining\s+under\s+(?:its|the|our)\s+share\s+repurchase\s+authorization\b",
-        combined_text,
-        re.IGNORECASE,
-    ) and not re.search(
-        r"\b(?:approved\s+(?:an\s+increase|a\s+new|an\s+additional)|authorized\s+(?:an\s+increase|a\s+new|an\s+additional)|commenc(?:e|ed|ing)\s+a\s+(?:share\s+)?buy-?back|completed\s+(?:its|the)\s+(?:share\s+)?buy-?back)\b",
-        combined_text,
-        re.IGNORECASE,
-    ):
-        return []
+    emitted: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for group in groups[:4]:
+        combined_text = _clean_text(" ".join(raw_paras[i] for i in group))
+        if not combined_text or _DAILY_BUYBACK_EXCLUDE_RE.search(combined_text):
+            continue
+        if not _BUYBACK_PROGRAM_RE.search(combined_text) and not _BUYBACK_PROGRAM_RE.search(title):
+            continue
 
-    event_kind = _classify_buyback_event_kind(combined_text, title)
-    authorized_amount, currency = _extract_buyback_amount(combined_text)
-    max_shares = _extract_max_shares(combined_text)
-    window_start, window_end, window_note = _extract_buyback_window(combined_text)
+        # Skip pure historical remaining-authorization disclosures when no new program action occurred.
+        if re.search(
+            r"\bremaining\s+under\s+(?:its|the|our)\s+share\s+repurchase\s+authorization\b",
+            combined_text,
+            re.IGNORECASE,
+        ) and not re.search(
+            r"\b(?:approved\s+(?:an\s+increase|a\s+new|an\s+additional)|authorized\s+(?:an\s+increase|a\s+new|an\s+additional)|commenc(?:e|ed|ing)\s+a\s+(?:share\s+)?buy-?back|completed\s+(?:its|the)\s+(?:share\s+)?buy-?back)\b",
+            combined_text,
+            re.IGNORECASE,
+        ):
+            continue
 
-    if (
-        authorized_amount is None
-        and max_shares is None
-        and window_end is None
-        and event_kind not in {"completed", "cancelled"}
-    ):
-        return []
+        event_kind = _classify_buyback_event_kind(combined_text, title)
+        authorized_amount, currency = _extract_buyback_amount(combined_text)
+        max_shares = _extract_max_shares(combined_text)
+        window_start, window_end, window_note = _extract_buyback_window(combined_text)
 
-    announced_date = filing_date or window_start or window_end
-    dedupe_date = window_end or announced_date or filing_date or window_start or "undated"
+        if (
+            authorized_amount is None
+            and max_shares is None
+            and window_end is None
+            and event_kind not in {"completed", "cancelled"}
+        ):
+            continue
 
-    year_source = window_start or announced_date or window_end or filing_date or ""
-    year = year_source[:4] if len(year_source) >= 4 and year_source[:4].isdigit() else "unknown"
-    program_key = _format_program_key(
-        year=year,
-        currency=currency,
-        authorized_amount=authorized_amount,
-    )
+        para_date = _parse_any_date(combined_text)
+        announced_date = filing_date or para_date or window_start or window_end or doc_fallback_date
+        dedupe_date = window_end or announced_date or filing_date or window_start or "undated"
 
-    row = {
-        "id": _buyback_row_id(source_key, document_id, event_kind, dedupe_date),
-        "source_key": source_key,
-        "program_key": program_key,
-        "event_kind": event_kind,
-        "dedupe_date": dedupe_date,
-        "authorized_amount": authorized_amount,
-        "currency": currency,
-        "max_shares": max_shares,
-        "announced_date": announced_date,
-        "window_start": window_start,
-        "window_end": window_end,
-        "window_note": window_note,
-        "document_id": document_id,
-        "source_url": source_url,
-        "source_sha256": source_sha256,
-        "evidence": _make_evidence(combined_text),
-    }
-    return [row]
+        year_source = window_start or announced_date or window_end or filing_date or ""
+        year = year_source[:4] if len(year_source) >= 4 and year_source[:4].isdigit() else "unknown"
+        program_key = _format_program_key(
+            year=year,
+            currency=currency,
+            authorized_amount=authorized_amount,
+        )
+
+        ukey = (document_id, event_kind, dedupe_date)
+        if ukey in seen_keys:
+            continue
+        seen_keys.add(ukey)
+
+        emitted.append(
+            {
+                "id": _buyback_row_id(source_key, document_id, event_kind, dedupe_date),
+                "source_key": source_key,
+                "program_key": program_key,
+                "event_kind": event_kind,
+                "dedupe_date": dedupe_date,
+                "authorized_amount": authorized_amount,
+                "currency": currency,
+                "max_shares": max_shares,
+                "announced_date": announced_date,
+                "window_start": window_start,
+                "window_end": window_end,
+                "window_note": window_note,
+                "document_id": document_id,
+                "source_url": source_url,
+                "source_sha256": source_sha256,
+                "evidence": _make_evidence(combined_text),
+            }
+        )
+    return emitted
 
 
 def derive_active_buybacks(
