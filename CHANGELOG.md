@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.30.2] - 2026-11-30
+
+### Fixed
+- `filings_library/capital_returns`: extract fallback announcement/start dates from undated continental EU bank IR PDFs (English, Italian, DD/MM/YYYY, and `"began"`/`"launched"` window starts), prevent share-cancellation clauses from marking buyback programs `cancelled`, classify completion reports mentioning prior launch dates as `completed`, support Italian `programma di acquisto di azioni proprie` / `miliardi` amounts, and group adjacent paragraphs so multi-tranche results releases emit separate events.
+- `email`: add muted class to email section headings for dark-mode contrast.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.30.1.
+
 ## [0.30.1] - 2026-11-30
 
 ### Fixed
