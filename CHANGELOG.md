@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.31.0] - 2026-11-30
+
+### Added
+- `filings_library`: add HTTP `Range` remote ZIP linkbase reader (`remote_zip.py`) and EU/UK ESEF As-Reported statement tree extractor (`esef_statements.py`) joining Range-extracted `_pre/_cal/_lab-en.xml` with cached `esef_json_cache` OIM facts.
+- `filings_library`: merge multi-block `<presentationLink>`/`<calculationLink>` elements per role, add embedded `*.xsd` linkbase fallback for SEC filers without loose linkbase files (e.g. Oracle), enable `"ESEF"` annual stitching, and extend `worker.py` + `filings-library backfill-statements` to both SEC and ESEF issuers.
+
+### Upgrade
+- Action required: none (run `filings-library backfill-statements` to populate EU/UK ESEF and Oracle statement trees immediately; worker also syncs incrementally).
+- Rollback: compatible with 0.30.3 (zero schema changes).
+
 ## [0.30.3] - 2026-11-30
 
 ### Fixed
