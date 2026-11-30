@@ -470,8 +470,9 @@ def create(settings: Settings) -> FastMCP:
                                 max_periods=max_periods,
                                 periodicity=periodicity,
                             )
+                            has_financial_facts = bool(stmts.get("rows") or stmts.get("periods"))
                             financials_snapshot = {
-                                "has_facts": True,
+                                "has_facts": has_financial_facts,
                                 "cik": int(facts_meta["cik"]),
                                 "fetched_at": str(facts_meta["fetched_at"]),
                                 "periodicity": periodicity,

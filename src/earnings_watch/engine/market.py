@@ -65,13 +65,17 @@ def resolve_market_identity(source: Source) -> tuple[str | None, str | None]:
         suffix = "HK"
         return f"{int(ticker):04d}.{suffix}", "XHKG"
 
-    # Unambiguous US equity: SEC CIK + US-prefixed ISIN + bare US-style ticker.
+    # Unambiguous US equity: SEC CIK + bare US-style ticker with either an explicit US MIC
+    # (when not a bond XS ISIN) or a US-prefixed ISIN when exchange is omitted.
     isin = (source.isin or "").strip().upper()
+    us_mics = {"XNYS", "XNAS", "ARCX", "XASE", "BATS"}
     if (
         source.sec_cik is not None
-        and isin.startswith("US")
         and _BARE_US_TICKER_RE.fullmatch(ticker)
-        and exchange in {"", "XNYS", "XNAS", "ARCX", "XASE", "BATS"}
+        and (
+            (exchange in us_mics and not isin.startswith("XS"))
+            or (exchange == "" and isin.startswith("US"))
+        )
     ):
         return ticker, (exchange or "XNYS")
 

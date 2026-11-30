@@ -40,6 +40,7 @@ _ALLOWED_FORMS = frozenset(
         "6-K",
         "8-K",
         "DEF 14A",
+        "424B4",
     }
 )
 _ALLOWED_8K_ITEMS = frozenset({"2.02", "7.01", "8.01"})
@@ -99,6 +100,9 @@ def _format_sec_title(
         ]
         return f"{form} · {', '.join(formatted)}"
 
+    if upper_form == "424B4" and is_bare:
+        return "424B4 · Final Prospectus"
+
     if upper_form in _PERIOD_TITLED_FORMS and is_bare and period_end:
         return f"{form} ({period_end})"
 
@@ -117,6 +121,7 @@ _FORM_FAMILY_MAP: dict[str, FormFamily] = {
     "6-K": FormFamily.CURRENT_REPORT,
     "8-K": FormFamily.CURRENT_REPORT,
     "DEF 14A": FormFamily.PROXY,
+    "424B4": FormFamily.OFFERING,
 }
 
 _EX99_NAME_RE = re.compile(r"(?:ex(?:hibit)?[-_]?99|99[-_.]?\d)", re.IGNORECASE)

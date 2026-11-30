@@ -877,3 +877,39 @@ def test_spa_shell_resolves_suite_brand_and_formats_form_types():
     assert format_display_form_type("databook") == "Databook"
     assert format_display_form_type("financial_statements") == "Financial Statements"
     assert format_display_form_type("interim_report") == "Interim Report"
+
+
+@pytest.mark.asyncio
+async def test_ffd_only_company_facts_does_not_claim_xbrl_financials(tmp_path: Path) -> None:
+    svc, _, _, _ = _seed_service(tmp_path)
+    # Seed beta with an ffd-only SEC companyfacts blob (e.g. newly IPO'd issuer before first 10-Q/10-K).
+    ffd_only_facts = {
+        "cik": 2130999,
+        "facts": {
+            "ffd": {
+                "NetFeeAmt": {
+                    "units": {
+                        "USD": [
+                            {
+                                "val": 100000,
+                                "filed": "2026-11-19",
+                                "form": "S-1/A",
+                                "accn": "0001628280-26-000008",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    }
+    ffd_sha = svc._cas.put_bytes(json.dumps(ffd_only_facts).encode("utf-8"))
+    svc._store.upsert_company_facts("beta", 2130999, ffd_sha)
+
+    status_bob = await svc.status("sub-bob")
+    beta_entry = next(c for c in status_bob["companies"] if c["source_key"] == "beta")
+    assert beta_entry["has_company_facts"] is False
+
+    # Existing us-gaap issuer (alpha) still reports has_company_facts=True.
+    status_alice = await svc.status("sub-alice")
+    alpha_entry = next(c for c in status_alice["companies"] if c["source_key"] == "alpha")
+    assert alpha_entry["has_company_facts"] is True

@@ -32,7 +32,11 @@ from filings_library.search import (
 )
 from filings_library.store import FilingsStore
 from filings_library.targets_client import LibraryTargetsClient
-from filings_library.xbrl import STANDARD_METRIC_ALIASES, extract_sec_observations
+from filings_library.xbrl import (
+    STANDARD_METRIC_ALIASES,
+    companyfacts_financial_accessions,
+    extract_sec_observations,
+)
 from filings_library.xlsx_export import build_financials_xlsx
 
 T = TypeVar("T")
@@ -766,9 +770,17 @@ class FilingsService:
                 else:
                     latest_filing_date = None
 
-                has_facts = self._store.get_company_facts(
-                    sk
-                ) is not None or self._store.has_financial_observations(sk)
+                has_facts = self._store.has_financial_observations(sk)
+                if not has_facts:
+                    facts_meta = self._store.get_company_facts(sk)
+                    if facts_meta is not None:
+                        fsha = str(facts_meta["facts_sha256"])
+                        if self._cas.has(fsha):
+                            try:
+                                facts_json = json.loads(self._cas.get_bytes(fsha).decode("utf-8"))
+                                has_facts = bool(companyfacts_financial_accessions(facts_json))
+                            except Exception:
+                                has_facts = False
                 webcast_rows = self._store.conn.execute(
                     """
                     SELECT source_url

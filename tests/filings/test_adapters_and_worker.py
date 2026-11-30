@@ -51,6 +51,62 @@ def test_sec_user_agent_enforcement() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sec_edgar_discovers_424b4_final_prospectus_and_skips_drafts() -> None:
+    submissions_payload = {
+        "cik": "0002130999",
+        "filings": {
+            "recent": {
+                "form": ["8-K", "424B4", "S-1/A", "S-1", "F-1/A"],
+                "accessionNumber": [
+                    "0001628280-26-000010",
+                    "0001628280-26-000009",
+                    "0001628280-26-000008",
+                    "0001628280-26-000007",
+                    "0001628280-26-000006",
+                ],
+                "filingDate": [
+                    "2026-11-25",
+                    "2026-11-19",
+                    "2026-11-17",
+                    "2026-10-26",
+                    "2026-10-15",
+                ],
+                "reportDate": ["2026-11-19", "", "", "", ""],
+                "primaryDocument": [
+                    "newc-20261119.htm",
+                    "newco-424b4.htm",
+                    "newco-sx1a.htm",
+                    "newco-sx1.htm",
+                    "newco-fx1a.htm",
+                ],
+                "primaryDocDescription": ["8-K", "424B4", "S-1/A", "S-1", "F-1/A"],
+                "items": [["7.01"], [], [], [], []],
+            }
+        },
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("CIK0002130999.json"):
+            return httpx.Response(200, json=submissions_payload)
+        return httpx.Response(404)
+
+    adapter = SecEdgarAdapter(
+        user_agent=SEC_UA,
+        backfill_years=3,
+        transport=httpx.MockTransport(_handler),
+        resolver=_public_test_resolver,
+    )
+    company = CompanyTarget(
+        source_key="newco", ticker="NEWC", exchange="XNAS", name="NewCo Inc.", sec_cik=2130999
+    )
+    cands = await adapter.discover(company, today=date(2026, 11, 30))
+    by_form = {c.form_type: c for c in cands}
+    assert set(by_form) == {"8-K", "424B4"}
+    assert by_form["424B4"].form_family == FormFamily.OFFERING
+    assert by_form["424B4"].title == "424B4 · Final Prospectus"
+
+
+@pytest.mark.asyncio
 async def test_sec_edgar_10q_6k_ex99_and_companyfacts() -> None:
     submissions_payload = {
         "cik": "0000123456",

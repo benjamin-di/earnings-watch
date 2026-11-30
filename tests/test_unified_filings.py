@@ -753,3 +753,45 @@ async def test_company_brief_calendar_fields_and_unified_api_companies(tmp_path:
         assert by_key["gamma"]["is_holding"] is False
         assert by_key["gamma"]["is_watchlist"] is True
         assert by_key["gamma"]["next_event"] is None
+
+
+async def test_company_brief_ffd_only_company_facts_reports_has_facts_false(tmp_path: Path):
+    settings, _, _ = _seed_dual_dbs(tmp_path)
+    assert settings.filings_data_dir is not None
+    fstore = FilingsStore(settings.filings_data_dir / "filings.sqlite3")
+    fcas = ContentAddressedStore(settings.filings_data_dir)
+    try:
+        ffd_only = {
+            "cik": 2130999,
+            "facts": {
+                "ffd": {
+                    "TtlOfferingAmt": {
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 5000000000,
+                                    "filed": "2026-11-19",
+                                    "form": "S-1/A",
+                                    "accn": "0001628280-26-000008",
+                                }
+                            ]
+                        }
+                    }
+                }
+            },
+        }
+        ffd_sha = fcas.put_bytes(json.dumps(ffd_only).encode("utf-8"))
+        fstore.upsert_company_facts("acme", 2130999, ffd_sha)
+    finally:
+        fstore.close()
+
+    p_tok = person_context.set("alice")
+    a_tok = portfolio_admitted_context.set(False)
+    try:
+        async with Client(create_earnings_mcp(settings)) as client:
+            res = await client.call_tool("earnings_company_brief", {"company": "ACME"})
+            payload = json.loads(res.content[0].text)
+            assert payload["filings"]["financials"]["has_facts"] is False
+    finally:
+        portfolio_admitted_context.reset(a_tok)
+        person_context.reset(p_tok)

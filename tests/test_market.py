@@ -81,6 +81,16 @@ def test_resolve_market_identity_respects_explicit_and_never_guesses_bond_isins(
     s_us = _source(key="us-co", ticker="EXMP", isin="US1234567890", sec_cik=123456)
     assert resolve_market_identity(s_us) == ("EXMP", "XNYS")
 
+    # Explicit US MIC + SEC CIK + bare ticker maps even without an ISIN (manual watchlist IPO).
+    s_us_no_isin = _source(key="us-ipo", ticker="NEWC", exchange="XNAS", isin=None, sec_cik=2130999)
+    assert resolve_market_identity(s_us_no_isin) == ("NEWC", "XNAS")
+
+    # Bond ISIN (XS...) stays unmapped even when an exchange and SEC CIK are set.
+    s_us_bond = _source(
+        key="us-bond", ticker="BOND", exchange="XNAS", isin="XS2819840120", sec_cik=2130998
+    )
+    assert resolve_market_identity(s_us_bond) == (None, None)
+
     # Explicit XASX listing.
     s_au = _source(key="au-co", ticker="EHL", exchange="XASX")
     assert resolve_market_identity(s_au) == ("EHL.AX", "XASX")
