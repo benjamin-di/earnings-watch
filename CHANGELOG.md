@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.33.0] - 2026-12-01
+
+### Added
+- `filings_library`: add deterministic HTML/Markdown pipe-table statement extractor (`html_statements.py`) for SEC `424B4`/`S-1`/`F-1` offerings and `6-K` interim reports, supporting mixed-duration columns, `(continued)` table merging, shifted currency spacer columns, unlabeled BS subtotals, and expense-magnitude weighted tie-outs.
+- `filings_library/statement_stitcher`: admit `offering` and `current_report` trees at lowest form-family priority so `sec_xbrl` supersedes automatically once a `10-K`/`10-Q`/`20-F` is filed.
+
+### Fixed
+- `filings_library/printed_numbers`: support outer currency symbols before parentheses (`$ (1,531)`), add KRW/Korean won detection, use word-boundary currency matching so `"unaudited"` cannot match `"AUD"`, and ignore `"except ... in thousands"` qualifiers when detecting monetary scale.
+
+### Upgrade
+- Action required: none (run `filings-library backfill-statements` to populate `424B4`/`6-K` statement trees immediately; worker also syncs incrementally).
+- Rollback: compatible with 0.32.0 (zero schema changes).
+
 ## [0.32.0] - 2026-11-30
 
 ### Added
