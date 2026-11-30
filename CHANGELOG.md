@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.30.1] - 2026-11-30
+
+### Fixed
+- `filings_library/capital_returns`: prevent regex backtracking on scaled total dividend amounts (e.g. `£955 million or 12.0 pence per ordinary share` now extracts `0.12 GBP`), capture `"will pay ... dividend ... on <date>"` payment dates, skip preferred-stock-only dividend clauses, and skip historical remaining-authorization buyback status paragraphs.
+- `earnings_watch/market_sync`: refresh US `market_upcoming_dividends` once per UTC day even when EOD price bars are already fresh.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.30.0.
+
 ## [0.30.0] - 2026-11-30
 
 ### Added
