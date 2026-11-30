@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.29.1] - 2026-11-30
+
+### Fixed
+- `filings_library`: wire `doc_id_by_accn` in SEC worker persistence, link ESEF observations to matching annual report documents, prefer linked `document_id` on observation tie-breaks, and pass `data-jump-locator` when opening source filings from financials tables.
+- `filings_library`: prevent trailing-12-month (`12M`) flow disclosures in `10-Q`/`10-Q/A` filings from being coerced into `FY` or fabricating bogus `Q4` periods.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.29.0 (zero schema changes).
+
 ## [0.29.0] - 2026-11-30
 
 ### Added
