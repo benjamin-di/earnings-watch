@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.28.0] - 2026-11-30
+
+### Added
+- `filings_statements`: added `cost_of_revenue`, `research_and_development`, and `diluted_shares` standardized XBRL lines, plus a `derived_rows` section with exact, sign-safe analyst metrics (`gross_profit_derived` fallback when `GrossProfit` is untagged, `gross_margin_pct`, `operating_margin_pct`, `net_margin_pct`, `free_cash_flow`, `revenue_yoy_pct`, `net_income_yoy_pct`).
+- `filings_facts`: added friendly standardized metric alias resolution (e.g., `revenue`, `capex`, `cash`, `diluted_shares`) and optional `concept_search` discovery mode returning available XBRL concept names, labels, units, and entry counts.
+- `filings_outline`: added `phrase_hits` (exact multi-word phrase count) and `table_count` (markdown table count per chunk) to pinpoint financial statements inside large non-US ESEF and PDF filings.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.27.1.
+
 ## [0.27.1] - 2026-11-30
 
 ### Fixed
