@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.28.3] - 2026-11-30
+
+### Fixed
+- `market`: resolve US equity market identity when an explicit US exchange MIC (`XNAS`, `XNYS`, `ARCX`, `XASE`, `BATS`) and SEC CIK are present even without an ISIN, while keeping bond `XS` ISINs unmapped.
+- `sec_edgar`: ingest SEC `424B4` final IPO prospectuses under `offering` with readable `424B4 · Final Prospectus` titles (skipping redundant `S-1`/`S-1/A`/`F-1`/`F-1/A` drafts).
+- `filings`: gate `has_company_facts` and `earnings_company_brief.financials.has_facts` on actual financial facts (`us-gaap`/`ifrs-full` or extracted observations) so `ffd`-only SEC companyfacts blobs on newly IPO'd issuers do not show a false `XBRL` badge.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.28.2.
+
 ## [0.28.2] - 2026-11-30
 
 ### Fixed
