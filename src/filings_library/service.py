@@ -576,7 +576,10 @@ class FilingsService:
             for obs in stored_obs:
                 if sec_obs and obs.get("source_method") == "sec_xbrl":
                     continue
-                if not str(obs.get("document_id") or "").strip() and obs.get("source_method") == "esef_json":
+                if (
+                    not str(obs.get("document_id") or "").strip()
+                    and obs.get("source_method") == "esef_json"
+                ):
                     loc = str(obs.get("locator") or "")
                     fxo = loc.removeprefix("esef:") if loc.startswith("esef:") else ""
                     pe = str(obs.get("period_end") or "").strip()[:10]

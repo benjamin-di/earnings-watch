@@ -263,7 +263,9 @@ def test_service_statements_resolves_document_id_over_unlinked_stored_sec_and_es
     )
     store.upsert_document(ar_doc)
 
-    service = FilingsService(store, cas, StaticScopeResolver({"alice": {"synth-retail", "synth-eu"}}))
+    service = FilingsService(
+        store, cas, StaticScopeResolver({"alice": {"synth-retail", "synth-eu"}})
+    )
     sec_res = asyncio.run(service.statements("alice", "synth-retail", periodicity="quarterly"))
     rev_row = next(r for r in sec_res["rows"] if r["key"] == "revenue")
     assert rev_row["values"]["2026-Q3"]["document_id"] == "doc-10q-2026q3"
