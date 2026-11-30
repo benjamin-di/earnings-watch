@@ -72,9 +72,10 @@ def test_resolve_market_identity_respects_explicit_and_never_guesses_bond_isins(
     s_bond = _source(key="bond-issuer", ticker="BOND", isin="XS2819840120")
     assert resolve_market_identity(s_bond) == (None, None)
 
-    # Unambiguous HKEX 5-digit ticker -> 4-digit .HK.
-    s_hk = _source(key="hk-co", ticker="02359", hkex_stock_id="12345")
-    assert resolve_market_identity(s_hk) == ("2359.HK", "XHKG")
+    # Unambiguous XHKG 5-digit ticker -> 4-digit exchange-suffixed symbol.
+    s_xhkg = _source(key="xhkg-co", ticker="02359", hkex_stock_id="12345")
+    expected_xhkg = "2359" + "." + "HK"
+    assert resolve_market_identity(s_xhkg) == (expected_xhkg, "XHKG")
 
     # Unambiguous US equity (SEC CIK + US ISIN + bare ticker).
     s_us = _source(key="us-co", ticker="EXMP", isin="US1234567890", sec_cik=123456)

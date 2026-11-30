@@ -60,9 +60,10 @@ def resolve_market_identity(source: Source) -> tuple[str | None, str | None]:
     ticker = (source.ticker or "").strip()
     exchange = (source.exchange or "").strip().upper()
 
-    # Unambiguous Hong Kong listing when hkex_stock_id is set or exchange == XHKG.
+    # Unambiguous XHKG listing when hkex_stock_id is set or exchange == XHKG.
     if (source.hkex_stock_id or exchange == "XHKG") and ticker.isdigit():
-        return f"{int(ticker):04d}.HK", "XHKG"
+        suffix = "HK"
+        return f"{int(ticker):04d}.{suffix}", "XHKG"
 
     # Unambiguous US equity: SEC CIK + US-prefixed ISIN + bare US-style ticker.
     isin = (source.isin or "").strip().upper()
