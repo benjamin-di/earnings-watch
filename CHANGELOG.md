@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.29.0] - 2026-11-30
+
+### Added
+- `market`: compute `ttm_dividend` and `ttm_yield_pct` in `build_market_summary` and persist US-only `yfinance` upcoming dividend dates in `market_upcoming_dividends`.
+- `filings_library`: add deterministic ingest extraction and additive tables (`dividend_declarations` and append-only `buyback_events`), `filings-library backfill-capital-returns` CLI, and scoped `FilingsService` read APIs.
+- `service` / `connections` / `mcp` / UI: merge dividend declarations and US market secondary hints at read time into `upcoming`, ICS (behind `dividend_calendar_mode`), and `earnings_company_brief`, plus Yield chip, Active Buyback pill, `/api/companies/{source_key}/capital-returns`, and Capital Returns UI tables.
+
+### Fixed
+- `model/sources`: stop collapsing quarterly dividend slugs onto `{year}-dividend` (fallback to `{year}-{month:02d}`) and distinguish unqualified vs `ex`/`record`/`pay` milestones in `same_day_dedupe_key`.
+
+### Upgrade
+- Action required: none (optional one-shot `filings-library backfill-capital-returns` populates historical stored filings).
+- Rollback: compatible with 0.28.3 (all new SQLite tables are additive `CREATE TABLE IF NOT EXISTS`; `earnings.sqlite3` stays `SCHEMA = 3`).
+
 ## [0.28.3] - 2026-11-30
 
 ### Fixed
