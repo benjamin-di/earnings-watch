@@ -1437,7 +1437,7 @@ def test_manifest_propagates_icon_only_card_links_to_enclosing_article_heading()
         <div class="card-body">
           <div class="flex items-center justify-between">
             <span class="card-body-date">Q3| 04/11/2026</span>
-            <a href="https://www.example-bank.com/-/media/Files/Press-Releases/EXB-9M26-Results-Press-Release-E_vF.pdf"
+            <a href="https://bank.example.com/-/media/Files/Press-Releases/EXB-9M26-Results-Press-Release-E_vF.pdf"
                aria-label="EXB-9M26-Results-Press-Release-E_vF" target="_blank">
               <span class="icon-box"><svg><path d="M0 0"/></svg></span>
             </a>
@@ -1448,7 +1448,7 @@ def test_manifest_propagates_icon_only_card_links_to_enclosing_article_heading()
     </main></body></html>
     """
     manifest = extract_link_manifest(
-        "https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/results-announcements",
+        "https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/results-announcements",
         html,
     )
     assert len(manifest) == 1
@@ -1470,11 +1470,11 @@ async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_
         issuer="Example Bank",
         ticker="EXB",
         name="Example Bank",
-        calendar_url="https://www.example-bank.com/en/group/investor-relations/financial-calendar",
-        results_url="https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/results-announcements",
-        presentations_url="https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/presentations",
-        transcripts_url="https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/audio-video-files",
-        archive_url="https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim",
+        calendar_url="https://bank.example.com/en/group/investor-relations/financial-calendar",
+        results_url="https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/results-announcements",
+        presentations_url="https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/presentations",
+        transcripts_url="https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/audio-video-files",
+        archive_url="https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim",
         fetch=FetchStrategy.PLAIN,
         period_scheme=PeriodScheme.CALENDAR_Q,
         fy_end_month=12,
@@ -1482,9 +1482,11 @@ async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_
     cat.put_source(src)
 
     # Simulate previously poisoned ir_seen_urls where all PDFs and an MP3 were marked seen with 0 ir_assets.
-    poisoned_pr = "https://www.example-bank.com/-/media/Files/Press-Releases/EXB-9M26-Results-Press-Release-E_vF.pdf"
-    poisoned_pres = "https://www.example-bank.com/-/media/Files/Presentations/EXB-3Q26-Results-Presentation-vF.pdf"
-    poisoned_mp3 = "https://www.example-bank.com/-/media/Files/Conference-Calls/exb261104.mp3"
+    poisoned_pr = "https://bank.example.com/-/media/Files/Press-Releases/EXB-9M26-Results-Press-Release-E_vF.pdf"
+    poisoned_pres = (
+        "https://bank.example.com/-/media/Files/Presentations/EXB-3Q26-Results-Presentation-vF.pdf"
+    )
+    poisoned_mp3 = "https://bank.example.com/-/media/Files/Conference-Calls/exb261104.mp3"
     cat.set_state(
         "fetch_state",
         src.key,
@@ -1505,10 +1507,10 @@ async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_
           </article>
           <table>
             <tr>
-              <td><a href="https://www.example-bank.com/docs/Q326-Results-Announcement.pdf">Bank Results Announcement (PDF)</a></td>
-              <td><a href="https://www.example-bank.com/docs/Q326-Tables.xlsx">Financial Tables (XLS)</a></td>
-              <td><a href="https://www.example-bank.com/docs/Q326-Generic.pdf">PDF</a></td>
-              <td><a href="https://www.example-bank.com/docs/Q326-Remarks.pdf">Prepared remarks by CEO</a></td>
+              <td><a href="https://bank.example.com/docs/Q326-Results-Announcement.pdf">Bank Results Announcement (PDF)</a></td>
+              <td><a href="https://bank.example.com/docs/Q326-Tables.xlsx">Financial Tables (XLS)</a></td>
+              <td><a href="https://bank.example.com/docs/Q326-Generic.pdf">PDF</a></td>
+              <td><a href="https://bank.example.com/docs/Q326-Remarks.pdf">Prepared remarks by CEO</a></td>
             </tr>
           </table>
         </main>
@@ -1542,31 +1544,31 @@ async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_
         src.archive_url: """
         <main>
           <nav>
-            <a href="https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/financial-statements">Financial Statements</a>
-            <a href="https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/financial-tables">Financial Tables</a>
+            <a href="https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/financial-statements">Financial Statements</a>
+            <a href="https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/financial-tables">Financial Tables</a>
           </nav>
         </main>
         """,
-        "https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/financial-statements": """
+        "https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/financial-statements": """
         <main>
           <article class="report-card">
             <div class="card-body">
               <div class="flex">
                 <span>Q3| 30/09/2026</span>
-                <a href="https://www.example-bank.com/-/media/Files/Financial-Statements-30-09-2026-EN.pdf" aria-label="Financial-Statements-30-09-2026-EN"><svg/></a>
+                <a href="https://bank.example.com/-/media/Files/Financial-Statements-30-09-2026-EN.pdf" aria-label="Financial-Statements-30-09-2026-EN"><svg/></a>
               </div>
               <h2>Interim Financial Statements 30/09/2026</h2>
             </div>
           </article>
         </main>
         """,
-        "https://www.example-bank.com/en/group/investor-relations/financial-statements-annual-interim/financial-tables": """
+        "https://bank.example.com/en/group/investor-relations/financial-statements-annual-interim/financial-tables": """
         <main>
           <article class="report-card">
             <div class="card-body">
               <div class="flex">
                 <span>Q3| 04/11/2026</span>
-                <a href="https://www.example-bank.com/-/media/Files/EXB-Quarterly-PL-and-BS-data-3Q26.xlsx" aria-label="EXB-Quarterly-PL-and-BS-data-3Q26"><svg/></a>
+                <a href="https://bank.example.com/-/media/Files/EXB-Quarterly-PL-and-BS-data-3Q26.xlsx" aria-label="EXB-Quarterly-PL-and-BS-data-3Q26"><svg/></a>
               </div>
               <h2>Financial Tables 3Q26</h2>
             </div>
@@ -1583,7 +1585,7 @@ async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_
         return httpx.Response(200, text=body, headers={"content-type": "text/html; charset=utf-8"})
 
     transport = Transport(
-        {"www.example-bank.com"},
+        {"bank.example.com"},
         mock=httpx.MockTransport(handler),
         resolver=lambda host, port, type=None: [(2, 1, 6, "", ("93.184.216.34", 443))],
         pace=0,
@@ -1601,19 +1603,18 @@ async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_
 
     # Sibling table-row isolation: Results Announcement != databook, generic "PDF" != prepared_remarks.
     assert (
-        by_url["https://www.example-bank.com/docs/Q326-Results-Announcement.pdf"]["category"]
+        by_url["https://bank.example.com/docs/Q326-Results-Announcement.pdf"]["category"]
         == "results_release"
     )
-    assert by_url["https://www.example-bank.com/docs/Q326-Tables.xlsx"]["category"] == "databook"
+    assert by_url["https://bank.example.com/docs/Q326-Tables.xlsx"]["category"] == "databook"
     assert (
-        by_url["https://www.example-bank.com/docs/Q326-Remarks.pdf"]["category"]
-        == "prepared_remarks"
+        by_url["https://bank.example.com/docs/Q326-Remarks.pdf"]["category"] == "prepared_remarks"
     )
-    assert "https://www.example-bank.com/docs/Q326-Generic.pdf" not in by_url
+    assert "https://bank.example.com/docs/Q326-Generic.pdf" not in by_url
 
     # 1-hop IR sub-hub discovery from archive_url harvests financial-statements and financial-tables.
-    fs_url = "https://www.example-bank.com/-/media/Files/Financial-Statements-30-09-2026-EN.pdf"
-    tbl_url = "https://www.example-bank.com/-/media/Files/EXB-Quarterly-PL-and-BS-data-3Q26.xlsx"
+    fs_url = "https://bank.example.com/-/media/Files/Financial-Statements-30-09-2026-EN.pdf"
+    tbl_url = "https://bank.example.com/-/media/Files/EXB-Quarterly-PL-and-BS-data-3Q26.xlsx"
     assert by_url[fs_url]["category"] == "financial_statements"
     assert by_url[fs_url]["published_date"] == "2026-09-30"
     assert by_url[tbl_url]["category"] == "databook"
