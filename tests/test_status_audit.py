@@ -111,7 +111,7 @@ async def test_pending_brief_refreshes_before_submission(seeded):
             return False
 
     assert not (await deliver(seeded.db, "alice", Unready()))["sent"]
-    moved = event(date=event().date + timedelta(days=2))
+    moved = event(date=event().date + timedelta(days=10))
     Catalogue(seeded.db).commit_issuer("alpha", [moved], run_id="move")
     put_doc(seeded, "new-statements", role="statements")
     prepare(seeded)
