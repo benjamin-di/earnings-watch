@@ -200,7 +200,12 @@ def parse_presentation_linkbase(
     except ET.ParseError:
         return {}
 
-    result: dict[str, list[dict[str, Any]]] = {}
+    # Merge arcs across ALL presentationLink blocks sharing the same role URI (required for ESEF).
+    arcs_by_role: dict[str, dict[str, list[tuple[float, int, str, str]]]] = {}
+    parents_by_role: dict[str, set[str]] = defaultdict(set)
+    children_by_role: dict[str, set[str]] = defaultdict(set)
+    seq_counter = 0
+
     for link in root.findall(f".//{_LINK_NS}presentationLink"):
         role = link.attrib.get(f"{_XLINK_NS}role", "").strip()
         if role not in role_uris:
@@ -213,10 +218,9 @@ def parse_presentation_linkbase(
             if lbl_id and concept:
                 locs[lbl_id] = concept
 
-        children_by_parent: dict[str, list[tuple[float, int, str, str]]] = defaultdict(list)
-        all_parents: set[str] = set()
-        all_children: set[str] = set()
-        for seq, arc in enumerate(link.findall(f"{_LINK_NS}presentationArc")):
+        role_children = arcs_by_role.setdefault(role, defaultdict(list))
+        for arc in link.findall(f"{_LINK_NS}presentationArc"):
+            seq_counter += 1
             if arc.attrib.get("use", "").lower() == "prohibited":
                 continue
             parent = locs.get(arc.attrib.get(f"{_XLINK_NS}from", ""), "")
@@ -224,15 +228,19 @@ def parse_presentation_linkbase(
             if not parent or not child:
                 continue
             try:
-                order = float(arc.attrib.get("order", str(seq)))
+                order = float(arc.attrib.get("order", str(seq_counter)))
             except ValueError:
-                order = float(seq)
+                order = float(seq_counter)
             pref_uri = arc.attrib.get("preferredLabel", "")
             pref_role = pref_uri.rsplit("/", 1)[-1] if pref_uri else "label"
-            children_by_parent[parent].append((order, seq, child, pref_role))
-            all_parents.add(parent)
-            all_children.add(child)
+            role_children[parent].append((order, seq_counter, child, pref_role))
+            parents_by_role[role].add(parent)
+            children_by_role[role].add(child)
 
+    result: dict[str, list[dict[str, Any]]] = {}
+    for role, children_by_parent in arcs_by_role.items():
+        all_parents = parents_by_role[role]
+        all_children = children_by_role[role]
         roots = sorted(all_parents - all_children)
         if not roots and all_parents:
             roots = [next(iter(sorted(all_parents)))]
@@ -290,7 +298,8 @@ def parse_calculation_linkbase(
     except ET.ParseError:
         return {}
 
-    result: dict[str, list[dict[str, Any]]] = {}
+    by_role_parent: dict[str, dict[str, list[tuple[float, int, str, float]]]] = {}
+    seq_counter = 0
     for link in root.findall(f".//{_LINK_NS}calculationLink"):
         role = link.attrib.get(f"{_XLINK_NS}role", "").strip()
         if role not in role_uris:
@@ -303,8 +312,9 @@ def parse_calculation_linkbase(
             if lbl_id and concept:
                 locs[lbl_id] = concept
 
-        by_parent: dict[str, list[tuple[float, int, str, float]]] = defaultdict(list)
-        for seq, arc in enumerate(link.findall(f"{_LINK_NS}calculationArc")):
+        by_parent = by_role_parent.setdefault(role, defaultdict(list))
+        for arc in link.findall(f"{_LINK_NS}calculationArc"):
+            seq_counter += 1
             if arc.attrib.get("use", "").lower() == "prohibited":
                 continue
             parent = locs.get(arc.attrib.get(f"{_XLINK_NS}from", ""), "")
@@ -312,15 +322,17 @@ def parse_calculation_linkbase(
             if not parent or not child:
                 continue
             try:
-                order = float(arc.attrib.get("order", str(seq)))
+                order = float(arc.attrib.get("order", str(seq_counter)))
             except ValueError:
-                order = float(seq)
+                order = float(seq_counter)
             try:
                 weight = float(arc.attrib.get("weight", "1.0"))
             except ValueError:
                 weight = 1.0
-            by_parent[parent].append((order, seq, child, weight))
+            by_parent[parent].append((order, seq_counter, child, weight))
 
+    result: dict[str, list[dict[str, Any]]] = {}
+    for role, by_parent in by_role_parent.items():
         calcs: list[dict[str, Any]] = []
         for parent, kids in by_parent.items():
             kids_sorted = sorted(kids, key=lambda x: (x[0], x[1]))
@@ -654,7 +666,7 @@ def build_filing_statement_tree(
 
 
 def _find_linkbase_files(index_items: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    """Locate `FilingSummary.xml`, `*_pre.xml`, `*_cal.xml`, `*_lab.xml`, and `*_htm.xml`."""
+    """Locate `FilingSummary.xml`, `*_pre.xml`, `*_cal.xml`, `*_lab.xml`, `*.xsd`, and `*_htm.xml`."""
     names = [str(it.get("name") or "") for it in index_items if isinstance(it, Mapping)]
     out: dict[str, str] = {}
     for name in names:
@@ -667,6 +679,8 @@ def _find_linkbase_files(index_items: Sequence[Mapping[str, Any]]) -> dict[str, 
             out["cal"] = name
         elif lower.endswith("_lab.xml") and "lab" not in out:
             out["lab"] = name
+        elif lower.endswith(".xsd") and "xsd" not in out:
+            out["xsd"] = name
         elif lower.endswith("_htm.xml") and "instance" not in out:
             out["instance"] = name
     return out
@@ -753,14 +767,34 @@ async def sync_sec_statement_trees_for_company(
 
             items = (index_data.get("directory") or {}).get("item") or []
             files = _find_linkbase_files(items)
-            if not {"summary", "pre", "cal", "lab", "instance"}.issubset(files.keys()):
+            has_loose = {"pre", "cal", "lab"}.issubset(files.keys())
+            if (
+                "summary" not in files
+                or "instance" not in files
+                or (not has_loose and "xsd" not in files)
+            ):
                 continue
 
             try:
                 summary_xml = await _fetch_bytes(client, f"{base_url}/{files['summary']}")
-                pre_xml = await _fetch_bytes(client, f"{base_url}/{files['pre']}")
-                cal_xml = await _fetch_bytes(client, f"{base_url}/{files['cal']}")
-                lab_xml = await _fetch_bytes(client, f"{base_url}/{files['lab']}")
+                xsd_xml: bytes | None = None
+                if not has_loose and "xsd" in files:
+                    xsd_xml = await _fetch_bytes(client, f"{base_url}/{files['xsd']}")
+                pre_xml = (
+                    await _fetch_bytes(client, f"{base_url}/{files['pre']}")
+                    if "pre" in files
+                    else (xsd_xml or b"")
+                )
+                cal_xml = (
+                    await _fetch_bytes(client, f"{base_url}/{files['cal']}")
+                    if "cal" in files
+                    else (xsd_xml or b"")
+                )
+                lab_xml = (
+                    await _fetch_bytes(client, f"{base_url}/{files['lab']}")
+                    if "lab" in files
+                    else (xsd_xml or b"")
+                )
                 inst_xml = await _fetch_bytes(client, f"{base_url}/{files['instance']}")
             except Exception:
                 continue

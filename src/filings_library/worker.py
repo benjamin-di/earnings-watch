@@ -1334,6 +1334,20 @@ async def sync_once(
             except Exception as exc:
                 result.errors.append(f"{company.source_key}/esef_json: {exc}")
 
+            try:
+                from filings_library.esef_statements import sync_esef_statement_trees_for_company
+
+                await sync_esef_statement_trees_for_company(
+                    company,
+                    store,
+                    cas,
+                    transport=download_transport,
+                    resolver=url_resolver,
+                    max_filings=4,
+                )
+            except Exception as exc:
+                result.errors.append(f"{company.source_key}/esef_statements: {exc}")
+
     if cfg.enable_webcast_asr:
         _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)
 

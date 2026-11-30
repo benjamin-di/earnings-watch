@@ -20,7 +20,7 @@ StatementKind = Literal["pnl", "bs", "cf"]
 Periodicity = Literal["annual", "quarterly"]
 CashFlowMode = Literal["ytd", "standalone"]
 
-_ANNUAL_FORMS = frozenset({"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"})
+_ANNUAL_FORMS = frozenset({"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A", "ESEF"})
 _QUARTERLY_FORMS = frozenset({"10-Q", "10-Q/A"})
 
 _CURRENCY_SYMBOL = {

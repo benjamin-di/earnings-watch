@@ -592,43 +592,59 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
 
 
 def _cmd_backfill_statements(args: argparse.Namespace) -> int:
+    from filings_library.esef_statements import sync_esef_statement_trees_for_company
     from filings_library.sec_statements import sync_sec_statement_trees_for_company
 
-    if not args.sec_user_agent:
-        raise ValueError("FILINGS_SEC_USER_AGENT or --sec-user-agent is required")
     store, cas = _open_store_and_cas(args.data_dir)
     try:
         sk_rows = store.conn.execute(
-            "SELECT source_key FROM companies WHERE sec_cik IS NOT NULL ORDER BY source_key ASC"
+            """
+            SELECT source_key
+            FROM companies
+            WHERE sec_cik IS NOT NULL OR (lei IS NOT NULL AND lei != '')
+            ORDER BY source_key ASC
+            """
         ).fetchall()
-        sec_companies = []
+        companies = []
         for r in sk_rows:
             sk = str(r["source_key"])
             if args.source_key and sk != args.source_key:
                 continue
             comp = store.get_company(sk)
             if comp is not None:
-                sec_companies.append(comp)
+                companies.append(comp)
 
         async def _run() -> dict[str, Any]:
             total_written = 0
             per_company: dict[str, int] = {}
             errors: list[str] = []
-            for comp in sec_companies:
-                try:
-                    n = await sync_sec_statement_trees_for_company(
-                        comp,
-                        store,
-                        cas,
-                        user_agent=args.sec_user_agent,
-                        max_filings=args.max_filings_per_company,
-                    )
-                    per_company[comp.source_key] = n
-                    total_written += n
-                except Exception as exc:
-                    errors.append(f"{comp.source_key}: {exc}")
+            for comp in companies:
+                n_comp = 0
+                if comp.sec_cik and args.sec_user_agent:
+                    try:
+                        n_comp += await sync_sec_statement_trees_for_company(
+                            comp,
+                            store,
+                            cas,
+                            user_agent=args.sec_user_agent,
+                            max_filings=args.max_filings_per_company,
+                        )
+                    except Exception as exc:
+                        errors.append(f"{comp.source_key}/sec: {exc}")
+                if comp.lei and not comp.sec_cik:
+                    try:
+                        n_comp += await sync_esef_statement_trees_for_company(
+                            comp,
+                            store,
+                            cas,
+                            max_filings=args.max_filings_per_company,
+                        )
+                    except Exception as exc:
+                        errors.append(f"{comp.source_key}/esef: {exc}")
+                per_company[comp.source_key] = n_comp
+                total_written += n_comp
             return {
-                "companies_scanned": len(sec_companies),
+                "companies_scanned": len(companies),
                 "trees_written": total_written,
                 "per_company": per_company,
                 "errors": errors,
@@ -639,7 +655,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
             payload,
             as_json=args.as_json,
             text_formatter=lambda d: (
-                f"Scanned {d['companies_scanned']} SEC company(ies): "
+                f"Scanned {d['companies_scanned']} company(ies): "
                 f"trees_written={d['trees_written']}, errors={len(d['errors'])}"
             ),
         )

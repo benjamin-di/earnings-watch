@@ -1,0 +1,366 @@
+"""Tests for Phase 2A: HTTP Range ZIP reader, ESEF As-Reported statements, and SEC embedded XSD."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import httpx
+
+from filings_library.cas import ContentAddressedStore
+from filings_library.esef_statements import (
+    build_esef_statement_tree,
+    discover_esef_primary_statement_roles,
+    sync_esef_statement_trees_for_company,
+)
+from filings_library.models import (
+    ArtifactKind,
+    CompanyTarget,
+    DocumentRecord,
+    FormFamily,
+    SourceAdapter,
+)
+from filings_library.remote_zip import fetch_remote_zip_entries
+from filings_library.sec_statements import sync_sec_statement_trees_for_company
+from filings_library.statement_stitcher import stitch_as_reported_statement
+from filings_library.store import FilingsStore
+from filings_library.url_safety import ESEF_ALLOWED_HOSTS
+
+_ESEF_PRE_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:presentationLink xlink:type="extended" xlink:role="https://example.com/xbrl/role/all/ias_1_role-310000">
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_IncomeStatementAbstract" xlink:label="root"/>
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_NetInterestIncome" xlink:label="nii"/>
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_NetTradingIncome" xlink:label="trading"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="nii" order="1"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="trading" order="2"/>
+  </link:presentationLink>
+  <link:presentationLink xlink:type="extended" xlink:role="https://example.com/xbrl/role/all/ias_1_role-310000">
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_IncomeStatementAbstract" xlink:label="root2"/>
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_OperatingIncome" xlink:label="opinc"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root2" xlink:to="opinc" order="3" preferredLabel="http://www.xbrl.org/2003/role/totalLabel"/>
+  </link:presentationLink>
+</link:linkbase>
+"""
+
+_ESEF_CAL_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:calculationLink xlink:type="extended" xlink:role="https://example.com/xbrl/role/all/ias_1_role-310000">
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_OperatingIncome" xlink:label="opinc"/>
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_NetInterestIncome" xlink:label="nii"/>
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_NetTradingIncome" xlink:label="trading"/>
+    <link:calculationArc xlink:type="arc" xlink:from="opinc" xlink:to="nii" order="1" weight="1.0"/>
+    <link:calculationArc xlink:type="arc" xlink:from="opinc" xlink:to="trading" order="2" weight="1.0"/>
+  </link:calculationLink>
+</link:linkbase>
+"""
+
+_ESEF_LAB_EN_XML = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:labelLink xlink:type="extended" xlink:role="http://www.xbrl.org/2003/role/link">
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_NetTradingIncome" xlink:label="l_tr"/>
+    <link:label xlink:type="resource" xlink:label="r_tr" xlink:role="http://www.xbrl.org/2003/role/label">Net trading income</link:label>
+    <link:labelArc xlink:type="arc" xlink:from="l_tr" xlink:to="r_tr"/>
+  </link:labelLink>
+</link:linkbase>
+"""
+
+_ESEF_COMPACT_FACTS = [
+    {
+        "concept": "ifrs-full:NetInterestIncome",
+        "period": "2024-01-01T00:00:00/2025-01-01T00:00:00",
+        "unit": "iso4217:EUR",
+        "value": 14_000_000_000.0,
+        "decimals": -6,
+    },
+    {
+        "concept": "ext:NetTradingIncome",
+        "period": "2024-01-01T00:00:00/2025-01-01T00:00:00",
+        "unit": "iso4217:EUR",
+        "value": 2_000_000_000.0,
+        "decimals": -6,
+    },
+    {
+        "concept": "ifrs-full:OperatingIncome",
+        "period": "2024-01-01T00:00:00/2025-01-01T00:00:00",
+        "unit": "iso4217:EUR",
+        "value": 16_000_000_000.0,
+        "decimals": -6,
+    },
+]
+
+
+def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _range_zip_handler(zip_bytes: bytes):
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Length": str(len(zip_bytes)),
+                    "Accept-Ranges": "bytes",
+                },
+            )
+        rng = request.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            start_s, end_s = rng[6:].split("-", 1)
+            start = int(start_s)
+            end = int(end_s)
+            return httpx.Response(206, content=zip_bytes[start : end + 1])
+        return httpx.Response(200, content=zip_bytes)
+
+    return _handle
+
+
+def test_fetch_remote_zip_entries_uses_range_and_respects_size_cap() -> None:
+    zbytes = _make_zip_bytes(
+        {
+            "pkg/report.xhtml": b"x" * 200_000,
+            "pkg/bank_pre.xml": _ESEF_PRE_XML,
+            "pkg/bank_cal.xml": _ESEF_CAL_XML,
+            "pkg/bank_lab-en.xml": _ESEF_LAB_EN_XML,
+        }
+    )
+
+    async def _run() -> dict[str, bytes]:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_range_zip_handler(zbytes))
+        ) as c:
+            return await fetch_remote_zip_entries(
+                c,
+                "https://filings.xbrl.org/test/pkg.zip",
+                lambda n: n.endswith(("_pre.xml", "_cal.xml", "_lab-en.xml")),
+                allowed_hosts=ESEF_ALLOWED_HOSTS,
+                resolver=lambda _h, _p: ["93.184.216.34"],
+            )
+
+    extracted = asyncio.run(_run())
+    assert set(extracted.keys()) == {"pkg/bank_pre.xml", "pkg/bank_cal.xml", "pkg/bank_lab-en.xml"}
+    assert extracted["pkg/bank_pre.xml"] == _ESEF_PRE_XML
+
+
+def test_esef_multi_block_pre_merges_and_stitches_with_tieout() -> None:
+    roles = discover_esef_primary_statement_roles(_ESEF_PRE_XML)
+    assert "pnl" in roles
+
+    tree = build_esef_statement_tree(
+        fxo_id="549300SYNTH-2024-12-31-ESEF-IT-0",
+        document_id="doc-eu-2024",
+        filing_date="2025-03-10",
+        period_end="2024-12-31",
+        pre_xml=_ESEF_PRE_XML,
+        cal_xml=_ESEF_CAL_XML,
+        lab_xml=_ESEF_LAB_EN_XML,
+        compact_facts=_ESEF_COMPACT_FACTS,
+    )
+    pnl = tree["statements"]["pnl"]
+    concepts = [r["concept"] for r in pnl["rows"]]
+    # Both presentationLink blocks merged (not overwritten by 2nd block!)
+    assert concepts == [
+        "ifrs-full:NetInterestIncome",
+        "ext:NetTradingIncome",
+        "ifrs-full:OperatingIncome",
+    ]
+    labels = {r["concept"]: r["label"] for r in pnl["rows"]}
+    assert labels["ext:NetTradingIncome"] == "Net trading income"
+    assert labels["ifrs-full:NetInterestIncome"] == "Net interest income"
+
+    stitched = stitch_as_reported_statement([tree], statement="pnl", periodicity="annual")
+    assert stitched["periods"] == ["FY2024"]
+    assert stitched["period_meta"]["FY2024"]["tie_out"] == "pass"
+    assert stitched["rows"][2]["values"]["FY2024"]["document_id"] == "doc-eu-2024"
+
+
+def test_sync_esef_statement_trees_roundtrip(tmp_path: Path) -> None:
+    store = FilingsStore(tmp_path / "filings.sqlite")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    comp = CompanyTarget(
+        source_key="synth-eu-bank",
+        ticker="SEUB",
+        name="Synthetic EU Bank",
+        lei="549300SYNTH000000000",
+    )
+    store.upsert_company(comp)
+    facts_bytes = json.dumps(_ESEF_COMPACT_FACTS).encode("utf-8")
+    facts_sha = cas.put_bytes(facts_bytes)
+    store.put_artifact(
+        source_sha256=facts_sha,
+        kind=ArtifactKind.FACTS_JSON,
+        converter_id="esef-xbrl-json",
+        converter_version="1.0.0",
+        artifact_sha256=facts_sha,
+        byte_size=len(facts_bytes),
+    )
+    fxo_id = "549300SYNTH000000000-2024-12-31-ESEF-IT-0"
+    store.upsert_esef_json_cache(
+        fxo_id, "synth-eu-bank", period_end="2024-12-31", facts_sha256=facts_sha, fact_count=3
+    )
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-eu-2024",
+            source_key="synth-eu-bank",
+            adapter=SourceAdapter.ESEF_XBRL,
+            external_id=fxo_id,
+            form_type="ESEF",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="2024 Annual Report",
+            filing_date="2025-03-10",
+            period_end="2024-12-31",
+            language="en",
+            source_url="https://filings.xbrl.org/549300SYNTH/2024-12-31/report.html",
+            source_sha256=facts_sha,
+            source_mime="text/html",
+            source_bytes=len(facts_bytes),
+            refetchable=True,
+        )
+    )
+
+    zbytes = _make_zip_bytes(
+        {
+            "pkg/bank_pre.xml": _ESEF_PRE_XML,
+            "pkg/bank_cal.xml": _ESEF_CAL_XML,
+            "pkg/bank_lab-en.xml": _ESEF_LAB_EN_XML,
+        }
+    )
+    zip_handler = _range_zip_handler(zbytes)
+    api_listing = {
+        "data": [
+            {
+                "id": fxo_id,
+                "attributes": {
+                    "fxo_id": fxo_id,
+                    "period_end": "2024-12-31",
+                    "package_url": "/549300SYNTH000000000/2024-12-31/pkg.zip",
+                },
+            }
+        ]
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/filings":
+            return httpx.Response(200, json=api_listing)
+        return zip_handler(request)
+
+    written = asyncio.run(
+        sync_esef_statement_trees_for_company(
+            comp,
+            store,
+            cas,
+            transport=httpx.MockTransport(_handler),
+            resolver=lambda _h, _p: ["93.184.216.34"],
+            min_interval_seconds=0.0,
+        )
+    )
+    assert written == 1
+    listed = store.list_filing_statement_trees("synth-eu-bank")
+    assert len(listed) == 1
+    assert listed[0]["document_id"] == "doc-eu-2024"
+    assert listed[0]["statement_kinds"] == ["pnl"]
+
+
+def test_sec_embedded_xsd_fallback_for_oracle_style_filings(tmp_path: Path) -> None:
+    """When index.json lacks loose _pre/_cal/_lab.xml, parse embedded linkbases from *.xsd."""
+    store = FilingsStore(tmp_path / "filings.sqlite")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    comp = CompanyTarget(source_key="synth-db", ticker="SDB", name="Synthetic DB", sec_cik=1341439)
+    store.upsert_company(comp)
+    dummy_sha = cas.put_bytes(b"<html>10-Q</html>")
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-sdb-q1",
+            source_key="synth-db",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="0001193125-26-389274:sdb-20260831.htm",
+            form_type="10-Q",
+            form_family=FormFamily.QUARTERLY_REPORT,
+            title="10-Q (2026-08-31)",
+            filing_date="2026-09-10",
+            period_end="2026-08-31",
+            language="en",
+            source_url="https://www.sec.gov/Archives/edgar/data/1341439/000119312526389274/sdb-20260831.htm",
+            source_sha256=dummy_sha,
+            source_mime="text/html",
+            source_bytes=17,
+            refetchable=True,
+        )
+    )
+
+    summary_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<FilingSummary><MyReports><Report>
+  <MenuCategory>Statements</MenuCategory>
+  <ShortName>Condensed Consolidated Statements of Operations</ShortName>
+  <Role>http://example.com/role/Ops</Role>
+</Report></MyReports></FilingSummary>"""
+
+    embedded_xsd = b"""<?xml version="1.0" encoding="utf-8"?>
+<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+            xmlns:link="http://www.xbrl.org/2003/linkbase"
+            xmlns:xlink="http://www.w3.org/1999/xlink">
+  <xsd:annotation><xsd:appinfo>
+    <link:linkbase>
+      <link:presentationLink xlink:type="extended" xlink:role="http://example.com/role/Ops">
+        <link:loc xlink:type="locator" xlink:href="us-gaap.xsd#us-gaap_Revenues" xlink:label="rev"/>
+        <link:loc xlink:type="locator" xlink:href="us-gaap.xsd#us-gaap_StatementOfIncomeAbstract" xlink:label="root"/>
+        <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="rev" order="1"/>
+      </link:presentationLink>
+      <link:labelLink xlink:type="extended" xlink:role="http://www.xbrl.org/2003/role/link">
+        <link:loc xlink:type="locator" xlink:href="us-gaap.xsd#us-gaap_Revenues" xlink:label="l_rev"/>
+        <link:label xlink:type="resource" xlink:label="r_rev" xlink:role="http://www.xbrl.org/2003/role/label">Total revenues</link:label>
+        <link:labelArc xlink:type="arc" xlink:from="l_rev" xlink:to="r_rev"/>
+      </link:labelLink>
+    </link:linkbase>
+  </xsd:appinfo></xsd:annotation>
+</xsd:schema>"""
+
+    inst_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:us-gaap="http://example.com/us-gaap/2025">
+  <xbrli:context id="c1">
+    <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001341439</xbrli:identifier></xbrli:entity>
+    <xbrli:period><xbrli:startDate>2026-06-01</xbrli:startDate><xbrli:endDate>2026-08-31</xbrli:endDate></xbrli:period>
+  </xbrli:context>
+  <xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+  <us-gaap:Revenues contextRef="c1" unitRef="usd" decimals="-6">14900000000</us-gaap:Revenues>
+</xbrli:xbrl>"""
+
+    index_payload = {
+        "directory": {
+            "item": [
+                {"name": "FilingSummary.xml"},
+                {"name": "sdb-20260831.xsd"},
+                {"name": "sdb-20260831_htm.xml"},
+            ]
+        }
+    }
+    responses = {
+        "index.json": json.dumps(index_payload).encode("utf-8"),
+        "FilingSummary.xml": summary_xml,
+        "sdb-20260831.xsd": embedded_xsd,
+        "sdb-20260831_htm.xml": inst_xml,
+    }
+
+    written = asyncio.run(
+        sync_sec_statement_trees_for_company(
+            comp,
+            store,
+            cas,
+            user_agent="test-agent/1.0 (test@example.com)",
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, content=responses[req.url.path.rsplit("/", 1)[-1]])
+            ),
+            resolver=lambda _h, _p: ["93.184.216.34"],
+            min_interval_seconds=0.0,
+        )
+    )
+    assert written == 1
+    listed = store.list_filing_statement_trees("synth-db")
+    assert listed[0]["statement_kinds"] == ["pnl"]

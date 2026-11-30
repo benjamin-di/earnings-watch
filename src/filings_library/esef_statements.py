@@ -1,0 +1,545 @@
+"""EU/UK ESEF As-Reported primary financial statement extractor.
+
+Extracts only `*_pre.xml`, `*_cal.xml`, and `*_lab-en.xml` (or `*_lab.xml`) from each ESEF
+package on `filings.xbrl.org` via HTTP `Range` requests (~40 KB instead of 50 MB), joins them
+against already-cached OIM `esef_json_cache` facts (including custom `ext:*` issuer extensions),
+and emits Contract A `statement_tree.json` for `filing_statement_trees`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+from filings_library.esef_facts import (
+    DEFAULT_MIN_INTERVAL_SECONDS,
+    ESEF_API_BASE,
+    ESEF_FILINGS_URL,
+    parse_oim_period,
+    strip_oim_unit,
+)
+from filings_library.financials import sanitize_filed_date
+from filings_library.models import ArtifactKind, CompanyTarget
+from filings_library.remote_zip import fetch_remote_zip_entries
+from filings_library.sec_statements import (
+    _humanize_concept,
+    _pick_dominant_monetary_unit,
+    parse_calculation_linkbase,
+    parse_label_linkbase,
+    parse_presentation_linkbase,
+)
+from filings_library.url_safety import ESEF_ALLOWED_HOSTS, HostResolver
+
+if TYPE_CHECKING:
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.store import FilingsStore
+
+_LINK_NS = "{http://www.xbrl.org/2003/linkbase}"
+_XLINK_NS = "{http://www.w3.org/1999/xlink}"
+
+# Compact friendly English labels for standard IFRS concepts (ESEF _lab-en.xml only labels ext:*).
+IFRS_STANDARD_LABELS: dict[str, str] = {
+    "ifrs-full:Revenue": "Revenue",
+    "ifrs-full:RevenueFromContractsWithCustomers": "Revenue from contracts with customers",
+    "ifrs-full:CostOfSales": "Cost of sales",
+    "ifrs-full:GrossProfit": "Gross profit",
+    "ifrs-full:InterestRevenueCalculatedUsingEffectiveInterestMethod": "Interest income (effective interest)",
+    "ifrs-full:InterestIncome": "Interest income",
+    "ifrs-full:InterestExpense": "Interest expense",
+    "ifrs-full:NetInterestIncome": "Net interest income",
+    "ifrs-full:FeeAndCommissionIncome": "Fee and commission income",
+    "ifrs-full:FeeAndCommissionExpense": "Fee and commission expense",
+    "ifrs-full:NetFeeAndCommissionIncome": "Net fee and commission income",
+    "ifrs-full:DividendIncome": "Dividend income",
+    "ifrs-full:GainsLossesOnFinancialAssetsAtFairValueThroughProfitOrLoss": "Net trading / FVTPL income",
+    "ifrs-full:OperatingIncome": "Operating income",
+    "ifrs-full:AdministrativeExpense": "Administrative expenses",
+    "ifrs-full:EmployeeBenefitsExpense": "Staff costs",
+    "ifrs-full:DepreciationAndAmortisationExpense": "Depreciation and amortisation",
+    "ifrs-full:ImpairmentLossImpairmentGainAndReversalOfImpairmentLossDeterminedInAccordanceWithIFRS9": "Impairment losses (IFRS 9)",
+    "ifrs-full:ProfitLossFromOperatingActivities": "Operating profit",
+    "ifrs-full:FinanceIncome": "Finance income",
+    "ifrs-full:FinanceCosts": "Finance costs",
+    "ifrs-full:ShareOfProfitLossOfAssociatesAndJointVenturesAccountedForUsingEquityMethod": "Share of profit of associates & JVs",
+    "ifrs-full:ProfitLossBeforeTax": "Profit before tax",
+    "ifrs-full:IncomeTaxExpenseContinuingOperations": "Income tax expense",
+    "ifrs-full:ProfitLossFromContinuingOperations": "Profit from continuing operations",
+    "ifrs-full:ProfitLossFromDiscontinuedOperations": "Profit from discontinued operations",
+    "ifrs-full:ProfitLoss": "Net profit",
+    "ifrs-full:ProfitLossAttributableToOwnersOfParent": "Net profit attributable to owners of parent",
+    "ifrs-full:ProfitLossAttributableToNoncontrollingInterests": "Profit attributable to non-controlling interests",
+    "ifrs-full:BasicEarningsLossPerShare": "Basic EPS",
+    "ifrs-full:DilutedEarningsLossPerShare": "Diluted EPS",
+    "ifrs-full:CashAndCashEquivalents": "Cash and cash equivalents",
+    "ifrs-full:CashAndBalancesWithCentralBanks": "Cash and balances with central banks",
+    "ifrs-full:LoansAndAdvancesToCustomers": "Loans and advances to customers",
+    "ifrs-full:LoansAndAdvancesToBanks": "Loans and advances to banks",
+    "ifrs-full:PropertyPlantAndEquipment": "Property, plant and equipment",
+    "ifrs-full:IntangibleAssetsAndGoodwill": "Intangible assets and goodwill",
+    "ifrs-full:Goodwill": "Goodwill",
+    "ifrs-full:CurrentAssets": "Total current assets",
+    "ifrs-full:NoncurrentAssets": "Total non-current assets",
+    "ifrs-full:Assets": "Total assets",
+    "ifrs-full:DepositsFromCustomers": "Deposits from customers",
+    "ifrs-full:DepositsFromBanks": "Deposits from banks",
+    "ifrs-full:DebtSecuritiesIssued": "Debt securities issued",
+    "ifrs-full:CurrentLiabilities": "Total current liabilities",
+    "ifrs-full:NoncurrentLiabilities": "Total non-current liabilities",
+    "ifrs-full:Liabilities": "Total liabilities",
+    "ifrs-full:EquityAttributableToOwnersOfParent": "Equity attributable to owners of parent",
+    "ifrs-full:NoncontrollingInterests": "Non-controlling interests",
+    "ifrs-full:Equity": "Total equity",
+    "ifrs-full:EquityAndLiabilities": "Total liabilities and equity",
+    "ifrs-full:CashFlowsFromUsedInOperatingActivities": "Net cash from operating activities",
+    "ifrs-full:CashFlowsFromUsedInInvestingActivities": "Net cash from investing activities",
+    "ifrs-full:CashFlowsFromUsedInFinancingActivities": "Net cash from financing activities",
+    "ifrs-full:IncreaseDecreaseInCashAndCashEquivalents": "Net change in cash and cash equivalents",
+}
+
+_ESEF_TITLES: dict[str, str] = {
+    "pnl": "Consolidated Income Statement",
+    "bs": "Consolidated Balance Sheet",
+    "cf": "Consolidated Statement of Cash Flows",
+}
+
+_EXCLUDED_ROLE_CODES = (
+    "000000",
+    "410000",
+    "420000",
+    "610000",
+    "710000",
+    "800",
+    "810",
+    "820",
+    "830",
+    "860",
+    "870",
+    "880",
+    "900",
+    "910",
+)
+
+
+def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str, str]]:
+    """Discover primary `pnl`, `bs`, `cf` role URIs from an ESEF `*_pre.xml` linkbase."""
+    try:
+        root = ET.fromstring(pre_xml)
+    except ET.ParseError:
+        return {}
+
+    concepts_by_role: dict[str, set[str]] = defaultdict(set)
+    for link in root.findall(f".//{_LINK_NS}presentationLink"):
+        role = (link.attrib.get(f"{_XLINK_NS}role") or "").strip()
+        if not role:
+            continue
+        for loc in link.findall(f"{_LINK_NS}loc"):
+            href = loc.attrib.get(f"{_XLINK_NS}href", "")
+            if "#" in href:
+                frag = href.rsplit("#", 1)[-1]
+                concept = frag.replace("_", ":", 1) if "_" in frag else frag
+                concepts_by_role[role].add(concept)
+
+    roles_out: dict[str, dict[str, str]] = {}
+
+    # Pass 1: standard IFRS numeric role codes (language-independent)
+    for role, concepts in concepts_by_role.items():
+        lower = role.lower()
+        if any(code in lower for code in _EXCLUDED_ROLE_CODES):
+            continue
+        if ("210000" in lower or "220000" in lower) and "bs" not in roles_out:
+            roles_out["bs"] = {"role": role, "title": _ESEF_TITLES["bs"]}
+        elif ("310000" in lower or "320000" in lower) and "pnl" not in roles_out:
+            roles_out["pnl"] = {"role": role, "title": _ESEF_TITLES["pnl"]}
+        elif ("510000" in lower or "520000" in lower) and "cf" not in roles_out:
+            roles_out["cf"] = {"role": role, "title": _ESEF_TITLES["cf"]}
+
+    # Pass 2: anchor-concept fallback for issuers with custom role URIs
+    for role, concepts in sorted(concepts_by_role.items(), key=lambda kv: len(kv[1]), reverse=True):
+        lower = role.lower()
+        if any(code in lower for code in _EXCLUDED_ROLE_CODES) or "anchoring" in lower:
+            continue
+        if (
+            "bs" not in roles_out
+            and "ifrs-full:Assets" in concepts
+            and ("ifrs-full:Equity" in concepts or "ifrs-full:Liabilities" in concepts)
+        ):
+            roles_out["bs"] = {"role": role, "title": _ESEF_TITLES["bs"]}
+        elif "cf" not in roles_out and (
+            "ifrs-full:CashFlowsFromUsedInOperatingActivities" in concepts
+            or "ifrs-full:CashFlowsFromUsedInInvestingActivities" in concepts
+        ):
+            roles_out["cf"] = {"role": role, "title": _ESEF_TITLES["cf"]}
+        elif "pnl" not in roles_out and (
+            "ifrs-full:ProfitLoss" in concepts
+            or "ifrs-full:ProfitLossBeforeTax" in concepts
+            or "ifrs-full:Revenue" in concepts
+            or "ifrs-full:InterestRevenueCalculatedUsingEffectiveInterestMethod" in concepts
+        ):
+            roles_out["pnl"] = {"role": role, "title": _ESEF_TITLES["pnl"]}
+
+    return roles_out
+
+
+def _esef_display_label(
+    concept: str,
+    preferred_label: str,
+    labels_map: Mapping[str, Mapping[str, str]],
+) -> str:
+    c_labels = labels_map.get(concept) or {}
+    for key in (preferred_label, "terseLabel", "label"):
+        if key and c_labels.get(key):
+            return str(c_labels[key])
+    if c_labels:
+        return str(next(iter(c_labels.values())))
+    if concept in IFRS_STANDARD_LABELS:
+        return IFRS_STANDARD_LABELS[concept]
+    return _humanize_concept(concept)
+
+
+def _index_oim_compact_facts(
+    compact_facts: Sequence[Mapping[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    by_concept: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in compact_facts:
+        concept = str(item.get("concept") or "").strip()
+        if not concept:
+            continue
+        raw_val = item.get("value")
+        if not isinstance(raw_val, (int, float)) or not math.isfinite(raw_val):
+            continue
+        start_iso, end_iso, dur = parse_oim_period(str(item.get("period") or ""))
+        if not end_iso or not dur:
+            continue
+        unit = strip_oim_unit(str(item.get("unit") or ""))
+        raw_dec = item.get("decimals")
+        decimals = int(raw_dec) if isinstance(raw_dec, (int, float)) else None
+        by_concept[concept].append(
+            {
+                "start": start_iso or "",
+                "end": end_iso,
+                "duration": dur,
+                "val": float(raw_val),
+                "unit": unit,
+                "decimals": decimals,
+            }
+        )
+
+    deduped: dict[str, list[dict[str, Any]]] = {}
+    for concept, items in by_concept.items():
+        by_slot: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for f in items:
+            slot = (f["start"], f["end"], f["duration"], f["unit"])
+            prev = by_slot.get(slot)
+            cur_d = f["decimals"] if f["decimals"] is not None else -999
+            prev_d = (
+                prev["decimals"] if (prev is not None and prev["decimals"] is not None) else -999
+            )
+            if prev is None or cur_d > prev_d:
+                by_slot[slot] = f
+        deduped[concept] = sorted(
+            by_slot.values(), key=lambda x: (x["end"], x["duration"]), reverse=True
+        )
+    return deduped
+
+
+def build_esef_statement_tree(
+    *,
+    fxo_id: str,
+    document_id: str,
+    filing_date: str,
+    period_end: str,
+    pre_xml: bytes,
+    cal_xml: bytes,
+    lab_xml: bytes,
+    compact_facts: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Assemble Contract A `statement_tree.json` from ESEF linkbases + OIM compact facts."""
+    roles_by_kind = discover_esef_primary_statement_roles(pre_xml)
+    if not roles_by_kind:
+        return {
+            "schema": 1,
+            "accession": fxo_id,
+            "document_id": document_id,
+            "form_type": "ESEF",
+            "filing_date": filing_date,
+            "period_end": period_end,
+            "statements": {},
+        }
+
+    role_uris = {info["role"] for info in roles_by_kind.values()}
+    pre_by_role = parse_presentation_linkbase(pre_xml, role_uris)
+    cal_by_role = parse_calculation_linkbase(cal_xml, role_uris)
+    labels_map = parse_label_linkbase(lab_xml) if lab_xml else {}
+    facts_by_concept = _index_oim_compact_facts(compact_facts)
+
+    # Also build local-name fallback map for extension concepts whose prefix differs
+    facts_by_local: dict[str, list[dict[str, Any]]] = {}
+    for c, vals in facts_by_concept.items():
+        local = c.split(":", 1)[-1]
+        if local not in facts_by_local:
+            facts_by_local[local] = vals
+
+    statements_out: dict[str, dict[str, Any]] = {}
+    for kind in ("pnl", "bs", "cf"):
+        info = roles_by_kind.get(kind)
+        if not info:
+            continue
+        role = info["role"]
+        pre_rows = pre_by_role.get(role) or []
+        calcs = cal_by_role.get(role) or []
+        calc_parents = {str(c["parent"]) for c in calcs}
+
+        assembled_rows: list[dict[str, Any]] = []
+        seen_concepts: set[str] = set()
+        for pr in pre_rows:
+            concept = str(pr["concept"])
+            if concept in seen_concepts:
+                continue
+            seen_concepts.add(concept)
+            pref = str(pr.get("preferred_label") or "label")
+            vals = facts_by_concept.get(concept) or facts_by_local.get(
+                concept.split(":", 1)[-1], []
+            )
+            is_abstract = (not vals) and (
+                concept.endswith("Abstract") or bool(pr.get("has_children"))
+            )
+            is_total = (not is_abstract) and ("total" in pref.lower() or concept in calc_parents)
+            label = _esef_display_label(concept, pref, labels_map)
+            assembled_rows.append(
+                {
+                    "concept": concept,
+                    "label": label,
+                    "depth": int(pr.get("depth") or 0),
+                    "is_abstract": is_abstract,
+                    "is_total": is_total,
+                    "preferred_label": pref,
+                    "parent_concept": str(pr.get("parent_concept") or ""),
+                    "values": vals,
+                }
+            )
+
+        filtered_rows = [r for r in assembled_rows if r["is_abstract"] or r["values"]]
+        if not filtered_rows:
+            continue
+
+        statements_out[kind] = {
+            "role": role,
+            "title": info["title"],
+            "unit": _pick_dominant_monetary_unit(filtered_rows),
+            "rows": filtered_rows,
+            "calculations": calcs,
+        }
+
+    return {
+        "schema": 1,
+        "accession": fxo_id,
+        "document_id": document_id,
+        "form_type": "ESEF",
+        "filing_date": filing_date,
+        "period_end": period_end,
+        "statements": statements_out,
+    }
+
+
+def _pick_esef_linkbases(entries: Mapping[str, bytes]) -> tuple[bytes, bytes, bytes]:
+    pre_xml = b""
+    cal_xml = b""
+    lab_en = b""
+    lab_any = b""
+    for fname, data in entries.items():
+        lower = fname.lower()
+        if lower.endswith("_pre.xml") and not pre_xml:
+            pre_xml = data
+        elif lower.endswith("_cal.xml") and not cal_xml:
+            cal_xml = data
+        elif lower.endswith("_lab-en.xml") and not lab_en:
+            lab_en = data
+        elif ("_lab" in lower and lower.endswith(".xml")) and not lab_any:
+            lab_any = data
+    return pre_xml, cal_xml, lab_en or lab_any
+
+
+async def sync_esef_statement_trees_for_company(
+    company: CompanyTarget,
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    resolver: HostResolver | None = None,
+    max_filings: int = 6,
+    min_interval_seconds: float = DEFAULT_MIN_INTERVAL_SECONDS,
+    timeout: float = 45.0,
+) -> int:
+    """Fetch ESEF linkbases via HTTP Range and store Contract A statement trees for one LEI issuer."""
+    lei = (company.lei or "").strip()
+    if not lei:
+        return 0
+
+    cached_rows = store.conn.execute(
+        """
+        SELECT fxo_id, period_end, facts_sha256, fetched_at
+        FROM esef_json_cache
+        WHERE source_key = ?
+        ORDER BY period_end DESC
+        LIMIT ?
+        """,
+        (company.source_key, max(1, int(max_filings))),
+    ).fetchall()
+    if not cached_rows:
+        return 0
+
+    # Map each cached ESEF filing to its matching annual_report document_id (skip if tree already exists)
+    pending: list[tuple[str, str, str, str, str]] = []
+    for r in cached_rows:
+        fxo_id = str(r["fxo_id"])
+        period_end = str(r["period_end"] or "").strip()[:10]
+        facts_sha = str(r["facts_sha256"] or "")
+        if not cas.has(facts_sha):
+            continue
+        doc_row = store.conn.execute(
+            """
+            SELECT document_id, filing_date
+            FROM documents
+            WHERE source_key = ?
+              AND (external_id = ? OR (form_family = 'annual_report' AND period_end = ?))
+            ORDER BY CASE WHEN external_id = ? THEN 0 ELSE 1 END,
+                     CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+            LIMIT 1
+            """,
+            (company.source_key, fxo_id, period_end, fxo_id),
+        ).fetchone()
+        if doc_row is None:
+            continue
+        doc_id = str(doc_row["document_id"])
+        if store.get_filing_statement_tree(doc_id) is not None:
+            continue
+        filed = sanitize_filed_date(str(doc_row["filing_date"] or ""))
+        pending.append((fxo_id, period_end, facts_sha, doc_id, filed))
+
+    if not pending:
+        return 0
+
+    last_req_ts = 0.0
+
+    async def _throttle() -> None:
+        nonlocal last_req_ts
+        now = time.monotonic()
+        wait = min_interval_seconds - (now - last_req_ts)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        last_req_ts = time.monotonic()
+
+    written = 0
+    async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
+        await _throttle()
+        resp = await client.get(
+            ESEF_FILINGS_URL,
+            params={"filter[entity.identifier]": lei},
+            headers={"Accept": "application/vnd.api+json, application/json"},
+        )
+        if resp.status_code == 429:
+            return 0
+        resp.raise_for_status()
+        items = resp.json().get("data") or []
+
+        pkg_by_fxo: dict[str, str] = {}
+        pkg_by_period: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            attrs = item.get("attributes") or {}
+            pkg = str(attrs.get("package_url") or "").strip()
+            if not pkg:
+                continue
+            full_pkg = (
+                pkg
+                if pkg.startswith(("http://", "https://"))
+                else f"{ESEF_API_BASE}{pkg if pkg.startswith('/') else '/' + pkg}"
+            )
+            fxo = str(attrs.get("fxo_id") or item.get("id") or "").strip()
+            pe = str(attrs.get("period_end") or "").strip()[:10]
+            if fxo:
+                pkg_by_fxo[fxo] = full_pkg
+            if pe and pe not in pkg_by_period:
+                pkg_by_period[pe] = full_pkg
+
+        def _is_linkbase(fname: str) -> bool:
+            low = fname.lower()
+            return low.endswith(("_pre.xml", "_cal.xml", "_lab-en.xml", "_lab.xml")) or (
+                "_lab-" in low and low.endswith(".xml")
+            )
+
+        for fxo_id, period_end, facts_sha, doc_id, filed in pending:
+            pkg_url = pkg_by_fxo.get(fxo_id) or pkg_by_period.get(period_end)
+            if not pkg_url:
+                continue
+            try:
+                await _throttle()
+                entries = await fetch_remote_zip_entries(
+                    client,
+                    pkg_url,
+                    _is_linkbase,
+                    allowed_hosts=ESEF_ALLOWED_HOSTS,
+                    resolver=resolver,
+                )
+            except Exception:
+                continue
+
+            pre_xml, cal_xml, lab_xml = _pick_esef_linkbases(entries)
+            if not pre_xml:
+                continue
+
+            compact_facts = json.loads(cas.get_bytes(facts_sha).decode("utf-8"))
+            tree = build_esef_statement_tree(
+                fxo_id=fxo_id,
+                document_id=doc_id,
+                filing_date=filed,
+                period_end=period_end,
+                pre_xml=pre_xml,
+                cal_xml=cal_xml,
+                lab_xml=lab_xml,
+                compact_facts=compact_facts,
+            )
+            stmt_kinds = sorted((tree.get("statements") or {}).keys())
+            if not stmt_kinds:
+                continue
+
+            tree_bytes = json.dumps(tree, separators=(",", ":")).encode("utf-8")
+            tree_sha = cas.put_bytes(tree_bytes)
+            store.put_artifact(
+                source_sha256=tree_sha,
+                kind=ArtifactKind.STATEMENT_TREE,
+                converter_id="esef-linkbase-statements",
+                converter_version="1.0.0",
+                artifact_sha256=tree_sha,
+                byte_size=len(tree_bytes),
+            )
+            store.upsert_filing_statement_tree(
+                document_id=doc_id,
+                source_key=company.source_key,
+                accession=fxo_id,
+                form_type="ESEF",
+                filing_date=filed,
+                period_end=period_end,
+                tree_sha256=tree_sha,
+                statement_kinds=stmt_kinds,
+            )
+            written += 1
+
+    return written
+
+
+__all__ = [
+    "IFRS_STANDARD_LABELS",
+    "build_esef_statement_tree",
+    "discover_esef_primary_statement_roles",
+    "sync_esef_statement_trees_for_company",
+]
