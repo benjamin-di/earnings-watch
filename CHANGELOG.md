@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.34.0] - 2026-12-01
+
+### Added
+- `filings_library`: extract shared `statement_tieout.py` engine (stack-reduction, expense-magnitude weights, signed BS identities, canonical subtotal-family normalization) used by both `pdf_statements.py` and `html_statements.py`.
+- `filings_library/store`: add idempotent `append_document_warning` and record quarantine tags on `documents.extractor_warnings` when periodic PDF/HTML filings yield no verified statement tree.
+
+### Fixed
+- `filings_library/statement_stitcher`: require complete child coverage and bind calculation checks to the exact filing owning the parent subtotal (eliminating false-positive historical tie-out warnings) and fall back to sibling-statement currency units when a statement omits `unit`.
+- `filings_library/sec_statements` & `esef_statements`: accept combined P&L + Other Comprehensive Income statements (ranked below pure P&L) and widen ESEF Balance Sheet detection (`200000` / `ifrs-full:EquityAndLiabilities`).
+- `filings_library/databook_statements` & `cli`: guard `openpyxl` reads on `spreadsheetml` MIME and ZIP magic bytes (`PK`) so non-XLSX databook PDFs never fail backfill.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.33.0 (zero schema changes).
+
 ## [0.33.0] - 2026-12-01
 
 ### Added
