@@ -44,6 +44,10 @@ _GAP_HUNT_SYSTEM = (
     "pages or official exchange portals to locate direct PDF/XLSX/HTML report URLs. "
     "If an official IR archive or reporting page appears empty or shows only navigation links, "
     "retry open_page with render=true to hydrate JavaScript-rendered report lists. "
+    "If an official IR archive only displays recent periods behind client-side pagination or year "
+    "tabs/filters, call open_page with render=true and actions=[...] (up to 4 concise UI steps in "
+    "one browser session, e.g. dismissing a cookie dialog if present, then clicking '2025', '2024', "
+    "or 'page 2'). "
     "Never return third-party aggregator URLs. Quote verbatim evidence from an opened official page. "
     "If an official page confirms the issuer does not publish a slot (e.g. semi-annual reporter "
     "that does not publish Q1/Q3), record it in not_published with evidence_url and evidence. "
@@ -195,7 +199,13 @@ def _load_captures(capture_dir: Path, source: Source) -> tuple[dict[str, dict[st
                     norm_link = _normalize_https_public_url(link_url)
                     if norm_link is not None:
                         links.add(norm_link)
-        pages[norm_url] = {"url": norm_url, "text": text, "links": links}
+        existing = pages.get(norm_url)
+        if existing is None:
+            pages[norm_url] = {"url": norm_url, "text": text, "links": links}
+        else:
+            existing["links"] |= links
+            if text and text not in existing["text"]:
+                existing["text"] = f"{existing['text']}\n\n{text}" if existing["text"] else text
         all_links |= links
     return pages, all_links
 

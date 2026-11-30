@@ -367,3 +367,165 @@ async def test_hunt_overdue_filing_gaps_sets_cooldown_on_error_and_breaks_on_not
     # Alpha got retry_cooldown so it won't spin; Beta (NotStarted) did NOT get cooled down
     assert len(cat.coverage_verdicts("alpha")) > 0
     assert len(cat.coverage_verdicts("beta")) == 0
+
+
+@pytest.mark.asyncio
+async def test_hunt_overdue_filing_gaps_merges_multiple_captures_for_same_spa_url(
+    tmp_path: Path,
+) -> None:
+    edb = tmp_path / "earnings.db"
+    initialize(edb)
+    cat = Catalogue(edb)
+    src = _make_source("alpha", "ALP", results_url="https://ir.alpha.example/financial-results")
+    cat.put_source(src)
+
+    fdb = tmp_path / "filings.sqlite3"
+    fstore = FilingsStore(fdb)
+    fstore.upsert_company(CompanyTarget(source_key="alpha", ticker="ALP", name="Alpha Corp"))
+    for doc_id, fam, pe in (
+        ("d25fy", FormFamily.ANNUAL_REPORT, "2025-12-31"),
+        ("d24fy", FormFamily.ANNUAL_REPORT, "2024-12-31"),
+        ("d24q1", FormFamily.RESULTS_RELEASE, "2024-03-31"),
+        ("d24q2", FormFamily.RESULTS_RELEASE, "2024-06-30"),
+        ("d24q3", FormFamily.RESULTS_RELEASE, "2024-09-30"),
+    ):
+        fstore.upsert_document(
+            DocumentRecord(
+                document_id=doc_id,
+                source_key="alpha",
+                adapter=SourceAdapter.SEC_EDGAR,
+                external_id=doc_id,
+                form_type="10-Q" if fam != FormFamily.ANNUAL_REPORT else "10-K",
+                form_family=fam,
+                title=f"Alpha {doc_id}",
+                filing_date=pe,
+                period_end=pe,
+                source_url=f"https://ir.alpha.example/{doc_id}.pdf",
+                source_sha256="c" * 64,
+                source_mime="application/pdf",
+                source_bytes=100,
+            )
+        )
+    fstore.close()
+
+    spa_url = "https://ir.alpha.example/financial-results"
+
+    class _SpaRunner:
+        remaining = 5
+
+        async def run(self, task, *, research_config=None):
+            assert research_config is not None
+            cfg = json.loads(research_config.read_text(encoding="utf-8"))
+            cap_dir = Path(cfg["directory"])
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            # Two separate captures from the exact same SPA URL (e.g. Page 1 and Page 2 / 2025 tab)
+            (cap_dir / "cap_page1.json").write_text(
+                json.dumps(
+                    {
+                        "url": spa_url,
+                        "text": "2025 Q3 Financial Results. Alpha Corp does not publish Q1 results.",
+                        "links": [
+                            {"url": "https://ir.alpha.example/docs/2025-q3.pdf", "title": "Q3 2025"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cap_dir / "cap_page2.json").write_text(
+                json.dumps(
+                    {
+                        "url": spa_url,
+                        "text": "2025 Q2 Interim Financial Results.",
+                        "links": [
+                            {"url": "https://ir.alpha.example/docs/2025-q2.pdf", "title": "Q2 2025"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return SimpleNamespace(
+                parsed={
+                    "found_assets": [
+                        {
+                            "url": "https://ir.alpha.example/docs/2025-q3.pdf",
+                            "category": "quarterly_report",
+                            "fiscal_period": "2025Q3",
+                            "title": "Q3 2025 Results",
+                            "published_date": "2025-11-05",
+                            "evidence_url": spa_url,
+                            "evidence": "2025 Q3 Financial Results",
+                        },
+                        {
+                            "url": "https://ir.alpha.example/docs/2025-q2.pdf",
+                            "category": "interim_report",
+                            "fiscal_period": "2025Q2",
+                            "title": "Q2 2025 Results",
+                            "published_date": "2025-08-05",
+                            "evidence_url": spa_url,
+                            "evidence": "2025 Q2 Interim Financial Results",
+                        },
+                    ],
+                    "not_published": [
+                        {
+                            "fiscal_period": "2025Q1",
+                            "slot": "periodic_results",
+                            "evidence_url": spa_url,
+                            "evidence": "Alpha Corp does not publish Q1 results",
+                        }
+                    ],
+                }
+            )
+
+    res = await hunt_overdue_filing_gaps(
+        cat,
+        [src],
+        _SpaRunner(),  # type: ignore[arg-type]
+        filings_db=fdb,
+        max_hunts=5,
+        today=date(2026, 11, 29),
+    )
+    assert res["assets_added"] == 2
+    assert res["verdicts_recorded"] == 1
+    assert sorted(a["url"] for a in cat.ir_assets("alpha")) == [
+        "https://ir.alpha.example/docs/2025-q2.pdf",
+        "https://ir.alpha.example/docs/2025-q3.pdf",
+    ]
+
+
+def test_prioritize_research_links_surfaces_pdfs_past_index_100_and_validates_actions() -> None:
+    from earnings_watch.llm.research_server import prioritize_research_links, validate_page_actions
+
+    nav_links = [
+        {"url": f"https://ir.alpha.example/nav/item-{i}", "title": f"Nav {i}"} for i in range(250)
+    ]
+    doc_links = [
+        {"url": "https://ir.alpha.example/globalassets/2025-q3.pdf", "title": ""},
+        {"url": "https://ir.alpha.example/globalassets/2025-q3.pdf", "title": "Q3 2025 Report"},
+        {
+            "url": "https://ir.alpha.example/resource/blob/123/factsheet-2025.xlsx",
+            "title": "Factsheet",
+        },
+        {"url": "https://ir.alpha.example/-/jssmedia/Files/Statements-30-06-2025.pdf", "title": ""},
+    ]
+    ranked = prioritize_research_links(nav_links + doc_links, limit=100)
+    assert len(ranked) == 100
+    top_urls = [item["url"] for item in ranked[:3]]
+    assert top_urls == [
+        "https://ir.alpha.example/globalassets/2025-q3.pdf",
+        "https://ir.alpha.example/resource/blob/123/factsheet-2025.xlsx",
+        "https://ir.alpha.example/-/jssmedia/Files/Statements-30-06-2025.pdf",
+    ]
+    # Non-empty title upgrades earlier empty-title duplicate
+    assert ranked[0]["title"] == "Q3 2025 Report"
+
+    assert validate_page_actions(None) == []
+    assert validate_page_actions(["  click 2025 ", "click page 2"]) == [
+        "click 2025",
+        "click page 2",
+    ]
+    with pytest.raises(ValueError, match="at most 4"):
+        validate_page_actions(["a", "b", "c", "d", "e"])
+    with pytest.raises(ValueError, match="1..160"):
+        validate_page_actions(["x" * 161])
+    with pytest.raises(ValueError, match="1..160"):
+        validate_page_actions(["   "])
