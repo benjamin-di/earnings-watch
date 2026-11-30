@@ -219,7 +219,7 @@ def _html_link(url: str, label: str, *, arrow: bool = False) -> str:
 
 def _section_heading(title: str) -> str:
     return (
-        '<h2 class="rule" style="margin:22px 0 10px 0;font-size:12px;font-weight:700;'
+        '<h2 class="rule muted" style="margin:22px 0 10px 0;font-size:12px;font-weight:700;'
         "letter-spacing:0.07em;text-transform:uppercase;color:#62676f;"
         f'border-bottom:1px solid #dce1e5;padding-bottom:5px;">{html.escape(title)}</h2>'
     )
