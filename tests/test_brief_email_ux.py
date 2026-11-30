@@ -500,3 +500,56 @@ def test_brief_treats_time_hint_change_as_material(seeded):
     assert briefs[0]["changes"][0]["change"] == "updated"
     rendered = render_email("brief", briefs[0], timezone_name="UTC")
     assert "before market open → Tue 20 Apr 2027, after market close" in rendered.html
+
+
+def test_monday_daily_brief_expands_upcoming_lookahead_to_seven_days_when_weekly_off(seeded):
+    PersonalStore(seeded.db, "alice").watch("ALPHA", "XNAS")
+    prof = accounts.profile(seeded.db, "alice")
+    accounts.preferences(
+        seeded.db,
+        "alice",
+        prof["revision"],
+        prof["settings"] | {"results": False, "brief": True, "weekly_brief": False, "hour": 7},
+        "UTC",
+    )
+    cat = Catalogue(seeded.db)
+    # 2026-12-07 is a Monday; event on Saturday 2026-12-12 is +5 days out (outside 48h, inside 7d).
+    ev_5d = _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2026, 12, 12))
+    cat.commit_issuer("alpha", [ev_5d], run_id="mon-7d")
+
+    t_mon = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
+    t_cutoff = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc)
+    with connect(seeded.db, write=True) as db:
+        max_seq = db.execute("SELECT max(seq) FROM event_revisions").fetchone()[0]
+        db.execute("UPDATE event_revisions SET at=?", ((t_cutoff - timedelta(days=2)).isoformat(),))
+        db.execute("UPDATE people SET notify_seq=? WHERE id='alice'", (max_seq,))
+        for key in ("baseline:alice", "brief-cutoff:alice", "weekly-brief-cutoff:alice"):
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?)", (key, t_cutoff.isoformat()))
+
+    mon_briefs = [p for _k, kind, p in notices(seeded, "alice", at=t_mon) if kind == "brief"]
+    assert len(mon_briefs) == 1
+    assert mon_briefs[0].get("lookahead_days") == 7
+    assert [e["ticker"] for e in mon_briefs[0]["events"]] == ["ALPHA"]
+    # Changes remain scoped to 24h brief_cutoff (no 7-day duplicate recap).
+    assert mon_briefs[0]["changes"] == []
+    rendered_mon = render_email("brief", mon_briefs[0], timezone_name="UTC")
+    assert "Upcoming events (next 7 days)" in rendered_mon.html
+    assert "1 upcoming event (next 7 days)" in rendered_mon.text
+
+    # Tuesday (2026-12-08) stays 48h: event on 2026-12-12 (+4 days) is not included.
+    t_tue = datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc)
+    tue_briefs = [p for _k, kind, p in notices(seeded, "alice", at=t_tue) if kind == "brief"]
+    assert tue_briefs == []
+
+    # Monday with weekly_brief=True keeps daily brief at 48h to avoid duplicating weekly.
+    mon_both = [
+        p
+        for _k, kind, p in notices(
+            seeded,
+            "alice",
+            at=t_mon,
+            pref_override={"brief": True, "weekly_brief": True, "hour": 7},
+        )
+        if kind == "brief"
+    ]
+    assert mon_both == []

@@ -505,9 +505,10 @@ def _render_brief(kind: str, payload: dict[str, Any], timezone_name: str) -> Ren
     kicker_date = _format_header_date(day, timezone_name, is_weekly=is_weekly)
     kicker = f"{heading} · {kicker_date}" if kicker_date else heading
 
+    lookahead_7d = is_weekly or int(payload.get("lookahead_days") or 0) >= 7
     summary_bits: list[str] = []
     if events:
-        window_note = "next 7 days" if is_weekly else "next 48h"
+        window_note = "next 7 days" if lookahead_7d else "next 48h"
         summary_bits.append(f"{_plural(len(events), 'upcoming event')} ({window_note})")
     if documents:
         summary_bits.append(_plural(len(documents), "new release", "new documents"))
@@ -531,7 +532,9 @@ def _render_brief(kind: str, payload: dict[str, Any], timezone_name: str) -> Ren
     body_parts: list[str] = []
 
     if events:
-        sec_label = "Upcoming events (next 7 days)" if is_weekly else "Upcoming events (next 48h)"
+        sec_label = (
+            "Upcoming events (next 7 days)" if lookahead_7d else "Upcoming events (next 48h)"
+        )
         text_lines.append(f"{sec_label}:")
         body_parts.append(_section_heading(sec_label))
         for ev in events:

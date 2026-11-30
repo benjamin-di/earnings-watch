@@ -523,8 +523,14 @@ def notices(
         and local.hour >= pref["settings"]["hour"]
         and not any(r["kind"] == "brief" and r["state"] == "unknown" for r in deliveries.values())
     ):
+        monday_week_ahead = today.weekday() == 0 and not pref["settings"]["weekly_brief"]
+        lookahead_days = 7 if monday_week_ahead else 1
         upcoming = sorted(
-            (e for e in events if str(today) <= e["date"] <= str(today + timedelta(days=1))),
+            (
+                e
+                for e in events
+                if str(today) <= e["date"] <= str(today + timedelta(days=lookahead_days))
+            ),
             key=_upcoming_sort_key,
         )
         brief_docs = [d for d in documents if _parse_timestamp(d["first_seen"]) > brief_cutoff_at]
@@ -541,6 +547,8 @@ def notices(
                 "sequence": all_changes[-1]["seq"] if all_changes else cursor,
                 "cutoff": at.isoformat(),
             }
+            if monday_week_ahead:
+                brief_payload["lookahead_days"] = 7
             if suppressed_updates:
                 brief_payload["suppressed_updates_count"] = suppressed_updates
             if omitted_changes:
