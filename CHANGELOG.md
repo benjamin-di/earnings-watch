@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.28.1] - 2026-11-30
+
+### Fixed
+- Pass `--extra filings` to `uv run` in `make rollback-check` so isolated detached-worktree rollback verification installs the `filings` extra required by `tests/test_unified_filings.py`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.28.0 and 0.27.1.
+
 ## [0.28.0] - 2026-11-30
 
 ### Added
