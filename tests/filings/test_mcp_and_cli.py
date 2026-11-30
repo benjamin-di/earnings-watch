@@ -869,3 +869,244 @@ async def test_filings_mcp_surface_annotations_errors_and_new_behaviors(tmp_path
                 _current_subject_var.reset(tok)
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_derived_statements_facts_aliases_discovery_and_outline_tables(
+    tmp_path: Path,
+) -> None:
+    from fastmcp import Client
+
+    from filings_library.mcp_server import _current_subject_var, create_mcp_server
+
+    store, cas, ids = _seed_corpus(tmp_path)
+    try:
+        # Enrich alpha with 2 years of Revenue, CostOfRevenue (no GrossProfit), OperatingIncome,
+        # NetIncome, OperatingCashFlow, CapEx (negative sign), and DilutedShares.
+        rich_facts = {
+            "cik": 100001,
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "label": "Total Revenues",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 2000,
+                                    "start": "2024-01-01",
+                                    "end": "2024-12-31",
+                                    "fy": 2024,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2025-02-15",
+                                    "accn": "000100001-24-000001",
+                                },
+                                {
+                                    "val": 2500,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                },
+                            ]
+                        },
+                    },
+                    "CostOfRevenue": {
+                        "label": "Cost of Revenue",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 1000,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                }
+                            ]
+                        },
+                    },
+                    "OperatingIncomeLoss": {
+                        "label": "Operating Income",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 500,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                }
+                            ]
+                        },
+                    },
+                    "NetIncomeLoss": {
+                        "label": "Net Income",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 400,
+                                    "start": "2024-01-01",
+                                    "end": "2024-12-31",
+                                    "fy": 2024,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2025-02-15",
+                                    "accn": "000100001-24-000001",
+                                },
+                                {
+                                    "val": 450,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                },
+                            ]
+                        },
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "label": "Operating Cash Flow",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": 700,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                }
+                            ]
+                        },
+                    },
+                    "PaymentsToAcquirePropertyPlantAndEquipment": {
+                        "label": "Capital Expenditures",
+                        "units": {
+                            "USD": [
+                                {
+                                    "val": -200,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                }
+                            ]
+                        },
+                    },
+                    "WeightedAverageNumberOfDilutedSharesOutstanding": {
+                        "label": "Diluted Shares",
+                        "units": {
+                            "shares": [
+                                {
+                                    "val": 100,
+                                    "start": "2025-01-01",
+                                    "end": "2025-12-31",
+                                    "fy": 2025,
+                                    "fp": "FY",
+                                    "form": "10-K",
+                                    "filed": "2026-02-15",
+                                    "accn": "000100001-25-000001",
+                                }
+                            ]
+                        },
+                    },
+                }
+            },
+        }
+        store.upsert_company_facts("alpha", 100001, cas.put_bytes(json.dumps(rich_facts).encode()))
+        store.replace_sections(
+            ids["alpha_doc"],
+            [
+                ExtractedSection(
+                    locator="section:toc",
+                    title="Contents",
+                    ordinal=0,
+                    markdown="Consolidated statement overview and income notes.",
+                ),
+                ExtractedSection(
+                    locator="section:fin",
+                    title="Financials",
+                    ordinal=1,
+                    markdown=(
+                        "Consolidated Income Statement\n\n"
+                        "| Metric | 2025 | 2024 |\n"
+                        "| --- | ---: | ---: |\n"
+                        "| Revenue | 2500 | 2000 |\n"
+                    ),
+                ),
+            ],
+        )
+
+        svc = FilingsService(store, cas, StaticScopeResolver({"alice": ["alpha"]}))
+        mcp = create_mcp_server(svc)
+        async with Client(mcp) as client:
+            tok = _current_subject_var.set("alice")
+            try:
+                stmts = (await client.call_tool("filings_statements", {"source_key": "alpha"})).data
+                row_keys = {r["key"] for r in stmts["rows"]}
+                assert {"cost_of_revenue", "diluted_shares"}.issubset(row_keys)
+                derived = {r["key"]: r["values"] for r in stmts["derived_rows"]}
+                assert derived["gross_profit_derived"]["FY2025"]["val"] == 1500.0
+                assert derived["gross_margin_pct"]["FY2025"]["val"] == 60.0
+                assert derived["operating_margin_pct"]["FY2025"]["val"] == 20.0
+                assert derived["net_margin_pct"]["FY2025"]["val"] == 18.0
+                assert derived["free_cash_flow"]["FY2025"]["val"] == 500.0
+                assert derived["revenue_yoy_pct"]["FY2025"]["val"] == 25.0
+                assert derived["net_income_yoy_pct"]["FY2025"]["val"] == 12.5
+
+                # Friendly alias resolution in filings_facts.
+                alias_hits = (
+                    await client.call_tool(
+                        "filings_facts", {"concepts": ["revenue"], "source_keys": ["alpha"]}
+                    )
+                ).data
+                assert len(alias_hits) == 2
+                assert alias_hits[0]["alias"] == "revenue"
+                assert alias_hits[0]["concept"] == "Revenues"
+
+                # Concept discovery in filings_facts.
+                discovered = (
+                    await client.call_tool(
+                        "filings_facts",
+                        {"concept_search": "diluted", "source_keys": ["alpha"]},
+                    )
+                ).data
+                assert len(discovered) == 1
+                assert discovered[0]["concept"] == "WeightedAverageNumberOfDilutedSharesOutstanding"
+                assert discovered[0]["label"] == "Diluted Shares"
+
+                # Phrase hits and table_count in filings_outline.
+                outline = (
+                    await client.call_tool(
+                        "filings_outline",
+                        {
+                            "document_id": ids["alpha_doc"],
+                            "query": "Consolidated Income Statement",
+                        },
+                    )
+                ).data
+                by_loc = {o["locator"]: o for o in outline["outline"]}
+                assert by_loc["section:toc"]["phrase_hits"] == 0
+                assert by_loc["section:toc"]["table_count"] == 0
+                assert by_loc["section:fin"]["phrase_hits"] == 1
+                assert by_loc["section:fin"]["table_count"] == 1
+            finally:
+                _current_subject_var.reset(tok)
+    finally:
+        store.close()

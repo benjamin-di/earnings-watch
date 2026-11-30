@@ -521,11 +521,17 @@ def create_mcp_server(
     @guarded
     async def filings_facts(
         concepts: Annotated[
-            list[str],
+            list[str] | None,
             Field(
-                description="US-GAAP/IFRS XBRL concept names (e.g. Revenues, NetIncomeLoss, OperatingIncomeLoss)."
+                description="US-GAAP/IFRS XBRL concept names or friendly aliases (e.g. revenue, operating_income, net_income, capex, cash, diluted_shares). Optional when concept_search is set."
             ),
-        ],
+        ] = None,
+        concept_search: Annotated[
+            str | None,
+            Field(
+                description="Optional case-insensitive substring to discover available XBRL concepts and labels instead of querying values."
+            ),
+        ] = None,
         source_keys: Annotated[
             list[str] | None,
             Field(
@@ -545,12 +551,13 @@ def create_mcp_server(
             Field(description="Maximum facts returned per concept per company (1-50, default 8)."),
         ] = 8,
     ) -> list[dict[str, Any]]:
-        """Query cached SEC XBRL companyfacts across the caller's authorized companies (limit applies per concept)."""
+        """Query cached SEC XBRL companyfacts (or discover concepts) across authorized companies."""
         person = _require_subject()
         return await _call_service(
             service.facts(
                 person,
                 concepts,
+                concept_search=concept_search,
                 source_keys=source_keys,
                 periods=periods,
                 forms=forms,

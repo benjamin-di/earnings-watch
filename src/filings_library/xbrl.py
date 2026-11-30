@@ -39,10 +39,29 @@ STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "cost_of_revenue",
+        "Cost of Revenue",
+        "income",
+        (
+            "CostOfRevenue",
+            "CostOfGoodsAndServicesSold",
+            "CostOfSales",
+        ),
+    ),
+    (
         "gross_profit",
         "Gross Profit",
         "income",
         ("GrossProfit",),
+    ),
+    (
+        "research_and_development",
+        "R&D Expense",
+        "income",
+        (
+            "ResearchAndDevelopmentExpense",
+            "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost",
+        ),
     ),
     (
         "operating_income",
@@ -61,6 +80,15 @@ STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "Diluted EPS",
         "income",
         ("EarningsPerShareDiluted", "DilutedEarningsLossPerShare"),
+    ),
+    (
+        "diluted_shares",
+        "Diluted Shares",
+        "income",
+        (
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "AdjustedWeightedAverageShares",
+        ),
     ),
     (
         "operating_cash_flow",
@@ -297,7 +325,172 @@ def build_xbrl_statements(
     sorted_periods = sorted(all_periods, reverse=True)[:max_periods]
     for row in rows:
         row["values"] = {p: row["values"][p] for p in sorted_periods if p in row["values"]}
-    return {"periods": sorted_periods, "rows": rows}
+    derived_rows = _build_derived_rows(rows, sorted_periods, periodicity=periodicity)
+    return {"periods": sorted_periods, "rows": rows, "derived_rows": derived_rows}
+
+
+STANDARD_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    key: concepts for key, _label, _stmt, concepts in STANDARD_XBRL_METRICS
+}
+
+
+def _prior_yoy_period(period: str, *, periodicity: Literal["annual", "quarterly"]) -> str | None:
+    if periodicity == "annual" and period.startswith("FY") and period[2:].isdigit():
+        return f"FY{int(period[2:]) - 1}"
+    if (
+        periodicity == "quarterly"
+        and len(period) == 6
+        and period[:4].isdigit()
+        and period[4] == "Q"
+    ):
+        return f"{int(period[:4]) - 1}{period[4:]}"
+    return None
+
+
+def _build_derived_rows(
+    rows: list[dict[str, Any]],
+    sorted_periods: list[str],
+    *,
+    periodicity: Literal["annual", "quarterly"],
+) -> list[dict[str, Any]]:
+    """Compute exact, sign-safe derived analyst ratios from standardized statement rows."""
+    by_key = {str(r["key"]): r for r in rows}
+    derived: list[dict[str, Any]] = []
+
+    rev_row = by_key.get("revenue")
+    cor_row = by_key.get("cost_of_revenue")
+    gp_row = by_key.get("gross_profit")
+    op_row = by_key.get("operating_income")
+    ni_row = by_key.get("net_income")
+    ocf_row = by_key.get("operating_cash_flow")
+    capex_row = by_key.get("capex")
+
+    # Fallback Gross Profit = Revenue - Cost of Revenue when GrossProfit tag is absent.
+    effective_gp_vals: dict[str, dict[str, Any]] = {}
+    if gp_row is not None:
+        effective_gp_vals = gp_row["values"]
+    elif rev_row is not None and cor_row is not None:
+        gp_vals: dict[str, dict[str, Any]] = {}
+        for p in sorted_periods:
+            rv = rev_row["values"].get(p)
+            cv = cor_row["values"].get(p)
+            if rv and cv and rv.get("unit") == cv.get("unit"):
+                gp_vals[p] = {
+                    "val": round(float(rv["val"]) - abs(float(cv["val"])), 2),
+                    "unit": rv["unit"],
+                }
+        if gp_vals:
+            effective_gp_vals = gp_vals
+            derived.append(
+                {
+                    "key": "gross_profit_derived",
+                    "label": "Gross Profit (Derived)",
+                    "statement": "derived",
+                    "unit": rev_row["unit"],
+                    "formula": "revenue - cost_of_revenue",
+                    "values": gp_vals,
+                }
+            )
+
+    def _add_margin(
+        key: str, label: str, num_vals: dict[str, dict[str, Any]] | None, formula: str
+    ) -> None:
+        if rev_row is None or not num_vals:
+            return
+        vals: dict[str, dict[str, Any]] = {}
+        for p in sorted_periods:
+            rv = rev_row["values"].get(p)
+            nv = num_vals.get(p)
+            if rv and nv and rv.get("unit") == nv.get("unit") and float(rv["val"]) > 0:
+                vals[p] = {
+                    "val": round((float(nv["val"]) / float(rv["val"])) * 100.0, 2),
+                    "unit": "%",
+                }
+        if vals:
+            derived.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "statement": "derived",
+                    "unit": "%",
+                    "formula": formula,
+                    "values": vals,
+                }
+            )
+
+    _add_margin("gross_margin_pct", "Gross Margin %", effective_gp_vals, "gross_profit / revenue")
+    _add_margin(
+        "operating_margin_pct",
+        "Operating Margin %",
+        op_row["values"] if op_row else None,
+        "operating_income / revenue",
+    )
+    _add_margin(
+        "net_margin_pct",
+        "Net Margin %",
+        ni_row["values"] if ni_row else None,
+        "net_income / revenue",
+    )
+
+    if ocf_row is not None and capex_row is not None:
+        fcf_vals: dict[str, dict[str, Any]] = {}
+        for p in sorted_periods:
+            ov = ocf_row["values"].get(p)
+            cv = capex_row["values"].get(p)
+            if ov and cv and ov.get("unit") == cv.get("unit"):
+                fcf_vals[p] = {
+                    "val": round(float(ov["val"]) - abs(float(cv["val"])), 2),
+                    "unit": ov["unit"],
+                }
+        if fcf_vals:
+            derived.append(
+                {
+                    "key": "free_cash_flow",
+                    "label": "Free Cash Flow",
+                    "statement": "derived",
+                    "unit": ocf_row["unit"],
+                    "formula": "operating_cash_flow - abs(capex)",
+                    "values": fcf_vals,
+                }
+            )
+
+    def _add_yoy(key: str, label: str, src_row: dict[str, Any] | None, formula: str) -> None:
+        if src_row is None:
+            return
+        vals: dict[str, dict[str, Any]] = {}
+        all_vals = src_row["values"]
+        for p in sorted_periods:
+            prev_p = _prior_yoy_period(p, periodicity=periodicity)
+            if not prev_p:
+                continue
+            cur = all_vals.get(p)
+            prv = all_vals.get(prev_p)
+            if cur and prv and cur.get("unit") == prv.get("unit") and float(prv["val"]) != 0:
+                pct = ((float(cur["val"]) - float(prv["val"])) / abs(float(prv["val"]))) * 100.0
+                vals[p] = {"val": round(pct, 2), "unit": "%"}
+        if vals:
+            derived.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "statement": "derived",
+                    "unit": "%",
+                    "formula": formula,
+                    "values": vals,
+                }
+            )
+
+    _add_yoy(
+        "revenue_yoy_pct", "Revenue YoY %", rev_row, "(revenue_t - revenue_t-1) / abs(revenue_t-1)"
+    )
+    _add_yoy(
+        "net_income_yoy_pct",
+        "Net Income YoY %",
+        ni_row,
+        "(net_income_t - net_income_t-1) / abs(net_income_t-1)",
+    )
+
+    return derived
 
 
 def companyfacts_financial_accessions(facts_json: dict[str, Any]) -> set[str]:

@@ -9,12 +9,14 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, Literal, Protocol, TypeVar
 
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
-from filings_library.adapters.sec_edgar import query_facts
+from filings_library.adapters.sec_edgar import query_facts, search_concepts
 from filings_library.cas import ContentAddressedStore
 from filings_library.models import FormFamily
 from filings_library.search import (
     DocumentNotFoundError,
     compute_section_diff,
+    count_markdown_tables,
+    count_phrase_hits,
     count_query_hits,
     expand_sections_for_reader,
     find_previous_document_id,
@@ -26,7 +28,7 @@ from filings_library.search import (
 )
 from filings_library.store import FilingsStore
 from filings_library.targets_client import LibraryTargetsClient
-from filings_library.xbrl import build_xbrl_statements
+from filings_library.xbrl import STANDARD_METRIC_ALIASES, build_xbrl_statements
 
 T = TypeVar("T")
 
@@ -324,8 +326,10 @@ class FilingsService:
                     "title": s.title,
                     "ordinal": s.ordinal,
                     "chars": len(s.markdown),
+                    "table_count": count_markdown_tables(s.markdown),
                     "ocr_used": s.ocr_used,
                     "hit_count": count_query_hits(s.markdown, clean_query) if clean_query else 0,
+                    "phrase_hits": count_phrase_hits(s.markdown, clean_query) if clean_query else 0,
                 }
                 for s in expanded
             ]
@@ -557,16 +561,18 @@ class FilingsService:
     async def facts(
         self,
         person: str,
-        concepts: Sequence[str],
+        concepts: Sequence[str] | None = None,
         *,
+        concept_search: str | None = None,
         source_keys: Sequence[str] | None = None,
         periods: Sequence[str] | None = None,
         forms: Sequence[str] | None = None,
         limit_per_company: int = 8,
     ) -> list[dict[str, Any]]:
-        """Query cached SEC XBRL `companyfacts` across `person`'s allowed companies."""
+        """Query cached SEC XBRL `companyfacts` (or discover concepts) across `person`'s allowed companies."""
         allowed = await self._allowed_keys(person)
-        if not concepts:
+        clean_search = (concept_search or "").strip()
+        if not concepts and not clean_search:
             return []
         bounded_limit = clamp_limit_per_company(limit_per_company)
 
@@ -595,13 +601,17 @@ class FilingsService:
                 raw_bytes = self._cas.get_bytes(facts_sha)
                 facts_json = json.loads(raw_bytes.decode("utf-8"))
                 company = self._store.get_company(sk)
-                matched = query_facts(
-                    facts_json,
-                    concepts,
-                    periods=periods,
-                    forms=forms,
-                    limit_per_concept=bounded_limit,
-                )
+                if clean_search:
+                    matched = search_concepts(facts_json, clean_search, limit=bounded_limit)
+                else:
+                    matched = query_facts(
+                        facts_json,
+                        concepts or (),
+                        periods=periods,
+                        forms=forms,
+                        limit_per_concept=bounded_limit,
+                        aliases=STANDARD_METRIC_ALIASES,
+                    )
                 for row in matched:
                     enriched = dict(row)
                     enriched["source_key"] = sk

@@ -433,12 +433,16 @@
         "open_world_hint": false,
         "read_only_hint": true
       },
-      "description": "Query cached SEC XBRL companyfacts across the caller's authorized companies (limit applies per concept).",
+      "description": "Query cached SEC XBRL companyfacts (or discover concepts) across authorized companies.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "concept_search": {
+            "description": "Optional case-insensitive substring to discover available XBRL concepts and labels instead of querying values.",
+            "type": "string"
+          },
           "concepts": {
-            "description": "US-GAAP/IFRS XBRL concept names (e.g. Revenues, NetIncomeLoss, OperatingIncomeLoss).",
+            "description": "US-GAAP/IFRS XBRL concept names or friendly aliases (e.g. revenue, operating_income, net_income, capex, cash, diluted_shares). Optional when concept_search is set.",
             "items": {
               "type": "string"
             },
@@ -471,9 +475,6 @@
             "type": "array"
           }
         },
-        "required": [
-          "concepts"
-        ],
         "type": "object"
       },
       "meta": {

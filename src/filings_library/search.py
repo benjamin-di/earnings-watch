@@ -188,6 +188,9 @@ def expand_sections_for_reader(sections: Sequence[ExtractedSection]) -> list[Vir
     return expanded
 
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$", re.MULTILINE)
+
+
 def count_query_hits(text: str, query: str) -> int:
     """Count case-insensitive occurrences of meaningful query tokens in `text`."""
     terms = [t.lower() for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{1,}", query)]
@@ -195,6 +198,22 @@ def count_query_hits(text: str, query: str) -> int:
         return 0
     low = text.lower()
     return sum(low.count(term) for term in set(terms))
+
+
+def count_phrase_hits(text: str, query: str) -> int:
+    """Count exact case-insensitive whitespace-normalized phrase occurrences for multi-word queries."""
+    norm_q = _WS_RE.sub(" ", (query or "").strip()).lower()
+    if " " not in norm_q or not text:
+        return 0
+    norm_text = _WS_RE.sub(" ", text).lower()
+    return norm_text.count(norm_q)
+
+
+def count_markdown_tables(text: str) -> int:
+    """Count markdown table separator lines in a section chunk."""
+    if not text or "|" not in text:
+        return 0
+    return len(_TABLE_SEP_RE.findall(text))
 
 
 def find_previous_document_id(

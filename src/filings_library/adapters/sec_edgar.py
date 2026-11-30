@@ -629,6 +629,58 @@ class SecEdgarAdapter:
             return b"".join(chunks)
 
 
+def search_concepts(
+    facts_json: dict[str, Any],
+    query: str,
+    *,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Search available XBRL concept names and labels in `companyfacts` JSON."""
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    facts_root = facts_json.get("facts", {})
+    if not isinstance(facts_root, dict):
+        return []
+    bounded = max(1, min(int(limit), 100))
+    matches: list[dict[str, Any]] = []
+    for taxonomy, tax_dict in facts_root.items():
+        if not isinstance(tax_dict, dict):
+            continue
+        for concept_name, concept_obj in tax_dict.items():
+            if not isinstance(concept_obj, dict):
+                continue
+            label = str(concept_obj.get("label") or "")
+            if q not in concept_name.lower() and q not in label.lower():
+                continue
+            units_obj = concept_obj.get("units", {})
+            unit_names: list[str] = []
+            entry_count = 0
+            latest_end = ""
+            if isinstance(units_obj, dict):
+                for uname, entries in units_obj.items():
+                    if isinstance(entries, list) and entries:
+                        unit_names.append(str(uname))
+                        entry_count += len(entries)
+                        for e in entries:
+                            if isinstance(e, dict):
+                                end_s = str(e.get("end") or "")
+                                if end_s > latest_end:
+                                    latest_end = end_s
+            matches.append(
+                {
+                    "concept": concept_name,
+                    "taxonomy": str(taxonomy),
+                    "label": label,
+                    "units": sorted(unit_names),
+                    "latest_end": latest_end or None,
+                    "entry_count": entry_count,
+                }
+            )
+    matches.sort(key=lambda m: (str(m["latest_end"] or ""), int(m["entry_count"])), reverse=True)
+    return matches[:bounded]
+
+
 def query_facts(
     facts_json: dict[str, Any],
     concepts: Sequence[str],
@@ -637,6 +689,7 @@ def query_facts(
     forms: Sequence[str] | None = None,
     limit_per_concept: int | None = None,
     taxonomy: str = "us-gaap",
+    aliases: dict[str, tuple[str, ...]] | None = None,
 ) -> list[dict[str, Any]]:
     """Query structured numeric facts from SEC XBRL `companyfacts` JSON."""
     facts_root = facts_json.get("facts", {})
@@ -648,16 +701,24 @@ def query_facts(
     taxonomy_order = [taxonomy] + [t for t in facts_root.keys() if t != taxonomy]
     results: list[dict[str, Any]] = []
 
-    for concept in concepts:
+    for requested in concepts:
+        alias_key = requested.strip().lower()
+        candidates = list(aliases[alias_key]) if aliases and alias_key in aliases else [requested]
+        resolved_alias = alias_key if (aliases and alias_key in aliases) else None
         matched_tax: str | None = None
+        matched_concept: str | None = None
         concept_obj: dict[str, Any] | None = None
-        for tax in taxonomy_order:
-            tax_dict = facts_root.get(tax)
-            if isinstance(tax_dict, dict) and concept in tax_dict:
-                matched_tax = tax
-                concept_obj = tax_dict[concept]
+        for cand in candidates:
+            for tax in taxonomy_order:
+                tax_dict = facts_root.get(tax)
+                if isinstance(tax_dict, dict) and cand in tax_dict:
+                    matched_tax = tax
+                    matched_concept = cand
+                    concept_obj = tax_dict[cand]
+                    break
+            if concept_obj is not None:
                 break
-        if concept_obj is None or matched_tax is None:
+        if concept_obj is None or matched_tax is None or matched_concept is None:
             continue
 
         units = concept_obj.get("units", {})
@@ -689,21 +750,22 @@ def query_facts(
                             candidates_keys.add(f"{fp}-{fy_s}")
                     if not (candidates_keys & period_filters):
                         continue
-                concept_rows.append(
-                    {
-                        "concept": concept,
-                        "taxonomy": matched_tax,
-                        "unit": unit_name,
-                        "val": entry.get("val"),
-                        "start": entry.get("start"),
-                        "end": end,
-                        "fy": fy,
-                        "fp": fp,
-                        "form": entry.get("form"),
-                        "filed": entry.get("filed"),
-                        "accn": entry.get("accn"),
-                    }
-                )
+                row_entry: dict[str, Any] = {
+                    "concept": matched_concept,
+                    "taxonomy": matched_tax,
+                    "unit": unit_name,
+                    "val": entry.get("val"),
+                    "start": entry.get("start"),
+                    "end": end,
+                    "fy": fy,
+                    "fp": fp,
+                    "form": entry.get("form"),
+                    "filed": entry.get("filed"),
+                    "accn": entry.get("accn"),
+                }
+                if resolved_alias is not None:
+                    row_entry["alias"] = resolved_alias
+                concept_rows.append(row_entry)
 
         concept_rows.sort(
             key=lambda r: (str(r.get("end") or ""), str(r.get("filed") or "")),
