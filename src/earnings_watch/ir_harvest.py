@@ -1426,9 +1426,6 @@ async def harvest_ir_assets(
                     max_links=_MAX_TOP_LEVEL_MANIFEST_LINKS,
                 )
 
-        if not full_manifest:
-            continue
-
         if _same_page_url(page_url, source.archive_url) or _same_page_url(
             final_url, source.archive_url
         ):
@@ -1437,6 +1434,9 @@ async def harvest_ir_assets(
             ):
                 if sub_url not in page_urls:
                     page_urls.append(sub_url)
+
+        if not full_manifest:
+            continue
 
         delta_manifest = tuple(entry for entry in full_manifest if entry.url not in seen_set)
         is_dedicated_doc_hub = any(

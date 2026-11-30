@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.27.1] - 2026-11-30
+
+### Fixed
+- Self-heal poisoned `ir_seen_urls` by decoupling deterministic HTML IR harvesting from `ir_seen_urls` (deduplicating against `ir_assets`) and guarding dedicated doc hubs against poisoning document URLs on empty LLM chunks.
+- Broaden anchor-only deterministic IR harvesting to direct PDF/XLSX/PPTX/CSV reports with hyphen/underscore normalization, `financial_statements` and `results announcement` classification, and `DD-MM-YYYY` / `3Q26` / `9M26` date/period inference.
+- Propagate icon-only card links out of short metadata `<div>` wrappers so sibling card headings (`<h2>`) reach manifest context, and follow up to 3 same-apex IR section sub-hubs linked under `archive_url`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.27.0.
+
 ## [0.27.0] - 2026-11-30
 
 ### Changed
