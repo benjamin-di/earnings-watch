@@ -980,7 +980,7 @@ def sync_pdf_statement_trees_for_company(
             if src_sha:
                 store.put_artifact(
                     source_sha256=src_sha,
-                    kind=ArtifactKind.STATEMENT_TREE_JSON,
+                    kind=ArtifactKind.STATEMENT_TREE,
                     converter_id="pdf-statement-tree",
                     converter_version=PDF_TREE_EXTRACTOR_VERSION,
                     artifact_sha256=tree_sha,

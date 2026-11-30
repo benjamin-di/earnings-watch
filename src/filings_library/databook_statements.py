@@ -244,27 +244,27 @@ def extract_databook_balance_sheet_tree(
 
         # 2a. Section totals (e.g. Total Assets = sum of depth-1 non-total rows in section)
         by_section_top: dict[str, list[dict[str, Any]]] = {}
-        for row in raw_rows:
-            if row["is_abstract"]:
+        for item in raw_rows:
+            if item["is_abstract"]:
                 continue
-            sec = row["_section"]
-            if row["is_total"]:
+            sec = item["_section"]
+            if item["is_total"]:
                 candidates = by_section_top.get(sec, [])
-                if _sum_ties(row["_vals"], candidates):
+                if _sum_ties(item["_vals"], candidates):
                     calculations.append(
                         {
-                            "parent": row["concept"],
+                            "parent": item["concept"],
                             "children": [
                                 {"concept": ch["concept"], "weight": 1.0} for ch in candidates
                             ],
                         }
                     )
-            elif row["depth"] == 1:
-                by_section_top.setdefault(sec, []).append(row)
+            elif item["depth"] == 1:
+                by_section_top.setdefault(sec, []).append(item)
 
         # 2b. Category sub-items (depth == 1 parent = sum of its immediate depth > 1 children)
-        for idx, row in enumerate(raw_rows):
-            if row["is_abstract"] or row["is_total"] or row["depth"] != 1:
+        for idx, item in enumerate(raw_rows):
+            if item["is_abstract"] or item["is_total"] or item["depth"] != 1:
                 continue
             children: list[dict[str, Any]] = []
             for nxt in raw_rows[idx + 1 :]:
@@ -272,10 +272,10 @@ def extract_databook_balance_sheet_tree(
                     break
                 if nxt["depth"] == 2:
                     children.append(nxt)
-            if _sum_ties(row["_vals"], children):
+            if _sum_ties(item["_vals"], children):
                 calculations.append(
                     {
-                        "parent": row["concept"],
+                        "parent": item["concept"],
                         "children": [{"concept": ch["concept"], "weight": 1.0} for ch in children],
                     }
                 )
@@ -371,7 +371,7 @@ def sync_databook_statement_trees_for_company(
     with store.transaction():
         store.put_artifact(
             source_sha256=sha,
-            kind=ArtifactKind.STATEMENT_TREE_JSON,
+            kind=ArtifactKind.STATEMENT_TREE,
             converter_id="databook-statement-tree",
             converter_version=DATABOOK_TREE_EXTRACTOR_VERSION,
             artifact_sha256=tree_sha,
