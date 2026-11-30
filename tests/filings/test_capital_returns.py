@@ -944,3 +944,75 @@ def test_dividend_rejects_far_future_clause_and_unscored_amounts() -> None:
         "source_sha256": "cafebabe",
     }
     assert extract_dividend_declarations(doc, markdown, is_us_issuer=True) == []
+
+
+def test_dividend_does_not_backtrack_total_millions_and_prefers_pence_per_share() -> None:
+    """'£955 million or 12.0 pence per ordinary share' must extract 0.12 GBP, never 95.0 GBP."""
+    markdown = (
+        "Alpha Bank plc announces an interim dividend for 2026 of £955 million or "
+        "12.0 pence per ordinary share. The interim dividend will be paid on "
+        "18 September 2026 to shareholders on the register on 14 August 2026."
+    )
+    doc = {
+        "document_id": "doc-nwg-div",
+        "source_key": "alpha-bank",
+        "form_family": "results_release",
+        "title": "Interim Results 2026",
+        "filing_date": "2026-07-31",
+        "source_url": "https://sec.example.com/alpha-6k",
+        "source_sha256": "aaa111",
+    }
+    rows = extract_dividend_declarations(doc, markdown, is_us_issuer=False)
+    assert len(rows) == 1
+    assert rows[0]["amount"] == 0.12
+    assert rows[0]["currency"] == "GBP"
+    assert rows[0]["pay_date"] == "2026-09-18"
+    assert rows[0]["ex_date"] is None
+
+
+def test_dividend_extracts_will_pay_phrasing_and_skips_preferred_stock() -> None:
+    """'will pay its next quarterly cash dividend of $0.25 per share on <date>' captures pay_date."""
+    us_md = (
+        "Gamma Corp will pay its next quarterly cash dividend of $0.25 per share on "
+        "December 23, 2026, to all shareholders of record on December 2, 2026."
+    )
+    doc_us = {
+        "document_id": "doc-gamma-q3",
+        "source_key": "gamma-corp",
+        "form_family": "results_release",
+        "title": "Q3 Results",
+        "filing_date": "2026-11-18",
+        "source_url": "https://sec.example.com/gamma-8k",
+        "source_sha256": "bbb222",
+    }
+    rows = extract_dividend_declarations(doc_us, us_md, is_us_issuer=True)
+    assert len(rows) == 1
+    assert rows[0]["amount"] == 0.25
+    assert rows[0]["ex_date"] == "2026-12-02"
+    assert rows[0]["pay_date"] == "2026-12-23"
+
+    pref_md = (
+        "In October 2026, the Board declared a quarterly cash dividend of $15.63 per share on "
+        "each of our Series A and Series B mandatory convertible preferred stock, payable on "
+        "November 15, 2026 to holders of record on November 1, 2026."
+    )
+    assert extract_dividend_declarations(doc_us, pref_md, is_us_issuer=True) == []
+
+
+def test_buyback_skips_remaining_authorization_status_only_paragraphs() -> None:
+    """Quarterly 'had $62.2 billion remaining under its share repurchase authorization' is not a new program."""
+    status_md = (
+        "During the first nine months of fiscal 2026, Gamma returned $37.0 billion to shareholders. "
+        "As of the end of the third quarter, the company had $62.2 billion remaining under its "
+        "share repurchase authorization."
+    )
+    doc = {
+        "document_id": "doc-gamma-rem",
+        "source_key": "gamma-corp",
+        "form_family": "results_release",
+        "title": "Q3 Results",
+        "filing_date": "2026-11-18",
+        "source_url": "https://sec.example.com/gamma-rem",
+        "source_sha256": "ccc333",
+    }
+    assert extract_buyback_events(doc, status_md) == []

@@ -107,7 +107,7 @@ _PER_SHARE_AMOUNT_RE = re.compile(
     r"|"
     r"(?P<pence_val>\d+(?:\.\d+)?)\s*(?:pence|GBp|GBX|p(?=\s*(?:per\b|ordinary|share|,|\.|;|\)|$)))"
     r")"
-    r"(?!\s*" + _SCALE_WORDS + r")",
+    r"(?!\d|\.\d|\s*" + _SCALE_WORDS + r")",
     re.IGNORECASE,
 )
 
@@ -178,6 +178,10 @@ _PAY_DATE_PATTERNS = (
     re.compile(
         rf"(?:will\s+be\s+|to\s+be\s+)?(?:paid|payable|distributed)\s+"
         rf"(?:on\s+or\s+(?:about|around)\s+|on\s+|by\s+)?{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bwill\s+pay\b(?:(?!\.\s)[^\n]){{0,100}}?\bon\s+{_DATE_PAT}",
         re.IGNORECASE,
     ),
 )
@@ -439,6 +443,13 @@ def extract_dividend_declarations(
             re.IGNORECASE,
         ):
             continue
+        # Skip preferred-stock-only dividend clauses (not common/ordinary equity).
+        if re.search(
+            r"\b(?:mandatory\s+convertible\s+)?preferred\s+(?:stock|shares)\b",
+            cleaned,
+            re.IGNORECASE,
+        ) and not re.search(r"\b(?:common|ordinary)\s+(?:stock|shares)\b", cleaned, re.IGNORECASE):
+            continue
 
         ex_date = _parse_first_date(cleaned, _EX_DATE_PATTERNS)
         record_date = _parse_first_date(cleaned, _RECORD_DATE_PATTERNS)
@@ -680,6 +691,18 @@ def extract_buyback_events(
 
     combined_text = _clean_text(" ".join(matched_paras))
     if not combined_text or _DAILY_BUYBACK_EXCLUDE_RE.search(combined_text):
+        return []
+
+    # Skip pure historical remaining-authorization disclosures when no new program action occurred.
+    if re.search(
+        r"\bremaining\s+under\s+(?:its|the|our)\s+share\s+repurchase\s+authorization\b",
+        combined_text,
+        re.IGNORECASE,
+    ) and not re.search(
+        r"\b(?:approved\s+(?:an\s+increase|a\s+new|an\s+additional)|authorized\s+(?:an\s+increase|a\s+new|an\s+additional)|commenc(?:e|ed|ing)\s+a\s+(?:share\s+)?buy-?back|completed\s+(?:its|the)\s+(?:share\s+)?buy-?back)\b",
+        combined_text,
+        re.IGNORECASE,
+    ):
         return []
 
     event_kind = _classify_buyback_event_kind(combined_text, title)

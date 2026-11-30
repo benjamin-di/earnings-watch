@@ -20,6 +20,7 @@ from .store.database import LibraryReader
 from .store.market import (
     init_market_db,
     read_latest_bar_date,
+    read_upcoming_dividend,
     upsert_bars,
     upsert_corporate_actions,
     upsert_instrument,
@@ -136,6 +137,20 @@ def _sync_single_source(
     expected = _expected_session(mic, symbol)
     latest_existing = read_latest_bar_date(settings.market_db, source.key)
     if not force and latest_existing and latest_existing >= expected.isoformat():
+        # Still refresh US upcoming dividend calendar once per UTC day even when bars are fresh.
+        if "." not in symbol:
+            existing_up = read_upcoming_dividend(settings.market_db, source.key)
+            if existing_up is None or str(existing_up.get("updated_at") or "")[:10] < now_iso[:10]:
+                up_ex, up_pay = _fetch_upcoming_us_dividend(symbol)
+                if up_ex or up_pay:
+                    upsert_upcoming_dividend(
+                        settings.market_db,
+                        source_key=source.key,
+                        ex_date=up_ex,
+                        pay_date=up_pay,
+                        provider=f"yfinance ({symbol})",
+                        updated_at=now_iso,
+                    )
         return {
             "source_key": source.key,
             "symbol": symbol,
