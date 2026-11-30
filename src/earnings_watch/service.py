@@ -79,7 +79,9 @@ class PersonService:
         decls = self._read_filings_dividends(allowed_keys)
         mkt_upcoming = read_all_upcoming_dividends(self.market_db) if self.market_db else {}
 
+        today_iso = datetime.now(timezone.utc).date().isoformat()
         projected: list[dict[str, Any]] = []
+        projected_by_key: dict[tuple[str, str, str], int] = {}
         covered_pairs: set[tuple[str, str]] = set()
         covered_milestones: list[tuple[str, str, date]] = []
 
@@ -130,30 +132,39 @@ class PersonService:
                 amt_part = f"{amt_txt} " if amt_txt else ""
                 cal_title = f"{ticker} · {amt_part}{kind_prefix}Dividend ({m_label})"
                 period_slug = f"{m_date[:7]}-{m_code}-dividend"
-                projected.append(
-                    {
-                        "id": f"dividend-decl:{sk}:{decl_id}:{m_code}",
-                        "issuer_key": sk,
-                        "ticker": ticker,
-                        "type": "dividend",
-                        "period": period_slug,
-                        "date": m_date,
-                        "date_precision": "exact",
-                        "time_hint": None,
-                        "release_time": None,
-                        "release_tz": None,
-                        "timing_issue": None,
-                        "status": m_status,
-                        "source_url": src_url,
-                        "evidence": evidence,
-                        "revision": 1,
-                        "calendar_title": cal_title,
-                        "dividend_amount": decl.get("amount"),
-                        "dividend_currency": ccy or None,
-                        "dividend_kind": kind,
-                        "dividend_basis": ex_basis if m_code == "ex" else "stated",
-                    }
-                )
+                effective_status = "past" if m_date < today_iso else m_status
+                cand_row = {
+                    "id": f"dividend-decl:{sk}:{decl_id}:{m_code}",
+                    "issuer_key": sk,
+                    "ticker": ticker,
+                    "type": "dividend",
+                    "period": period_slug,
+                    "date": m_date,
+                    "date_precision": "exact",
+                    "time_hint": None,
+                    "release_time": None,
+                    "release_tz": None,
+                    "timing_issue": None,
+                    "status": effective_status,
+                    "source_url": src_url,
+                    "evidence": evidence,
+                    "revision": 1,
+                    "calendar_title": cal_title,
+                    "dividend_amount": decl.get("amount"),
+                    "dividend_currency": ccy or None,
+                    "dividend_kind": kind,
+                    "dividend_basis": ex_basis if m_code == "ex" else "stated",
+                }
+                pkey = (sk, m_code, m_date)
+                prev_idx = projected_by_key.get(pkey)
+                if prev_idx is not None:
+                    prev_has_amt = projected[prev_idx].get("dividend_amount") is not None
+                    cur_has_amt = cand_row.get("dividend_amount") is not None
+                    if cur_has_amt and not prev_has_amt:
+                        projected[prev_idx] = cand_row
+                else:
+                    projected_by_key[pkey] = len(projected)
+                    projected.append(cand_row)
 
         # Merge US-only yfinance secondary calendar dates when no declaration matches within +-5 days.
         for sk, hint in mkt_upcoming.items():
@@ -193,7 +204,7 @@ class PersonService:
                         "release_time": None,
                         "release_tz": None,
                         "timing_issue": None,
-                        "status": "secondary",
+                        "status": "past" if m_date < today_iso else "secondary",
                         "source_url": "",
                         "evidence": f"Secondary calendar hint from {provider}",
                         "revision": 1,

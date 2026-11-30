@@ -557,14 +557,24 @@ def _extract_buyback_amount(text: str) -> tuple[float | None, str]:
         # Program authorizations are at least 1M in major currency units.
         if amount < 1_000_000.0:
             continue
-        start = max(0, match.start() - 50)
-        end = min(len(text), match.end() + 50)
+        # Skip amounts immediately followed by "remaining" (historical remaining authorization)
+        # or "returned to shareholders" (quarterly spend summary).
+        after = text[match.end() : min(len(text), match.end() + 30)].lower()
+        if re.search(r"\b(?:remaining|returned\s+to\s+shareholders)\b", after):
+            continue
+        start = max(0, match.start() - 120)
+        end = min(len(text), match.end() + 120)
         ctx = text[start:end].lower()
+        # Require buyback/repurchase context near the amount so unrelated fee/revenue numbers never match.
+        if not re.search(
+            r"\b(?:buy-?back|repurchase|azioni\s+proprie|esborso|consideration)\b", ctx
+        ):
+            continue
         score = 1
         if scale:
             score += 2
         if re.search(
-            r"\b(?:buy-?back|repurchase|up\s+to|aggregate|authoriz|program|tranche|esborso|azioni\s+proprie)\b",
+            r"\b(?:up\s+to|aggregate|authoriz|program|tranche|increase|esborso|maximum\s+consideration)\b",
             ctx,
         ):
             score += 3
@@ -779,13 +789,19 @@ def extract_buyback_events(
         if not _BUYBACK_PROGRAM_RE.search(combined_text) and not _BUYBACK_PROGRAM_RE.search(title):
             continue
 
-        # Skip pure historical remaining-authorization disclosures when no new program action occurred.
+        # Skip pure execution-progress / remaining-balance updates when no new program action occurred.
         if re.search(
-            r"\bremaining\s+under\s+(?:its|the|our)\s+share\s+repurchase\s+authorization\b",
+            r"\b(?:remaining\s+under\s+(?:its|the|our)\s+share\s+repurchase\s+authorization|"
+            r"has\s+repurchased\s+and\s+cancelled\s+a\s+further|"
+            r"we\s+purchased\s+(?:around|approximately)|"
+            r"executed\s+approximately\s+[^.\n]{0,40}\bof\s+(?:previously\s+announced|its))\b",
             combined_text,
             re.IGNORECASE,
         ) and not re.search(
-            r"\b(?:approved\s+(?:an\s+increase|a\s+new|an\s+additional)|authorized\s+(?:an\s+increase|a\s+new|an\s+additional)|commenc(?:e|ed|ing)\s+a\s+(?:share\s+)?buy-?back|completed\s+(?:its|the)\s+(?:share\s+)?buy-?back)\b",
+            r"\b(?:approved\s+(?:an\s+increase|a\s+new|an\s+additional)|"
+            r"authorized\s+(?:an\s+increase|a\s+new|an\s+additional)|"
+            r"commenc(?:e|ed|ing)\s+a\s+(?:share\s+)?buy-?back|"
+            r"completed\s+(?:its|the)\s+(?:share\s+)?buy-?back)\b",
             combined_text,
             re.IGNORECASE,
         ):

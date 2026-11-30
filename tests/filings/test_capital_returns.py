@@ -1081,3 +1081,42 @@ def test_eu_bank_undated_launch_completion_italian_and_share_cancellation() -> N
     assert ev_it[0]["authorized_amount"] == 2_300_000_000.0
     assert ev_it[0]["currency"] == "EUR"
     assert ev_it[0]["announced_date"] == "2026-04-30"
+
+
+def test_buyback_skips_progress_updates_and_remaining_amounts() -> None:
+    """Quarterly progress updates ('repurchased and cancelled a further', 'purchased around', 'executed approx') must not emit new programs."""
+    doc = {
+        "document_id": "doc-prog",
+        "source_key": "alpha-bank",
+        "form_family": "results_release",
+        "title": "Q3 2026 Results",
+        "filing_date": "2026-10-25",
+        "source_url": "https://sec.example.com/alpha-q3",
+        "source_sha256": "fff666",
+    }
+    nwg_progress = (
+        "As part of the ongoing on-market share buyback programme, Alpha Bank plc has "
+        "repurchased and cancelled a further 23.99 million shares since December 2025 for a "
+        "total consideration of £156.76 million."
+    )
+    asml_progress = (
+        "Update share buyback program and dividend: In the third quarter, we purchased around "
+        "€4.1 billion worth of shares under the current 2026-2028 share buyback program."
+    )
+    pren_progress = (
+        "Alpha executed approximately $19 million of previously announced $40 million share "
+        "buyback program."
+    )
+    assert extract_buyback_events(doc, nwg_progress) == []
+    assert extract_buyback_events(doc, asml_progress) == []
+    assert extract_buyback_events(doc, pren_progress) == []
+
+    # When both remaining balance AND a new approval appear in the same paragraph, pick the new approval!
+    nvda_mixed = (
+        "As of the end of the second quarter, the company had $14.7 billion remaining under its "
+        "share repurchase authorization. On August 26, 2025, the Board approved an additional "
+        "$60 billion to its share repurchase authorization."
+    )
+    rows = extract_buyback_events({**doc, "filing_date": "2025-08-27"}, nvda_mixed)
+    assert len(rows) == 1
+    assert rows[0]["authorized_amount"] == 60_000_000_000.0
