@@ -6,6 +6,7 @@
 - `market`: resolve US equity market identity when an explicit US exchange MIC (`XNAS`, `XNYS`, `ARCX`, `XASE`, `BATS`) and SEC CIK are present even without an ISIN, while keeping bond `XS` ISINs unmapped.
 - `sec_edgar`: ingest SEC `424B4` final IPO prospectuses under `offering` with readable `424B4 · Final Prospectus` titles (skipping redundant `S-1`/`S-1/A`/`F-1`/`F-1/A` drafts).
 - `filings`: gate `has_company_facts` and `earnings_company_brief.financials.has_facts` on actual financial facts (`us-gaap`/`ifrs-full` or extracted observations) so `ffd`-only SEC companyfacts blobs on newly IPO'd issuers do not show a false `XBRL` badge.
+- `filings_library` web UI: surface `/api/documents` load failures in `selectCompany()` with an explicit error message and Retry button instead of silently rendering a misleading `All (0)` / `Showing 0 of N filings` empty state and poisoning `companyDocsSourceKey`.
 
 ### Upgrade
 - Action required: none.
