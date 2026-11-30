@@ -39,9 +39,17 @@ _INTERIM_FORMS = frozenset({"INTERIM REPORT", "HALF-YEAR REPORT", "APPENDIX 4D",
 
 
 def _classify_tree_family(tree: Mapping[str, Any]) -> str:
-    """Resolve canonical form family (`annual_report`, `interim_report`, `quarterly_report`, `results_release`, `databook`)."""
+    """Resolve canonical form family (`annual_report`, `interim_report`, `quarterly_report`, `results_release`, `databook`, `offering`, `current_report`)."""
     ff = str(tree.get("form_family") or "").strip().lower()
-    if ff in {"annual_report", "interim_report", "quarterly_report", "results_release", "databook"}:
+    if ff in {
+        "annual_report",
+        "interim_report",
+        "quarterly_report",
+        "results_release",
+        "databook",
+        "offering",
+        "current_report",
+    }:
         return ff
     ft = str(tree.get("form_type") or "").strip().upper()
     if ft in _ANNUAL_FORMS or "ANNUAL" in ft or "4E" in ft:
@@ -52,6 +60,10 @@ def _classify_tree_family(tree: Mapping[str, Any]) -> str:
         return "interim_report"
     if "DATABOOK" in ft or "XLSX" in ft:
         return "databook"
+    if "424B" in ft or ft in {"S-1", "F-1"}:
+        return "offering"
+    if "6-K" in ft or "8-K" in ft:
+        return "current_report"
     if "RESULTS" in ft:
         return "results_release"
     return "other"
@@ -65,6 +77,8 @@ def _form_family_priority(family: str) -> int:
         "quarterly_report": 3,
         "databook": 2,
         "results_release": 1,
+        "offering": 0,
+        "current_report": 0,
     }.get(family, 0)
 
 
@@ -145,11 +159,14 @@ def _value_period_label(
     is_annual_form = fam == "annual_report" or form_type in _ANNUAL_FORMS
     is_results_release = fam == "results_release"
     is_databook = fam == "databook"
+    is_offering_or_current = fam in {"offering", "current_report"}
     is_sec_10q = form_type in {"10-Q", "10-Q/A"}
 
     if periodicity == "annual":
         if statement in ("pnl", "cf"):
-            if duration != "12M" or not (is_annual_form or is_results_release or is_databook):
+            if duration != "12M" or not (
+                is_annual_form or is_results_release or is_databook or is_offering_or_current
+            ):
                 return None
             canonical = iso_date_to_fiscal_period(
                 end,

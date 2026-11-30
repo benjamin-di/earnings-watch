@@ -617,6 +617,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
     )
     from filings_library.databook_statements import sync_databook_statement_trees_for_company
     from filings_library.esef_statements import sync_esef_statement_trees_for_company
+    from filings_library.html_statements import sync_html_statement_trees_for_company
     from filings_library.pdf_statements import sync_pdf_statement_trees_for_company
     from filings_library.sec_statements import sync_sec_statement_trees_for_company
 
@@ -726,6 +727,18 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         )
                     except Exception as exc:
                         errors.append(f"{comp.source_key}/pdf: {exc}")
+
+                # Deterministic HTML pipe-table statements (424B4/S-1/F-1/6-K) when XBRL trees are absent
+                if not has_xbrl:
+                    try:
+                        n_comp += sync_html_statement_trees_for_company(
+                            comp,
+                            store,
+                            cas,
+                            max_filings=args.max_filings_per_company,
+                        )
+                    except Exception as exc:
+                        errors.append(f"{comp.source_key}/html: {exc}")
 
                 per_company[comp.source_key] = n_comp
                 total_written += n_comp

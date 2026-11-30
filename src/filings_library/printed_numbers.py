@@ -41,7 +41,8 @@ _CURRENCY_TOKEN_PATTERN = (
 )
 
 _PRINTED_NUMBER_PATTERN = re.compile(
-    r"^[\s\u00a0]*(?P<open>\()?[\s\u00a0]*"
+    rf"^[\s\u00a0]*(?P<currency_outer>{_CURRENCY_TOKEN_PATTERN})?[\s\u00a0]*"
+    r"(?P<open>\()?[\s\u00a0]*"
     rf"(?P<currency_before>{_CURRENCY_TOKEN_PATTERN})?[\s\u00a0]*"
     r"(?P<sign>[+−–—-])?[\s\u00a0]*"
     r"(?P<number>(?:\d{1,3}(?:[ ,.'\u00a0]\d{3})+|\d+)(?:[.,]\d+)?)"
@@ -219,30 +220,34 @@ def detect_currency_and_scale(header_text: str, *, default_currency: str = "") -
 
     lower = text.lower()
     if not currency:
-        if (
+        if "korean won" in lower or re.search(r"\bkrw\b", lower) or "₩" in text:
+            currency = "KRW"
+        elif (
             "expressed in rmb" in lower
             or "in rmb" in lower
             or "renminbi" in lower
-            or "rmb" in lower
+            or re.search(r"\b(?:rmb|cny)\b", lower)
         ):
             currency = "RMB"
-        elif "us$" in lower or "usd" in lower or "u.s. dollar" in lower:
+        elif "us$" in lower or "u.s. dollar" in lower or re.search(r"\busd\b", lower):
             currency = "USD"
-        elif "hk$" in lower or "hkd" in lower:
+        elif "hk$" in lower or re.search(r"\bhkd\b", lower):
             currency = "HKD"
-        elif "australian dollar" in lower or "a$" in lower or "aud" in lower:
+        elif "australian dollar" in lower or "a$" in lower or re.search(r"\baud\b", lower):
             currency = "AUD"
-        elif "euro" in lower or "eur" in lower or "€" in lower:
+        elif "euro" in lower or "€" in text or re.search(r"\beur\b", lower):
             currency = "EUR"
-        elif "gbp" in lower or "£" in lower or "sterling" in lower:
+        elif "sterling" in lower or "£" in text or re.search(r"\bgbp\b", lower):
             currency = "GBP"
 
     if scale == 1.0:
-        if re.search(r"\b(?:in\s+)?thousands?\b|\b000\b", lower):
-            scale = 1_000.0
-        elif re.search(r"\b(?:in\s+)?millions?\b", lower):
-            scale = 1_000_000.0
-        elif re.search(r"\b(?:in\s+)?billions?\b", lower):
+        # Ignore "except share amounts which are in thousands" qualifiers when detecting monetary scale
+        scale_text = re.sub(r"\bexcept\b[^)\n]*", "", lower)
+        if re.search(r"\b(?:in\s+)?billions?\b", scale_text):
             scale = 1_000_000_000.0
+        elif re.search(r"\b(?:in\s+)?millions?\b", scale_text):
+            scale = 1_000_000.0
+        elif re.search(r"\b(?:in\s+)?thousands?\b|\b000\b", scale_text):
+            scale = 1_000.0
 
     return currency or default_currency, scale
