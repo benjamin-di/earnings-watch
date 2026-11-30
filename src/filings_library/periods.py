@@ -101,8 +101,8 @@ _TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
         lambda m: f"{_yr4(m.group(2))}H{m.group(1)}",
     ),
     (
-        re.compile(r"\b(3M|6M|9M)\s*(20\d{2})\b", re.I),
-        lambda m: f"{m.group(2)}" + {"3M": "Q1", "6M": "H1", "9M": "Q3"}[m.group(1).upper()],
+        re.compile(rf"\b(3M|6M|9M)\s*{_YR2_OR_4}\b", re.I),
+        lambda m: f"{_yr4(m.group(2))}" + {"3M": "Q1", "6M": "H1", "9M": "Q3"}[m.group(1).upper()],
     ),
     (
         re.compile(rf"\bFY\s*{_YR2_OR_4}\b", re.I),

@@ -30,12 +30,14 @@ _CHROME_TAGS = frozenset(
 )
 _CONTAINER_TAGS = frozenset({"tr", "li", "article", "section", "div"})
 _DIRECT_MEDIA_EXT_RE = re.compile(r"\.(?:mp3|m4a|wav|ogg|opus|mp4)$", re.I)
+_DIRECT_DOC_EXT_RE = re.compile(r"\.(?:pdf|xlsx?|pptx?|csv)$", re.I)
 _ALLOWED_CATEGORIES = frozenset(
     {
         "presentation",
         "transcript",
         "prepared_remarks",
         "results_release",
+        "financial_statements",
         "databook",
         "audio_replay",
         "webcast_page",
@@ -59,12 +61,26 @@ _ALLOWLISTED_WEBCAST_URL_RE = re.compile(
     re.I,
 )
 _ISO_DATE_RE = re.compile(r"(?<!\d)(20[1-3]\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)")
+_DD_MM_YYYY_RE = re.compile(
+    r"(?<!\d)(0[1-9]|[12]\d|3[01])[./-](0[1-9]|1[0-2])[./-](20[1-3]\d)(?!\d)"
+)
 _DDMMYYYY_SEG_RE = re.compile(r"/(0[1-9]|[12]\d|3[01])(0[1-9]|1[0-2])(20[1-3]\d)(?:/|[._-])")
 _YYMMDD_FILE_RE = re.compile(
     r"[A-Za-z](2[0-9]|1[5-9])(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:\b|[_.-])"
 )
 _QUARTER_YEAR_RE = re.compile(r"\bQ([1-4])[\s_-]*(20[1-3]\d)\b", re.I)
+_SHORT_QUARTER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:([1-4])Q|Q([1-4]))(1[5-9]|2\d|3\d)(?![A-Za-z0-9])", re.I
+)
+_SHORT_MONTHS_RE = re.compile(r"(?<![A-Za-z0-9])(3M|6M|9M)(1[5-9]|2\d|3\d)(?![A-Za-z0-9])", re.I)
 _QUARTER_END_MMDD = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"}
+_MAX_ARCHIVE_SUBHUBS = 3
+_ARCHIVE_SUBHUB_RE = re.compile(
+    r"/(?:financial[-_]?statements|financial[-_]?tables|results[-_]?announcements|"
+    r"presentations|annual[-_]?reports|interim[-_]?reports|quarterly[-_]?reports|"
+    r"financial[-_]?reports|databooks?)(?:/|$)",
+    re.I,
+)
 _MAX_DETERMINISTIC_HTML_ASSETS = 80
 _MAX_TOP_LEVEL_MANIFEST_LINKS = 500
 _BROWSER_USER_AGENT = (
@@ -238,6 +254,11 @@ def is_direct_media_url(url: str) -> bool:
     return bool(_DIRECT_MEDIA_EXT_RE.search(parsed.path))
 
 
+def is_direct_doc_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return bool(_DIRECT_DOC_EXT_RE.search(parsed.path))
+
+
 @dataclass(frozen=True)
 class LinkManifestEntry:
     url: str
@@ -251,7 +272,7 @@ class _ManifestParser(HTMLParser):
         self._base_url = base_url
         self._max_context_chars = max_context_chars
         self._skip_depth = 0
-        self._containers: list[tuple[str, list[str], list[tuple[str, str]]]] = []
+        self._containers: list[tuple[str, list[str], list[tuple[str, str, bool]]]] = []
         self._in_anchor_href: str | None = None
         self._anchor_text: list[str] = []
         self._anchor_fallback: str = ""
@@ -294,7 +315,9 @@ class _ManifestParser(HTMLParser):
             return
         if lower == "a" and self._in_anchor_href is not None:
             raw_href = self._in_anchor_href
-            text = " ".join("".join(self._anchor_text).split())[:120] or self._anchor_fallback
+            visible_text = " ".join("".join(self._anchor_text).split())[:120]
+            is_icon_only = not visible_text
+            text = visible_text or self._anchor_fallback
             self._in_anchor_href = None
             self._anchor_text = []
             self._anchor_fallback = ""
@@ -303,7 +326,7 @@ class _ManifestParser(HTMLParser):
             except ValueError:
                 return
             if self._containers:
-                self._containers[-1][2].append((resolved, text))
+                self._containers[-1][2].append((resolved, text, is_icon_only))
             else:
                 self.entries.append(
                     _build_manifest_entry(
@@ -317,13 +340,21 @@ class _ManifestParser(HTMLParser):
                 idx -= 1
             if idx < 0:
                 return
-            _, text_buf, pending_links = self._containers.pop(idx)
+            tag_name, text_buf, pending_links = self._containers.pop(idx)
             ctx = " ".join("".join(text_buf).split())[: self._max_context_chars]
-            if not ctx and pending_links and self._containers:
-                # Propagate icon-only/empty-wrapper links to enclosing container for surrounding context.
-                self._containers[-1][2].extend(pending_links)
-                return
-            for resolved, link_text in pending_links:
+            if pending_links and self._containers:
+                # Propagate icon-only links out of empty or short metadata <div> wrappers
+                # (e.g. date badge + download icon inside an <article> card) so sibling headings
+                # in the enclosing card are included in context without affecting table rows.
+                short_icon_wrapper = (
+                    tag_name == "div"
+                    and len(ctx) < 30
+                    and all(icon_only for _, _, icon_only in pending_links)
+                )
+                if not ctx or short_icon_wrapper:
+                    self._containers[-1][2].extend(pending_links)
+                    return
+            for resolved, link_text, _ in pending_links:
                 self.entries.append(
                     _build_manifest_entry(
                         resolved, link_text, ctx, max_context_chars=self._max_context_chars
@@ -334,7 +365,7 @@ class _ManifestParser(HTMLParser):
         while self._containers:
             _, text_buf, pending_links = self._containers.pop()
             ctx = " ".join("".join(text_buf).split())[: self._max_context_chars]
-            for resolved, link_text in pending_links:
+            for resolved, link_text, _ in pending_links:
                 self.entries.append(
                     _build_manifest_entry(
                         resolved, link_text, ctx, max_context_chars=self._max_context_chars
@@ -555,16 +586,14 @@ _CURRENT_REPORT_RE = re.compile(
 def _classify_q4_doc(
     title: str, meta: str, url: str, *, allow_current_report: bool = False
 ) -> str | None:
-    lower_meta = f"{title} {meta}".lower()
-    path_lower = (urlsplit(url).path or "").lower()
-    if (
-        "prepared remarks" in lower_meta
-        or "prepared_remarks" in lower_meta
-        or "prepared-remarks" in lower_meta
-        or "cfo commentary" in lower_meta
-    ):
+    raw_meta = f"{title} {meta}".lower()
+    path_lower = unquote(urlsplit(url).path or "").lower()
+    fname_norm = re.sub(r"[-_]+", " ", _url_filename_label(url).lower())
+    lower_meta = re.sub(r"[-_]+", " ", raw_meta)
+    combined = f"{lower_meta} {fname_norm}"
+    if "prepared remarks" in combined or "cfo commentary" in combined:
         return "prepared_remarks"
-    if "transcript" in lower_meta:
+    if "transcript" in combined:
         return "transcript"
     if path_lower.endswith((".xlsx", ".xls", ".csv")) or any(
         k in lower_meta
@@ -584,40 +613,52 @@ def _classify_q4_doc(
     if sec_cat is not None:
         return sec_cat
     if any(
-        k in lower_meta or k in path_lower
-        for k in ("annual report", "annual-report", "annual_report")
+        k in combined or k in path_lower
+        for k in ("annual report", "annual-report", "annual_report", "annual financial report")
     ):
         return "annual_report"
     if any(
-        k in lower_meta or k in path_lower
+        k in combined or k in path_lower
         for k in (
             "interim report",
             "interim-report",
             "interim_report",
-            "half-year report",
             "half year report",
+            "half-year report",
             "half-year-report",
         )
     ):
         return "interim_report"
     if any(
-        k in lower_meta or k in path_lower
+        k in combined or k in path_lower
         for k in ("quarterly report", "quarterly-report", "quarterly_report")
     ):
         return "quarterly_report"
     if any(
-        k in lower_meta
+        k in combined
+        for k in (
+            "financial statements",
+            "condensed financial statements",
+            "interim financial statements",
+            "consolidated financial statements",
+        )
+    ):
+        return "financial_statements"
+    if any(
+        k in combined
         for k in (
             "press release",
             "earnings release",
             "news release",
             "results release",
+            "results announcement",
             "financial results",
             "earnings announcement",
+            "trading statement",
         )
     ):
         return "results_release"
-    if any(k in lower_meta for k in ("presentation", "slide", "deck")):
+    if any(k in combined for k in ("presentation", "slide", "deck")):
         return "presentation"
     if is_direct_media_url(url) or any(
         k in lower_meta for k in ("webcast", "replay", "audio", "video", "broadcast")
@@ -1075,6 +1116,16 @@ def _infer_date_from_url_or_text(url: str, text: str) -> tuple[str | None, str |
     qm = _QUARTER_YEAR_RE.search(haystack)
     if qm:
         period = f"{qm.group(2)}Q{qm.group(1)}"
+    else:
+        sqm = _SHORT_QUARTER_RE.search(haystack)
+        if sqm:
+            q_num = sqm.group(1) or sqm.group(2)
+            period = f"20{sqm.group(3)}Q{q_num}"
+        else:
+            smm = _SHORT_MONTHS_RE.search(haystack)
+            if smm:
+                q_map = {"3M": "Q1", "6M": "Q2", "9M": "Q3"}
+                period = f"20{smm.group(2)}{q_map[smm.group(1).upper()]}"
 
     for raw_match in (_ISO_DATE_RE.search(haystack),):
         if raw_match:
@@ -1083,6 +1134,14 @@ def _infer_date_from_url_or_text(url: str, text: str) -> tuple[str | None, str |
                 return dt.isoformat(), period
             except ValueError:
                 pass
+
+    ddmm = _DD_MM_YYYY_RE.search(haystack)
+    if ddmm:
+        try:
+            dt = date(int(ddmm.group(3)), int(ddmm.group(2)), int(ddmm.group(1)))
+            return dt.isoformat(), period
+        except ValueError:
+            pass
 
     dm = _DDMMYYYY_SEG_RE.search(url)
     if dm:
@@ -1117,6 +1176,78 @@ def _same_page_url(url_a: str | None, url_b: str | None) -> bool:
     )
 
 
+def _discover_archive_subhubs(
+    source: Source,
+    archive_url: str,
+    manifest: Sequence[LinkManifestEntry],
+    existing_pages: Collection[str],
+    *,
+    html_body: str = "",
+) -> list[str]:
+    """Discover up to `_MAX_ARCHIVE_SUBHUBS` same-apex IR section subpages linked from `archive_url`."""
+    from earnings_watch.providers.generic_ir import Links
+
+    archive_path = (urlsplit(archive_url).path or "").rstrip("/")
+    visited = {p.rstrip("/") for p in existing_pages}
+    candidate_urls: list[str] = [entry.url for entry in manifest]
+    if html_body:
+        # Sidebar/section menus often sit inside <nav>/<header> stripped from the main manifest.
+        parser = Links(archive_url)
+        parser.feed(html_body)
+        for item in parser.links:
+            u = item.get("url")
+            if isinstance(u, str) and u:
+                candidate_urls.append(u)
+    subhubs: list[str] = []
+    for cand in candidate_urls:
+        if cand.rstrip("/") in visited or not _is_official_page(source, cand):
+            continue
+        if _is_exchange_portal(cand):
+            continue
+        parsed = urlsplit(cand)
+        path = (parsed.path or "").rstrip("/")
+        if not path or _NON_HTML_EXT_RE.search(path):
+            continue
+        is_child_under_archive = bool(archive_path) and path.startswith(archive_path + "/")
+        if not (is_child_under_archive and _ARCHIVE_SUBHUB_RE.search(path + "/")):
+            continue
+        visited.add(path)
+        visited.add(cand.rstrip("/"))
+        subhubs.append(cand)
+        if len(subhubs) >= _MAX_ARCHIVE_SUBHUBS:
+            break
+    return subhubs
+
+
+def _single_date_from_context(context: str) -> str | None:
+    """Return ISO date only when `context` contains a single unambiguous date token."""
+    dates: set[str] = set()
+    for m in _ISO_DATE_RE.finditer(context):
+        try:
+            dates.add(date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat())
+        except ValueError:
+            pass
+    for m in _DD_MM_YYYY_RE.finditer(context):
+        try:
+            dates.add(date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat())
+        except ValueError:
+            pass
+    return next(iter(dates)) if len(dates) == 1 else None
+
+
+_DIRECT_DOC_DET_CATEGORIES = frozenset(
+    {
+        "results_release",
+        "presentation",
+        "databook",
+        "annual_report",
+        "interim_report",
+        "quarterly_report",
+        "financial_statements",
+    }
+)
+
+
 def _extract_deterministic_html_assets(
     source: Source,
     page_url: str,
@@ -1128,10 +1259,10 @@ def _extract_deterministic_html_assets(
     event_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically harvest transcripts, prepared remarks, audio, allowlisted webcasts,
-    and material corporate/regulatory announcements on ``announcements_url``.
+    official direct PDF/XLSX/PPTX reports, and material corporate announcements on ``announcements_url``.
 
     Uses only each anchor's own `text` and `url` (never sibling `context`) so table/card rows
-    containing both a transcript and a press release never misclassify the sibling links.
+    containing multiple documents never misclassify sibling links.
     """
     now_iso = datetime.now(timezone.utc).isoformat()
     assets: list[dict[str, Any]] = []
@@ -1158,13 +1289,16 @@ def _extract_deterministic_html_assets(
         is_allowlisted_wc = bool(_ALLOWLISTED_WEBCAST_URL_RE.match(entry.url))
         if cat is None and is_allowlisted_wc:
             cat = "webcast_page"
-        if cat not in allowed_det_cats:
+        is_direct_doc_cat = cat in _DIRECT_DOC_DET_CATEGORIES and is_direct_doc_url(entry.url)
+        if cat is None or (cat not in allowed_det_cats and not is_direct_doc_cat):
             continue
         if cat == "webcast_page" and not is_allowlisted_wc:
             continue
 
         local_seen.add(entry.url)
         pub_date, period = _infer_date_from_url_or_text(entry.url, entry.text)
+        if pub_date is None and entry.context:
+            pub_date = _single_date_from_context(entry.context)
         title = normalize_ir_title(entry.text, url=entry.url, category=cat)
         assets.append(
             {
@@ -1216,6 +1350,7 @@ async def harvest_ir_assets(
     prev_state = catalogue.state("fetch_state", source.key)
     seen_list: list[str] = list(prev_state.get("ir_seen_urls") or [])
     seen_set = set(seen_list)
+    existing_asset_urls = {str(a.get("url") or "") for a in catalogue.ir_assets(source.key)}
 
     page_urls: list[str] = []
     for raw in (
@@ -1232,23 +1367,25 @@ async def harvest_ir_assets(
     new_seen: list[str] = []
     hosts = _source_hosts(source)
     apex_domains = {apex for h in hosts if (apex := apex_domain(h))}
-    for page_url in page_urls[:6]:
+    max_pages = 6 + _MAX_ARCHIVE_SUBHUBS
+    page_idx = 0
+    while page_idx < len(page_urls) and page_idx < max_pages:
+        page_url = page_urls[page_idx]
+        page_idx += 1
         html_body = ""
         final_url = page_url
         if source.render_mode == "browser" and browser is not None:
             try:
                 cap = await browser.read(page_url, allow_apex=apex_domains, allow_hosts=hosts)
                 final_url = cap.url
-                manifest = tuple(
+                full_manifest = tuple(
                     LinkManifestEntry(
                         url=str(item["url"]),
                         text=str(item.get("title") or "")[:120],
                         context=str(item.get("title") or "")[:180],
                     )
                     for item in cap.links
-                    if isinstance(item, dict)
-                    and item.get("url")
-                    and str(item["url"]) not in seen_set
+                    if isinstance(item, dict) and item.get("url")
                 )
             except Exception:
                 continue
@@ -1262,16 +1399,14 @@ async def harvest_ir_assets(
                             page_url, allow_apex=apex_domains, allow_hosts=hosts
                         )
                         final_url = cap.url
-                        manifest = tuple(
+                        full_manifest = tuple(
                             LinkManifestEntry(
                                 url=str(item["url"]),
                                 text=str(item.get("title") or "")[:120],
                                 context=str(item.get("title") or "")[:180],
                             )
                             for item in cap.links
-                            if isinstance(item, dict)
-                            and item.get("url")
-                            and str(item["url"]) not in seen_set
+                            if isinstance(item, dict) and item.get("url")
                         )
                     except Exception:
                         continue
@@ -1284,20 +1419,36 @@ async def harvest_ir_assets(
                     continue
                 final_url = resp.url
                 html_body = resp.body.decode("utf-8", errors="replace")
-                manifest = extract_link_manifest(
+                full_manifest = extract_link_manifest(
                     final_url,
                     html_body,
-                    seen_urls=seen_set,
+                    seen_urls=None,
                     max_links=_MAX_TOP_LEVEL_MANIFEST_LINKS,
                 )
 
-        if not manifest:
+        if not full_manifest:
             continue
 
+        if _same_page_url(page_url, source.archive_url) or _same_page_url(
+            final_url, source.archive_url
+        ):
+            for sub_url in _discover_archive_subhubs(
+                source, final_url, full_manifest, page_urls, html_body=html_body
+            ):
+                if sub_url not in page_urls:
+                    page_urls.append(sub_url)
+
+        delta_manifest = tuple(entry for entry in full_manifest if entry.url not in seen_set)
+        is_dedicated_doc_hub = any(
+            _same_page_url(page_url, hub) or _same_page_url(final_url, hub)
+            for hub in (source.results_url, source.presentations_url, source.transcripts_url)
+            if hub
+        )
+
         llm_reviewed_urls: set[str] = set()
-        if runner is not None:
-            for start in range(0, len(manifest), _DELTA_CHUNK_SIZE):
-                chunk = manifest[start : start + _DELTA_CHUNK_SIZE]
+        if runner is not None and delta_manifest:
+            for start in range(0, len(delta_manifest), _DELTA_CHUNK_SIZE):
+                chunk = delta_manifest[start : start + _DELTA_CHUNK_SIZE]
                 classified, used, ok = await _classify_ir_delta_chunk(
                     source,
                     final_url,
@@ -1310,20 +1461,25 @@ async def harvest_ir_assets(
                 if not ok:
                     continue
                 found.extend(classified)
+                skip_doc_seen = is_dedicated_doc_hub and not classified
                 for entry in chunk:
                     llm_reviewed_urls.add(entry.url)
+                    if skip_doc_seen and (
+                        is_direct_doc_url(entry.url) or is_direct_media_url(entry.url)
+                    ):
+                        continue
                     if entry.url not in seen_set:
                         seen_set.add(entry.url)
                         new_seen.append(entry.url)
 
-        found_urls = {str(a.get("url") or "") for a in found}
+        found_urls = {str(a.get("url") or "") for a in found} | existing_asset_urls
         is_ann_page = _same_page_url(page_url, source.announcements_url) or _same_page_url(
             final_url, source.announcements_url
         )
         det_assets = _extract_deterministic_html_assets(
             source,
             final_url,
-            manifest,
+            full_manifest,
             already_found_urls=found_urls,
             llm_reviewed_urls=llm_reviewed_urls,
             is_announcements_page=is_ann_page,
@@ -1333,9 +1489,11 @@ async def harvest_ir_assets(
             found.extend(det_assets)
             for asset in det_assets:
                 aurl = str(asset.get("url") or "")
-                if aurl and aurl not in seen_set:
-                    seen_set.add(aurl)
-                    new_seen.append(aurl)
+                if aurl:
+                    existing_asset_urls.add(aurl)
+                    if aurl not in seen_set:
+                        seen_set.add(aurl)
+                        new_seen.append(aurl)
 
     # Bounded 2-hop crawl on official same-apex event-detail and announcement wrapper pages.
     detail_candidates: list[dict[str, Any]] = []

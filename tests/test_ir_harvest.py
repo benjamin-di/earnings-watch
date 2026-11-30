@@ -1369,8 +1369,9 @@ async def test_ir_announcements_current_report_llm_deterministic_and_e2e_news(
     )
     adapter = EarningsWatchAdapter(resolver=lambda _host, _port: ["93.184.216.34"])
     candidates = await adapter.discover(target, today=date(2026, 11, 29))
-    assert len(candidates) == 2
-    assert all(c.form_family == FormFamily.CURRENT_REPORT for c in candidates)
+    assert len(candidates) == 3
+    assert sum(1 for c in candidates if c.form_family == FormFamily.CURRENT_REPORT) == 2
+    assert sum(1 for c in candidates if c.form_family == FormFamily.RESULTS_RELEASE) == 1
 
     filings_dir.mkdir(parents=True, exist_ok=True)
     fstore = FilingsStore(filings_dir / "filings.sqlite3")
@@ -1426,3 +1427,242 @@ async def test_ir_announcements_current_report_llm_deterministic_and_e2e_news(
             "Share Buyback Announcement",
             "Special Dividend Notice",
         }
+
+
+def test_manifest_propagates_icon_only_card_links_to_enclosing_article_heading() -> None:
+    """Icon-only <a> inside a short metadata <div> should inherit sibling <h2> from the card."""
+    html = """
+    <html><body><main>
+      <article app-report-card="" class="report-card">
+        <div class="card-body">
+          <div class="flex items-center justify-between">
+            <span class="card-body-date">Q3| 04/11/2026</span>
+            <a href="https://www.nbg.gr/-/jssmedia/Files/Press-Releases/NBG-9M26-Results-Press-Release-E_vF.pdf"
+               aria-label="NBG-9M26-Results-Press-Release-E_vF" target="_blank">
+              <span class="icon-box"><svg><path d="M0 0"/></svg></span>
+            </a>
+          </div>
+          <h2 class="card-header">3Q26 Results Press Release</h2>
+        </div>
+      </article>
+    </main></body></html>
+    """
+    manifest = extract_link_manifest(
+        "https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/results-announcements",
+        html,
+    )
+    assert len(manifest) == 1
+    assert manifest[0].text == "NBG-9M26-Results-Press-Release-E_vF"
+    assert "3Q26 Results Press Release" in manifest[0].context
+    assert "Q3| 04/11/2026" in manifest[0].context
+
+
+@pytest.mark.asyncio
+async def test_deterministic_pdf_xlsx_harvest_self_heals_poisoned_seen_urls_and_preserves_row_isolation(
+    tmp_path: Path,
+) -> None:
+    """Deterministic doc harvest recovers poisoned ir_seen_urls without misclassifying sibling table links."""
+    db_path = tmp_path / "earnings.db"
+    initialize(db_path)
+    cat = Catalogue(db_path)
+    src = Source(
+        key="nbg-test",
+        issuer="NBG Test",
+        ticker="NBGT",
+        name="NBG Test",
+        calendar_url="https://www.nbg.gr/en/group/investor-relations/financial-calendar",
+        results_url="https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/results-announcements",
+        presentations_url="https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/presentations",
+        transcripts_url="https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/audio-video-files",
+        archive_url="https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim",
+        fetch=FetchStrategy.PLAIN,
+        period_scheme=PeriodScheme.CALENDAR_Q,
+        fy_end_month=12,
+    )
+    cat.put_source(src)
+
+    # Simulate previously poisoned ir_seen_urls where all PDFs and an MP3 were marked seen with 0 ir_assets.
+    poisoned_pr = (
+        "https://www.nbg.gr/-/jssmedia/Files/Press-Releases/NBG-9M26-Results-Press-Release-E_vF.pdf"
+    )
+    poisoned_pres = (
+        "https://www.nbg.gr/-/jssmedia/Files/Presentations/NBG-3Q26-Results-Presentation-vF.pdf"
+    )
+    poisoned_mp3 = "https://www.nbg.gr/-/jssmedia/Files/Conference-Calls/nbg261104.mp3"
+    cat.set_state(
+        "fetch_state",
+        src.key,
+        {"ir_seen_urls": [poisoned_pr, poisoned_pres, poisoned_mp3]},
+    )
+
+    pages: dict[str, str] = {
+        src.results_url: f"""
+        <main>
+          <article class="report-card">
+            <div class="card-body">
+              <div class="flex">
+                <span>Q3| 04/11/2026</span>
+                <a href="{poisoned_pr}" aria-label="NBG-9M26-Results-Press-Release-E_vF"><svg/></a>
+              </div>
+              <h2>3Q26 Results Press Release</h2>
+            </div>
+          </article>
+          <table>
+            <tr>
+              <td><a href="https://www.nbg.gr/docs/Q326-Results-Announcement.pdf">Bank Results Announcement (PDF)</a></td>
+              <td><a href="https://www.nbg.gr/docs/Q326-Tables.xlsx">Financial Tables (XLS)</a></td>
+              <td><a href="https://www.nbg.gr/docs/Q326-Generic.pdf">PDF</a></td>
+              <td><a href="https://www.nbg.gr/docs/Q326-Remarks.pdf">Prepared remarks by CEO</a></td>
+            </tr>
+          </table>
+        </main>
+        """,
+        src.presentations_url: f"""
+        <main>
+          <article class="report-card">
+            <div class="card-body">
+              <div class="flex">
+                <span>Q3| 04/11/2026</span>
+                <a href="{poisoned_pres}" aria-label="NBG-3Q26-Results-Presentation-vF"><svg/></a>
+              </div>
+              <h2>3Q26 Results Presentation</h2>
+            </div>
+          </article>
+        </main>
+        """,
+        src.transcripts_url: f"""
+        <main>
+          <article class="report-card">
+            <div class="card-body">
+              <div class="flex">
+                <span>Q3| 04/11/2026</span>
+                <a href="{poisoned_mp3}" aria-label="nbg261104"><svg/></a>
+              </div>
+              <h2>3Q26 Conference Call</h2>
+            </div>
+          </article>
+        </main>
+        """,
+        src.archive_url: """
+        <main>
+          <nav-cards>
+            <a href="https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/financial-statements">Financial Statements</a>
+            <a href="https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/financial-tables">Financial Tables</a>
+          </nav-cards>
+        </main>
+        """,
+        "https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/financial-statements": """
+        <main>
+          <article class="report-card">
+            <div class="card-body">
+              <div class="flex">
+                <span>Q3| 30/09/2026</span>
+                <a href="https://www.nbg.gr/-/jssmedia/Files/Financial-Statements-30-09-2026-EN.pdf" aria-label="Financial-Statements-30-09-2026-EN"><svg/></a>
+              </div>
+              <h2>Interim Financial Statements 30/09/2026</h2>
+            </div>
+          </article>
+        </main>
+        """,
+        "https://www.nbg.gr/en/group/investor-relations/financial-statements-annual-interim/financial-tables": """
+        <main>
+          <article class="report-card">
+            <div class="card-body">
+              <div class="flex">
+                <span>Q3| 04/11/2026</span>
+                <a href="https://www.nbg.gr/-/jssmedia/Files/NBG-Quarterly-PL-and-BS-data-3Q26.xlsx" aria-label="NBG-Quarterly-PL-and-BS-data-3Q26"><svg/></a>
+              </div>
+              <h2>Financial Tables 3Q26</h2>
+            </div>
+          </article>
+        </main>
+        """,
+        src.calendar_url: "<main><p>Calendar</p></main>",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = pages.get(str(request.url))
+        if body is None:
+            return httpx.Response(404, text="not found")
+        return httpx.Response(200, text=body, headers={"content-type": "text/html; charset=utf-8"})
+
+    transport = Transport(
+        {"www.nbg.gr"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda host, port, type=None: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0,
+    )
+    found, _ = await harvest_ir_assets(cat, src, transport, runner=None, today=date(2026, 11, 30))
+    by_url = {a["url"]: a for a in found}
+
+    # Previously poisoned URLs self-heal via deterministic pass.
+    assert by_url[poisoned_pr]["category"] == "results_release"
+    assert by_url[poisoned_pr]["period"] == "2026Q3"
+    assert by_url[poisoned_pres]["category"] == "presentation"
+    assert by_url[poisoned_pres]["period"] == "2026Q3"
+    assert by_url[poisoned_mp3]["category"] == "audio_replay"
+    assert by_url[poisoned_mp3]["published_date"] == "2026-11-04"
+
+    # Sibling table-row isolation: Results Announcement != databook, generic "PDF" != prepared_remarks.
+    assert (
+        by_url["https://www.nbg.gr/docs/Q326-Results-Announcement.pdf"]["category"]
+        == "results_release"
+    )
+    assert by_url["https://www.nbg.gr/docs/Q326-Tables.xlsx"]["category"] == "databook"
+    assert by_url["https://www.nbg.gr/docs/Q326-Remarks.pdf"]["category"] == "prepared_remarks"
+    assert "https://www.nbg.gr/docs/Q326-Generic.pdf" not in by_url
+
+    # 1-hop IR sub-hub discovery from archive_url harvests financial-statements and financial-tables.
+    fs_url = "https://www.nbg.gr/-/jssmedia/Files/Financial-Statements-30-09-2026-EN.pdf"
+    tbl_url = "https://www.nbg.gr/-/jssmedia/Files/NBG-Quarterly-PL-and-BS-data-3Q26.xlsx"
+    assert by_url[fs_url]["category"] == "financial_statements"
+    assert by_url[fs_url]["published_date"] == "2026-09-30"
+    assert by_url[tbl_url]["category"] == "databook"
+    assert by_url[tbl_url]["period"] == "2026Q3"
+
+
+@pytest.mark.asyncio
+async def test_llm_empty_chunk_does_not_poison_doc_urls_on_dedicated_hub(tmp_path: Path) -> None:
+    """When LLM returns [] for a results_url chunk containing PDFs, nav links are seen but PDFs are not poisoned."""
+    db_path = tmp_path / "earnings.db"
+    initialize(db_path)
+    cat = Catalogue(db_path)
+    src = Source(
+        key="poison-guard",
+        issuer="Poison Guard",
+        ticker="PGD",
+        name="Poison Guard",
+        calendar_url="https://ir.example.com/calendar",
+        results_url="https://ir.example.com/results",
+        fetch=FetchStrategy.PLAIN,
+        period_scheme=PeriodScheme.CALENDAR_Q,
+        fy_end_month=12,
+    )
+    cat.put_source(src)
+
+    opaque_pdf = "https://ir.example.com/files/doc-999123.pdf"
+    nav_link = "https://ir.example.com/about-us"
+    html_body = f"""
+    <main>
+      <a href="{nav_link}">About Us</a>
+      <a href="{opaque_pdf}">Download Q3 Document</a>
+    </main>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == src.results_url:
+            return httpx.Response(200, text=html_body, headers={"content-type": "text/html"})
+        return httpx.Response(200, text="<main/>", headers={"content-type": "text/html"})
+
+    transport = Transport(
+        {"ir.example.com"},
+        mock=httpx.MockTransport(handler),
+        resolver=lambda host, port, type=None: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0,
+    )
+    empty_runner = _StubRunner({"items": []})
+    await harvest_ir_assets(cat, src, transport, runner=empty_runner, today=date(2026, 11, 30))
+
+    seen = set(cat.state("fetch_state", src.key).get("ir_seen_urls") or [])
+    assert nav_link in seen
+    assert opaque_pdf not in seen
