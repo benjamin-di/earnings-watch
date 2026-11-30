@@ -428,10 +428,24 @@ async def sync_esef_json_for_company(
                     fact_count=len(compact_facts),
                 )
 
+            doc_row = store.conn.execute(
+                """
+                SELECT document_id
+                FROM documents
+                WHERE source_key = ?
+                  AND (external_id = ? OR (form_family = 'annual_report' AND period_end = ?))
+                ORDER BY CASE WHEN external_id = ? THEN 0 ELSE 1 END,
+                         CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+                LIMIT 1
+                """,
+                (company.source_key, fxo_id, period_end, fxo_id),
+            ).fetchone()
+            matched_doc_id = str(doc_row["document_id"]) if doc_row is not None else ""
             obs = parse_esef_xbrl_json(
                 compact_facts,
                 source_key=company.source_key,
                 fxo_id=fxo_id,
+                document_id=matched_doc_id,
                 filed_date=filed,
                 fy_end_month=company.fy_end_month,
                 period_scheme=company.period_scheme,

@@ -1195,6 +1195,10 @@ def extract_sec_observations(
                                     duration = "3M"
                             if duration is None:
                                 continue
+                            # Guard: trailing-12-month (12M) disclosures on 10-Q/10-Q/A are TTM,
+                            # never annual FY results, and must not fabricate FY or Q4 periods.
+                            if duration == "12M" and form not in _ANNUAL_FORMS:
+                                continue
                             form_family = (
                                 "annual_report" if duration == "12M" else "quarterly_report"
                             )

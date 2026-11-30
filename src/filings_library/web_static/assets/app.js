@@ -943,8 +943,12 @@ function renderCompanyFinancialsPane() {
                           ? " ~"
                           : "";
                     const title = `${cell.source_method || "xbrl"} · ${cell.basis || "reported"} · ${cell.verification_status || "verified"}`;
+                    const jumpLoc =
+                      cell.locator && !String(cell.locator).startsWith("esef:")
+                        ? String(cell.locator)
+                        : "";
                     return cell.document_id
-                      ? `<td><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}">${esc(txt + badge)} ↗</button></td>`
+                      ? `<td><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}>${esc(txt + badge)} ↗</button></td>`
                       : `<td title="${esc(title)}">${esc(txt + badge)}</td>`;
                   })
                   .join("")}
@@ -1639,7 +1643,9 @@ function renderCompaniesView() {
     }
   });
   main.querySelectorAll("[data-jump-doc]").forEach((btn) => {
-    btn.addEventListener("click", () => openDocument(btn.dataset.jumpDoc));
+    btn.addEventListener("click", () =>
+      openDocument(btn.dataset.jumpDoc, { locator: btn.dataset.jumpLocator || "" })
+    );
   });
 }
 
@@ -2573,7 +2579,9 @@ function renderReaderView() {
     renderReaderView();
   });
   main.querySelectorAll("[data-jump-doc]").forEach((btn) => {
-    btn.addEventListener("click", () => openDocument(btn.dataset.jumpDoc));
+    btn.addEventListener("click", () =>
+      openDocument(btn.dataset.jumpDoc, { locator: btn.dataset.jumpLocator || "" })
+    );
   });
 }
 
@@ -2765,7 +2773,9 @@ function renderXbrlView(xbrlCompanies) {
     }
   });
   main.querySelectorAll("[data-jump-doc]").forEach((btn) => {
-    btn.addEventListener("click", () => openDocument(btn.dataset.jumpDoc));
+    btn.addEventListener("click", () =>
+      openDocument(btn.dataset.jumpDoc, { locator: btn.dataset.jumpLocator || "" })
+    );
   });
 }
 

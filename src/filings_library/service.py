@@ -529,27 +529,39 @@ class FilingsService:
             stored_obs = self._store.list_financial_observations(resolved)
 
             sec_obs: list[dict[str, Any]] = []
+            accn_rows = self._store.conn.execute(
+                """
+                SELECT document_id, external_id, form_family, period_end
+                FROM documents
+                WHERE source_key = ?
+                  AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
+                ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+                """,
+                (resolved,),
+            ).fetchall()
+            doc_id_by_accn: dict[str, str] = {}
+            esef_doc_by_ext: dict[str, str] = {}
+            annual_doc_by_period_end: dict[str, str] = {}
+            annual_doc_by_year: dict[int, str] = {}
+            for r in accn_rows:
+                ext = str(r["external_id"] or "")
+                did = str(r["document_id"])
+                doc_id_by_accn.setdefault(ext, did)
+                if ":" in ext:
+                    doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
+                if ext:
+                    esef_doc_by_ext.setdefault(ext, did)
+                if str(r["form_family"] or "") == "annual_report":
+                    pe = str(r["period_end"] or "").strip()[:10]
+                    if pe:
+                        annual_doc_by_period_end.setdefault(pe, did)
+                        if pe[:4].isdigit():
+                            annual_doc_by_year.setdefault(int(pe[:4]), did)
+
             if meta is not None and self._cas.has(str(meta["facts_sha256"])):
                 facts_json = json.loads(
                     self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8")
                 )
-                accn_rows = self._store.conn.execute(
-                    """
-                    SELECT document_id, external_id
-                    FROM documents
-                    WHERE source_key = ?
-                      AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
-                    ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
-                    """,
-                    (resolved,),
-                ).fetchall()
-                doc_id_by_accn: dict[str, str] = {}
-                for r in accn_rows:
-                    ext = str(r["external_id"] or "")
-                    did = str(r["document_id"])
-                    doc_id_by_accn.setdefault(ext, did)
-                    if ":" in ext:
-                        doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
                 sec_obs = extract_sec_observations(
                     facts_json,
                     source_key=resolved,
@@ -558,7 +570,27 @@ class FilingsService:
                     doc_id_by_accn=doc_id_by_accn,
                 )
 
-            all_obs = [*stored_obs, *sec_obs]
+            # When SEC companyfacts are freshly extracted from CAS, prefer them over previously
+            # persisted `sec_xbrl` rows so legacy unlinked or TTM-polluted rows cannot shadow them.
+            filtered_stored: list[dict[str, Any]] = []
+            for obs in stored_obs:
+                if sec_obs and obs.get("source_method") == "sec_xbrl":
+                    continue
+                if not str(obs.get("document_id") or "").strip() and obs.get("source_method") == "esef_json":
+                    loc = str(obs.get("locator") or "")
+                    fxo = loc.removeprefix("esef:") if loc.startswith("esef:") else ""
+                    pe = str(obs.get("period_end") or "").strip()[:10]
+                    fy = int(obs.get("fiscal_year") or 0)
+                    matched_doc = (
+                        esef_doc_by_ext.get(fxo)
+                        or annual_doc_by_period_end.get(pe)
+                        or annual_doc_by_year.get(fy)
+                    )
+                    if matched_doc:
+                        obs = {**obs, "document_id": matched_doc}
+                filtered_stored.append(obs)
+
+            all_obs = [*filtered_stored, *sec_obs]
             if not all_obs:
                 return {
                     "source_key": resolved,

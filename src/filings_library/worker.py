@@ -1269,11 +1269,29 @@ async def sync_once(
                         )
                         from filings_library.xbrl import extract_sec_observations
 
+                        accn_rows = store.conn.execute(
+                            """
+                            SELECT document_id, external_id
+                            FROM documents
+                            WHERE source_key = ?
+                              AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
+                            ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+                            """,
+                            (company.source_key,),
+                        ).fetchall()
+                        doc_id_by_accn: dict[str, str] = {}
+                        for ar in accn_rows:
+                            ext = str(ar["external_id"] or "")
+                            did = str(ar["document_id"])
+                            doc_id_by_accn.setdefault(ext, did)
+                            if ":" in ext:
+                                doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
                         sec_obs = extract_sec_observations(
                             facts_json,
                             source_key=company.source_key,
                             fy_end_month=company.fy_end_month,
                             period_scheme=company.period_scheme,
+                            doc_id_by_accn=doc_id_by_accn,
                         )
                         store.upsert_financial_observations(sec_obs)
                         result.facts_updated += 1
