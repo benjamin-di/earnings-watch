@@ -263,7 +263,9 @@ def build_xbrl_statements(
                     ),
                     default="",
                 )
-                max_any_filed = max((str(cell.get("filed") or "") for cell in p_map.values()), default="")
+                max_any_filed = max(
+                    (str(cell.get("filed") or "") for cell in p_map.values()), default=""
+                )
                 return (
                     len(p_map),
                     max_base_filed,

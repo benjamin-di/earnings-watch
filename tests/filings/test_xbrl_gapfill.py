@@ -339,7 +339,7 @@ async def test_worker_backfills_missing_sec_20f_guards_rule_309_and_caches(
                             "name": "Nu Test",
                             "sec_cik": 1691493,
                         }
-                    ]
+                    ],
                 },
             )
         if "submissions/CIK0001691493.json" in url:
@@ -351,13 +351,9 @@ async def test_worker_backfills_missing_sec_20f_guards_rule_309_and_caches(
                 200, json={"directory": {"item": [{"name": "nuform20f_2025_htm.xml"}]}}
             )
         if url.endswith("/000129281426003000/index.json"):
-            return httpx.Response(
-                200, json={"directory": {"item": [{"name": "rule309_htm.xml"}]}}
-            )
+            return httpx.Response(200, json={"directory": {"item": [{"name": "rule309_htm.xml"}]}})
         if url.endswith("/000129281426004000/index.json"):
-            return httpx.Response(
-                200, json={"directory": {"item": [{"name": "cover_htm.xml"}]}}
-            )
+            return httpx.Response(200, json={"directory": {"item": [{"name": "cover_htm.xml"}]}})
         if url.endswith("/nuform20f_2025_htm.xml"):
             xml_fetches.append("20f")
             return httpx.Response(200, content=xml_2025)

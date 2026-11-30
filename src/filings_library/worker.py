@@ -110,6 +110,7 @@ def _list_sec_periodic_accessions(
         )
     return out
 
+
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAX_DOWNLOAD_REDIRECTS = 5
