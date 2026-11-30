@@ -904,3 +904,43 @@ async def test_service_capital_returns_enforces_scope(tmp_path: Path) -> None:
         assert empty_summary == {}
     finally:
         store.close()
+
+
+def test_daily_cancellation_notice_after_6k_cover_is_excluded() -> None:
+    """Daily LSE cancellation notices after 6-K cover boilerplate must not emit buyback events."""
+    cover = "UNITED STATES SECURITIES AND EXCHANGE COMMISSION\n" + ("Form 6-K boilerplate.\n" * 40)
+    body = (
+        'Alpha Bank PLC (the "Company") announces that it has purchased for cancellation '
+        "the following number of its ordinary shares of 25 pence each on the London Stock "
+        "Exchange as part of its buy-back programme announced on 29 July 2026:\n\n"
+        "| Date of purchase: | 2 November 2026 |\n"
+        "| Highest price paid per share: | 4.25 |\n"
+    )
+    doc = {
+        "document_id": "doc-daily-cancel",
+        "source_key": "alpha-bank",
+        "form_family": "current_report",
+        "title": "6-K",
+        "filing_date": "2026-11-02",
+        "source_url": "https://sec.example.com/alpha-6k-daily",
+        "source_sha256": "deadbeef",
+    }
+    assert extract_buyback_events(doc, cover + "\n\n" + body) == []
+
+
+def test_dividend_rejects_far_future_clause_and_unscored_amounts() -> None:
+    """Debt/M&A clauses >400d out or amounts far from 'per share'/'dividend' must not match."""
+    markdown = (
+        "Under the transaction agreement, the $8.7 fee is payable on December 31, 2026. "
+        "Certain restrictions on dividends apply prior to closing."
+    )
+    doc = {
+        "document_id": "doc-deal-clause",
+        "source_key": "beta-tech",
+        "form_family": "current_report",
+        "title": "8-K · Item 1.01",
+        "filing_date": "2025-04-14",
+        "source_url": "https://sec.example.com/beta-8k",
+        "source_sha256": "cafebabe",
+    }
+    assert extract_dividend_declarations(doc, markdown, is_us_issuer=True) == []

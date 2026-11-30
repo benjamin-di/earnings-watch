@@ -267,6 +267,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Extract and report counts without writing to SQLite",
     )
+    p_capret.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Clear existing capital-returns rows (for --source-key or all) before re-extracting",
+    )
     p_capret.add_argument("--json", action="store_true", dest="as_json")
 
     # backup
@@ -492,6 +497,21 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
             """,
             params,
         ).fetchall()
+
+        if getattr(args, "rebuild", False) and not args.dry_run:
+            with store.conn:
+                if args.source_key:
+                    store.conn.execute(
+                        "DELETE FROM dividend_declarations WHERE source_key = ?",
+                        (str(args.source_key),),
+                    )
+                    store.conn.execute(
+                        "DELETE FROM buyback_events WHERE source_key = ?",
+                        (str(args.source_key),),
+                    )
+                else:
+                    store.conn.execute("DELETE FROM dividend_declarations")
+                    store.conn.execute("DELETE FROM buyback_events")
 
         company_cache: dict[str, Any] = {}
         docs_scanned = 0

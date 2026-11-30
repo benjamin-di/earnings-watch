@@ -21,12 +21,15 @@ _DIVIDEND_GATE_RE = re.compile(
 )
 
 _DAILY_BUYBACK_EXCLUDE_RE = re.compile(
-    r"\b(?:"
-    r"transactions?\s+in\s+own\s+shares|"
-    r"purchase\s+of\s+own\s+(?:shares|securities)|"
-    r"own\s+share\s+purchase|"
-    r"daily\s+share\s+buy-?back"
-    r")\b",
+    r"(?:"
+    r"\btransactions?\s+in\s+own\s+shares\b|"
+    r"\bpurchase\s+of\s+own\s+(?:shares|securities)\b|"
+    r"\bown\s+share\s+purchase\b|"
+    r"\bdaily\s+share\s+buy-?back\b|"
+    r"\bpurchased\s+for\s+cancellation\s+the\s+following\s+number\s+of\b|"
+    r"\bhighest\s+price\s+paid\s+per\s+share\b|"
+    r"\bvolume\s+weighted\s+average\s+price\s+paid\s+per\s+share\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -330,6 +333,10 @@ def _extract_per_share_amount(text: str) -> tuple[float | None, str]:
             score += 3
         if "dividend" in ctx or "distribution" in ctx:
             score += 2
+        if score < 2:
+            continue
+        if pence_val is None and val >= 100 and score < 3:
+            continue
         candidates.append((score, val, cur))
     if not candidates:
         return None, ""
@@ -454,6 +461,17 @@ def extract_dividend_declarations(
         declaration_date = _parse_first_date(cleaned, _DECL_DATE_PATTERNS) or filing_date
         dedupe_date = ex_date or record_date or pay_date
         assert dedupe_date is not None
+
+        # Reject implausibly far-future dates (> 400 days after filing_date),
+        # which typically come from debt maturity or M&A closing clauses.
+        if filing_date:
+            try:
+                f_dt = date.fromisoformat(filing_date)
+                check_dt = date.fromisoformat(pay_date or dedupe_date)
+                if (check_dt - f_dt).days > 400:
+                    continue
+            except ValueError:
+                pass
 
         row = {
             "id": _dividend_row_id(source_key, kind, dedupe_date),
@@ -626,7 +644,7 @@ def extract_buyback_events(
         return []
 
     title = str(doc.get("title") or "").strip()
-    opening = markdown[:600]
+    opening = markdown[:4000]
     if _DAILY_BUYBACK_EXCLUDE_RE.search(title) or _DAILY_BUYBACK_EXCLUDE_RE.search(opening):
         return []
 
@@ -661,13 +679,21 @@ def extract_buyback_events(
         return []
 
     combined_text = _clean_text(" ".join(matched_paras))
-    if not combined_text:
+    if not combined_text or _DAILY_BUYBACK_EXCLUDE_RE.search(combined_text):
         return []
 
     event_kind = _classify_buyback_event_kind(combined_text, title)
     authorized_amount, currency = _extract_buyback_amount(combined_text)
     max_shares = _extract_max_shares(combined_text)
     window_start, window_end, window_note = _extract_buyback_window(combined_text)
+
+    if (
+        authorized_amount is None
+        and max_shares is None
+        and window_end is None
+        and event_kind not in {"completed", "cancelled"}
+    ):
+        return []
 
     announced_date = filing_date or window_start or window_end
     dedupe_date = window_end or announced_date or filing_date or window_start or "undated"
