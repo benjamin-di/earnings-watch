@@ -1300,6 +1300,23 @@ async def sync_once(
                 except Exception as exc:
                     result.errors.append(f"{company.source_key}/companyfacts: {exc}")
 
+            # Sync SEC As-Reported linkbase statement trees for newest unparsed 10-K/10-Q/20-F docs.
+            if cfg.sec_user_agent:
+                try:
+                    from filings_library.sec_statements import sync_sec_statement_trees_for_company
+
+                    await sync_sec_statement_trees_for_company(
+                        company,
+                        store,
+                        cas,
+                        user_agent=cfg.sec_user_agent,
+                        transport=download_transport,
+                        resolver=url_resolver,
+                        max_filings=6,
+                    )
+                except Exception as exc:
+                    result.errors.append(f"{company.source_key}/sec_statements: {exc}")
+
         # Fetch ESEF OIM xBRL-JSON numeric facts for EU/UK LEI issuers (rate-limited, cached per fxo_id).
         if esef is not None and company.lei:
             try:

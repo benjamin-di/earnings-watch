@@ -1,0 +1,654 @@
+"""Multi-period As-Reported financial statement stitcher and calculation tie-out engine.
+
+Pure domain logic (zero network or DB I/O). Consumes cached `statement_tree.json` artifacts
+from `sec_statements.py`, aligns rows across filings, evaluates `_cal.xml` parent-child rollup
+tie-out equations, handles YTD vs. standalone quarterly Cash Flow, and computes `% of Revenue`
+and `YoY %` display metadata.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from filings_library.financials import sanitize_filed_date
+from filings_library.periods import iso_date_to_fiscal_period
+
+StatementKind = Literal["pnl", "bs", "cf"]
+Periodicity = Literal["annual", "quarterly"]
+CashFlowMode = Literal["ytd", "standalone"]
+
+_ANNUAL_FORMS = frozenset({"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"})
+_QUARTERLY_FORMS = frozenset({"10-Q", "10-Q/A"})
+
+_CURRENCY_SYMBOL = {
+    "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
+    "HKD": "HK$",
+    "JPY": "¥",
+    "AUD": "A$",
+    "CHF": "CHF ",
+    "KRW": "₩",
+    "CNY": "¥",
+    "RMB": "RMB ",
+}
+
+_PERIOD_ORDER_RE = re.compile(r"^(?:FY(\d{4})|(\d{4})-(Q[1-4]|H[12]))")
+
+
+def _norm_label(label: str) -> str:
+    return re.sub(r"\s+", " ", (label or "").strip().lower())
+
+
+def _period_sort_key(pkey: str) -> tuple[int, int]:
+    m = _PERIOD_ORDER_RE.match(pkey)
+    if not m:
+        return (0, 0)
+    if m.group(1):
+        return (int(m.group(1)), 5)
+    yr = int(m.group(2))
+    sub = m.group(3)
+    ord_map = {"Q1": 1, "Q2": 2, "H1": 2, "Q3": 3, "Q4": 4, "H2": 4}
+    return (yr, ord_map.get(sub, 0))
+
+
+def _prior_year_period(pkey: str) -> str | None:
+    if pkey.startswith("FY") and pkey[2:].isdigit():
+        return f"FY{int(pkey[2:]) - 1}"
+    m = re.match(r"^(\d{4})-(Q[1-4]|H[12])(.*)$", pkey)
+    if m:
+        return f"{int(m.group(1)) - 1}-{m.group(2)}{m.group(3)}"
+    return None
+
+
+def _parse_canonical_fy_fp(canonical: str) -> tuple[int, str] | None:
+    m = re.match(r"^(\d{4})(FY|Q[1-4]|H[12])$", canonical)
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2)
+
+
+def _format_scale_label(unit: str, max_abs_val: float) -> str:
+    sym = _CURRENCY_SYMBOL.get(unit.upper(), f"{unit} " if unit else "")
+    if max_abs_val >= 1_000_000:
+        return f"{sym.strip()} in millions" if sym.strip() else "In millions"
+    if max_abs_val >= 1_000:
+        return f"{sym.strip()} in thousands" if sym.strip() else "In thousands"
+    return f"In {unit}" if unit else ""
+
+
+def _value_period_label(
+    *,
+    statement: StatementKind,
+    periodicity: Periodicity,
+    cf_mode: CashFlowMode,
+    form_type: str,
+    end: str,
+    duration: str,
+    fy_end_month: int,
+    period_scheme: str,
+) -> tuple[str, str] | None:
+    """Return `(period_key, effective_duration)` if value belongs in this view, else `None`."""
+    if not end or len(end) < 10:
+        return None
+
+    is_annual_form = form_type in _ANNUAL_FORMS
+    is_quarterly_form = form_type in _QUARTERLY_FORMS
+
+    if periodicity == "annual":
+        if statement in ("pnl", "cf"):
+            if duration != "12M" or not is_annual_form:
+                return None
+            canonical = iso_date_to_fiscal_period(
+                end,
+                form_family="annual_report",
+                fy_end_month=fy_end_month,
+                period_scheme=period_scheme,
+            )
+            parsed = _parse_canonical_fy_fp(canonical or "")
+            if parsed is None:
+                return None
+            return f"FY{parsed[0]}", "12M"
+        # Balance sheet annual: instant from annual report (or FY end)
+        if duration != "instant" or not is_annual_form:
+            return None
+        canonical = iso_date_to_fiscal_period(
+            end,
+            form_family="annual_report",
+            fy_end_month=fy_end_month,
+            period_scheme=period_scheme,
+        )
+        parsed = _parse_canonical_fy_fp(canonical or "")
+        if parsed is None:
+            return None
+        return f"FY{parsed[0]}", "instant"
+
+    # Quarterly view
+    if statement == "bs":
+        if duration != "instant":
+            return None
+        ff = "annual_report" if is_annual_form else "quarterly_report"
+        canonical = iso_date_to_fiscal_period(
+            end,
+            form_family=ff,
+            fy_end_month=fy_end_month,
+            period_scheme=period_scheme,
+        )
+        parsed = _parse_canonical_fy_fp(canonical or "")
+        if parsed is None:
+            return None
+        fy, fp = parsed
+        if fp == "FY":
+            fp = "Q4"
+        return f"{fy}-{fp}", "instant"
+
+    if statement == "pnl":
+        if duration != "3M":
+            return None
+        canonical = iso_date_to_fiscal_period(
+            end,
+            form_family="quarterly_report",
+            fy_end_month=fy_end_month,
+            period_scheme=period_scheme,
+        )
+        parsed = _parse_canonical_fy_fp(canonical or "")
+        if parsed is None:
+            return None
+        fy, fp = parsed
+        if fp == "FY":
+            return None
+        return f"{fy}-{fp}", "3M"
+
+    # Cash Flow quarterly
+    if not is_quarterly_form:
+        return None
+    canonical = iso_date_to_fiscal_period(
+        end,
+        form_family="quarterly_report",
+        fy_end_month=fy_end_month,
+        period_scheme=period_scheme,
+    )
+    parsed = _parse_canonical_fy_fp(canonical or "")
+    if parsed is None:
+        return None
+    fy, fp = parsed
+    if fp == "FY":
+        return None
+
+    if cf_mode == "ytd":
+        if fp == "Q1" and duration == "3M":
+            return f"{fy}-Q1 (3M)", "3M"
+        if fp == "Q2" and duration == "6M":
+            return f"{fy}-Q2 (6M YTD)", "6M"
+        if fp == "Q3" and duration == "9M":
+            return f"{fy}-Q3 (9M YTD)", "9M"
+        return None
+
+    # Standalone CF mode: handled separately in stitcher using raw 3M/6M/9M slots
+    if duration in ("3M", "6M", "9M"):
+        return f"{fy}-{fp}", duration
+    return None
+
+
+def _is_revenue_row(row: Mapping[str, Any]) -> bool:
+    if row.get("is_abstract") or row.get("is_per_share") or row.get("is_shares"):
+        return False
+    concept = str(row.get("concept") or "").lower()
+    label = _norm_label(str(row.get("label") or ""))
+    if "revenue" in concept or "salesrevenue" in concept:
+        return True
+    return label in (
+        "net sales",
+        "total net sales",
+        "revenue",
+        "revenues",
+        "total revenue",
+        "total revenues",
+        "net revenue",
+        "net revenues",
+    )
+
+
+def stitch_as_reported_statement(
+    trees: Sequence[Mapping[str, Any]],
+    *,
+    statement: StatementKind,
+    periodicity: Periodicity = "annual",
+    cf_mode: CashFlowMode = "ytd",
+    fy_end_month: int = 12,
+    period_scheme: str = "calendar-q",
+    max_periods: int = 8,
+) -> dict[str, Any]:
+    """Stitch multiple filing `statement_tree.json` dicts into one multi-period statement table."""
+    # Filter trees that contain the requested statement and sort newest first
+    matching_trees = [
+        t
+        for t in trees
+        if isinstance(t.get("statements"), Mapping) and statement in t["statements"]
+    ]
+    available_statements = sorted(
+        {
+            k
+            for t in trees
+            if isinstance(t.get("statements"), Mapping)
+            for k in t["statements"]
+            if k in ("pnl", "bs", "cf")
+        }
+    )
+    if not matching_trees:
+        return {
+            "statement": statement,
+            "title": "",
+            "periodicity": periodicity,
+            "cf_mode": cf_mode,
+            "has_as_reported": bool(available_statements),
+            "available_statements": available_statements,
+            "unit": "",
+            "scale_label": "",
+            "periods": [],
+            "period_meta": {},
+            "rows": [],
+            "checks": [],
+        }
+
+    def _tree_sort_key(t: Mapping[str, Any]) -> tuple[str, str, int]:
+        pe = sanitize_filed_date(str(t.get("period_end") or ""))
+        fd = sanitize_filed_date(str(t.get("filing_date") or ""))
+        # Prefer annual anchor when periodicity == annual, else newest period_end
+        is_ann = 1 if str(t.get("form_type") or "") in _ANNUAL_FORMS else 0
+        return (pe, fd, is_ann if periodicity == "annual" else 0)
+
+    ordered_trees = sorted(matching_trees, key=_tree_sort_key, reverse=True)
+    # Anchor row hierarchy on newest matching form family when available
+    anchor_tree = ordered_trees[0]
+    if periodicity == "annual":
+        for t in ordered_trees:
+            if str(t.get("form_type") or "") in _ANNUAL_FORMS:
+                anchor_tree = t
+                break
+    else:
+        for t in ordered_trees:
+            if str(t.get("form_type") or "") in _QUARTERLY_FORMS:
+                anchor_tree = t
+                break
+
+    anchor_stmt = anchor_tree["statements"][statement]
+    title = str(anchor_stmt.get("title") or "")
+    dominant_unit = str(anchor_stmt.get("unit") or "")
+
+    # Build canonical row slots anchored on `anchor_stmt["rows"]`
+    rows_out: list[dict[str, Any]] = []
+    idx_by_concept: dict[str, int] = {}
+    idx_by_label_parent: dict[tuple[str, str], int] = {}
+
+    for r in anchor_stmt.get("rows") or ():
+        concept = str(r.get("concept") or "")
+        label = str(r.get("label") or concept)
+        parent = str(r.get("parent_concept") or "")
+        row_obj = {
+            "concept": concept,
+            "label": label,
+            "depth": int(r.get("depth") or 0),
+            "is_abstract": bool(r.get("is_abstract")),
+            "is_total": bool(r.get("is_total")),
+            "is_per_share": False,
+            "is_shares": False,
+            "parent_concept": parent,
+            "values": {},
+        }
+        row_idx = len(rows_out)
+        rows_out.append(row_obj)
+        if concept and concept not in idx_by_concept:
+            idx_by_concept[concept] = row_idx
+        lp = (_norm_label(label), parent)
+        if lp not in idx_by_label_parent:
+            idx_by_label_parent[lp] = row_idx
+
+    # Collect observations per (row_idx, period_key) preferring latest filing_date
+    # For quarterly CF standalone mode, also accumulate raw (fy, fp, dur) per row_idx
+    cell_rank: dict[tuple[int, str], tuple[str, str]] = {}
+    cf_ytd_slots: dict[tuple[int, int, str, str], tuple[tuple[str, str], dict[str, Any]]] = {}
+    period_meta_map: dict[str, dict[str, Any]] = {}
+    calcs_by_period: dict[str, list[dict[str, Any]]] = {}
+    calcs_rank_by_period: dict[str, str] = {}
+
+    for tree in ordered_trees:
+        stmt_block = tree["statements"][statement]
+        form_type = str(tree.get("form_type") or "")
+        filing_date = sanitize_filed_date(str(tree.get("filing_date") or ""))
+        doc_id = str(tree.get("document_id") or "")
+        tree_calcs = stmt_block.get("calculations") or []
+
+        for r in stmt_block.get("rows") or ():
+            if r.get("is_abstract"):
+                continue
+            concept = str(r.get("concept") or "")
+            label = str(r.get("label") or concept)
+            parent = str(r.get("parent_concept") or "")
+            vals = r.get("values") or ()
+            if not vals:
+                continue
+
+            matched_idx: int | None = idx_by_concept.get(concept)
+            if matched_idx is None:
+                matched_idx = idx_by_label_parent.get((_norm_label(label), parent))
+
+            matched_entries: list[tuple[str, str, dict[str, Any]]] = []
+            for v in vals:
+                val_num = v.get("val")
+                if not isinstance(val_num, (int, float)) or not math.isfinite(val_num):
+                    continue
+                end = str(v.get("end") or "").strip()[:10]
+                dur = str(v.get("duration") or "")
+                mapped = _value_period_label(
+                    statement=statement,
+                    periodicity=periodicity,
+                    cf_mode=cf_mode,
+                    form_type=form_type,
+                    end=end,
+                    duration=dur,
+                    fy_end_month=fy_end_month,
+                    period_scheme=period_scheme,
+                )
+                if mapped is None:
+                    continue
+                pkey, eff_dur = mapped
+                matched_entries.append((pkey, eff_dur, v))
+
+            if not matched_entries:
+                continue
+
+            if matched_idx is None:
+                # Append retired historical row cleanly
+                row_obj = {
+                    "concept": concept,
+                    "label": label,
+                    "depth": int(r.get("depth") or 1),
+                    "is_abstract": False,
+                    "is_total": bool(r.get("is_total")),
+                    "is_per_share": False,
+                    "is_shares": False,
+                    "parent_concept": parent,
+                    "values": {},
+                }
+                matched_idx = len(rows_out)
+                rows_out.append(row_obj)
+                if concept:
+                    idx_by_concept[concept] = matched_idx
+                idx_by_label_parent[(_norm_label(label), parent)] = matched_idx
+
+            for pkey, eff_dur, v in matched_entries:
+                unit = str(v.get("unit") or dominant_unit)
+                end = str(v.get("end") or "").strip()[:10]
+                rank = (filing_date, end)
+
+                if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
+                    # Store raw (fy, fp, eff_dur) for standalone derivation
+                    m_q = re.match(r"^(\d{4})-(Q[1-4])$", pkey)
+                    if m_q:
+                        fy_i = int(m_q.group(1))
+                        fp_s = m_q.group(2)
+                        slot_k = (matched_idx, fy_i, fp_s, eff_dur)
+                        prev_slot = cf_ytd_slots.get(slot_k)
+                        if prev_slot is None or rank > prev_slot[0]:
+                            cf_ytd_slots[slot_k] = (
+                                rank,
+                                {
+                                    "val": float(v["val"]),
+                                    "unit": unit,
+                                    "document_id": doc_id or None,
+                                    "end": end,
+                                    "duration": eff_dur,
+                                    "form_type": form_type,
+                                    "filing_date": filing_date,
+                                },
+                            )
+                    continue
+
+                prev_rank = cell_rank.get((matched_idx, pkey))
+                if prev_rank is None or rank > prev_rank:
+                    cell_rank[(matched_idx, pkey)] = rank
+                    rows_out[matched_idx]["values"][pkey] = {
+                        "val": float(v["val"]),
+                        "unit": unit,
+                        "document_id": doc_id or None,
+                        "end": end,
+                        "duration": eff_dur,
+                        "derived": False,
+                        "pct_of_rev": None,
+                        "yoy_pct": None,
+                        "tie_out": None,
+                    }
+                    prev_pm = period_meta_map.get(pkey)
+                    if prev_pm is None or filing_date > str(prev_pm.get("_filed") or ""):
+                        period_meta_map[pkey] = {
+                            "label": pkey,
+                            "period_end": end,
+                            "duration": eff_dur,
+                            "form_type": form_type,
+                            "document_id": doc_id or None,
+                            "tie_out": None,
+                            "_filed": filing_date,
+                        }
+                    if tree_calcs and filing_date >= calcs_rank_by_period.get(pkey, ""):
+                        calcs_rank_by_period[pkey] = filing_date
+                        calcs_by_period[pkey] = list(tree_calcs)
+
+    # Derive standalone Q1/Q2/Q3 Cash Flow when cf_mode == "standalone"
+    if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
+        row_years = {(r_i, fy_i) for (r_i, fy_i, _fp, _dur) in cf_ytd_slots}
+        for r_i, fy_i in sorted(row_years):
+            q1 = cf_ytd_slots.get((r_i, fy_i, "Q1", "3M"))
+            q2_3m = cf_ytd_slots.get((r_i, fy_i, "Q2", "3M"))
+            q2_6m = cf_ytd_slots.get((r_i, fy_i, "Q2", "6M"))
+            q3_3m = cf_ytd_slots.get((r_i, fy_i, "Q3", "3M"))
+            q3_9m = cf_ytd_slots.get((r_i, fy_i, "Q3", "9M"))
+
+            def _emit_cf(pkey: str, cell: dict[str, Any], derived: bool) -> None:
+                rows_out[r_i]["values"][pkey] = {
+                    "val": round(float(cell["val"]), 6),
+                    "unit": cell["unit"],
+                    "document_id": cell["document_id"],
+                    "end": cell["end"],
+                    "duration": "3M",
+                    "derived": derived,
+                    "pct_of_rev": None,
+                    "yoy_pct": None,
+                    "tie_out": None,
+                }
+                prev_pm = period_meta_map.get(pkey)
+                if prev_pm is None or cell["filing_date"] > str(prev_pm.get("_filed") or ""):
+                    period_meta_map[pkey] = {
+                        "label": pkey,
+                        "period_end": cell["end"],
+                        "duration": "3M",
+                        "form_type": cell["form_type"],
+                        "document_id": cell["document_id"],
+                        "tie_out": None,
+                        "_filed": cell["filing_date"],
+                    }
+
+            if q1 is not None:
+                _emit_cf(f"{fy_i}-Q1", q1[1], derived=False)
+            if q2_3m is not None:
+                _emit_cf(f"{fy_i}-Q2", q2_3m[1], derived=False)
+            elif q2_6m is not None and q1 is not None and q2_6m[1]["unit"] == q1[1]["unit"]:
+                _emit_cf(
+                    f"{fy_i}-Q2",
+                    {**q2_6m[1], "val": q2_6m[1]["val"] - q1[1]["val"]},
+                    derived=True,
+                )
+            if q3_3m is not None:
+                _emit_cf(f"{fy_i}-Q3", q3_3m[1], derived=False)
+            elif q3_9m is not None and q2_6m is not None and q3_9m[1]["unit"] == q2_6m[1]["unit"]:
+                _emit_cf(
+                    f"{fy_i}-Q3",
+                    {**q3_9m[1], "val": q3_9m[1]["val"] - q2_6m[1]["val"]},
+                    derived=True,
+                )
+
+    # Select top max_periods newest first
+    all_periods = sorted(period_meta_map.keys(), key=_period_sort_key, reverse=True)
+    selected_periods = all_periods[: max(1, int(max_periods))]
+
+    # Filter row values to selected periods, infer per-share/shares flags, and drop empty non-abstract rows
+    cleaned_rows: list[dict[str, Any]] = []
+    max_abs_monetary = 0.0
+    for row in rows_out:
+        if row["is_abstract"]:
+            cleaned_rows.append({k: v for k, v in row.items() if k != "parent_concept"})
+            continue
+        vals = {p: row["values"][p] for p in selected_periods if p in row["values"]}
+        if not vals:
+            continue
+        units_seen = {str(c.get("unit") or "") for c in vals.values()}
+        is_per_share = any("/shares" in u.lower() for u in units_seen)
+        is_shares = (not is_per_share) and all(u.lower() == "shares" for u in units_seen if u)
+        if not is_per_share and not is_shares:
+            for c in vals.values():
+                max_abs_monetary = max(max_abs_monetary, abs(float(c["val"])))
+        cleaned_rows.append(
+            {
+                "concept": row["concept"],
+                "label": row["label"],
+                "depth": row["depth"],
+                "is_abstract": False,
+                "is_total": row["is_total"],
+                "is_per_share": is_per_share,
+                "is_shares": is_shares,
+                "values": vals,
+            }
+        )
+
+    # Prune trailing abstract headers that have no non-abstract rows beneath them
+    pruned_rows: list[dict[str, Any]] = []
+    for idx, row in enumerate(cleaned_rows):
+        if not row["is_abstract"]:
+            pruned_rows.append(row)
+            continue
+        has_data_below = False
+        for nxt in cleaned_rows[idx + 1 :]:
+            if nxt["is_abstract"] and nxt["depth"] <= row["depth"]:
+                break
+            if not nxt["is_abstract"]:
+                has_data_below = True
+                break
+        if has_data_below:
+            pruned_rows.append(row)
+
+    # Compute YoY % and P&L % of Revenue
+    rev_by_period: dict[str, float] = {}
+    if statement == "pnl":
+        for row in pruned_rows:
+            if _is_revenue_row(row):
+                for p, c in row["values"].items():
+                    if abs(float(c["val"])) > 0:
+                        rev_by_period[p] = float(c["val"])
+                break
+
+    for row in pruned_rows:
+        if row["is_abstract"]:
+            continue
+        vals = row["values"]
+        for p in selected_periods:
+            cell = vals.get(p)
+            if cell is None:
+                continue
+            if statement == "pnl" and not row["is_per_share"] and not row["is_shares"]:
+                rev = rev_by_period.get(p)
+                if rev and abs(rev) > 0:
+                    cell["pct_of_rev"] = round((float(cell["val"]) / rev) * 100.0, 1)
+            prior_p = _prior_year_period(p)
+            if prior_p and prior_p in vals:
+                prev_v = float(vals[prior_p]["val"])
+                if abs(prev_v) > 0:
+                    cell["yoy_pct"] = round(
+                        ((float(cell["val"]) - prev_v) / abs(prev_v)) * 100.0, 1
+                    )
+
+    # Evaluate _cal.xml calculation tie-out checks per period
+    row_by_concept = {
+        str(r["concept"]): r for r in pruned_rows if not r["is_abstract"] and r.get("concept")
+    }
+    anchor_calcs = anchor_stmt.get("calculations") or []
+    checks: list[dict[str, Any]] = []
+
+    for p in selected_periods:
+        period_calcs = calcs_by_period.get(p) or anchor_calcs
+        p_statuses: list[str] = []
+        for calc in period_calcs:
+            parent_c = str(calc.get("parent") or "")
+            parent_row = row_by_concept.get(parent_c)
+            if parent_row is None or p not in parent_row["values"]:
+                continue
+            actual = float(parent_row["values"][p]["val"])
+            children = calc.get("children") or ()
+            if not children:
+                continue
+            expected = 0.0
+            matched_children = 0
+            for ch in children:
+                ch_c = str(ch.get("concept") or "")
+                w = float(ch.get("weight") or 1.0)
+                ch_row = row_by_concept.get(ch_c)
+                if ch_row is not None and p in ch_row["values"]:
+                    expected += w * float(ch_row["values"][p]["val"])
+                    matched_children += 1
+            if matched_children == 0:
+                continue
+            # Only enforce when all declared children are present or >= 2 children matched
+            if matched_children < len(children) and matched_children < 2:
+                continue
+            tol = max(1_000_000.0, abs(actual) * 0.005)
+            diff = round(actual - expected, 2)
+            status = "pass" if abs(diff) <= tol else "warn"
+            parent_row["values"][p]["tie_out"] = status
+            p_statuses.append(status)
+            checks.append(
+                {
+                    "period": p,
+                    "parent_concept": parent_c,
+                    "parent_label": str(parent_row.get("label") or parent_c),
+                    "status": status,
+                    "expected": round(expected, 2),
+                    "actual": round(actual, 2),
+                    "diff": diff,
+                }
+            )
+        if p in period_meta_map:
+            if "warn" in p_statuses:
+                period_meta_map[p]["tie_out"] = "warn"
+            elif "pass" in p_statuses:
+                period_meta_map[p]["tie_out"] = "pass"
+
+    final_period_meta = {
+        p: {k: v for k, v in period_meta_map[p].items() if not k.startswith("_")}
+        for p in selected_periods
+        if p in period_meta_map
+    }
+
+    return {
+        "statement": statement,
+        "title": title,
+        "periodicity": periodicity,
+        "cf_mode": cf_mode,
+        "has_as_reported": bool(selected_periods and pruned_rows),
+        "available_statements": available_statements,
+        "unit": dominant_unit,
+        "scale_label": _format_scale_label(dominant_unit, max_abs_monetary),
+        "periods": selected_periods,
+        "period_meta": final_period_meta,
+        "rows": pruned_rows,
+        "checks": checks,
+    }
+
+
+__all__ = [
+    "CashFlowMode",
+    "Periodicity",
+    "StatementKind",
+    "stitch_as_reported_statement",
+]

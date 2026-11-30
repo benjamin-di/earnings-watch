@@ -664,6 +664,84 @@ class FilingsService:
         )
         return filename, xlsx_bytes
 
+    async def as_reported_statements(
+        self,
+        person: str,
+        source_key: str,
+        *,
+        statement: Literal["pnl", "bs", "cf"] = "pnl",
+        periodicity: Literal["annual", "quarterly"] = "annual",
+        cf_mode: Literal["ytd", "standalone"] = "ytd",
+        max_periods: int = 8,
+    ) -> dict[str, Any]:
+        """Return multi-period As-Reported SEC financial statements with `_cal.xml` tie-outs."""
+        from filings_library.statement_stitcher import stitch_as_reported_statement
+
+        allowed = await self._allowed_keys(person)
+        bounded_periods = max(1, min(int(max_periods), 16))
+
+        def _query() -> dict[str, Any]:
+            resolved = self._resolve_identifier_sync(allowed, source_key)
+            if resolved is None:
+                raise DocumentNotFoundError(f"Company not found: {source_key}")
+            company = self._store.get_company(resolved)
+            meta_rows = self._store.list_filing_statement_trees(resolved, limit=40)
+            trees: list[dict[str, Any]] = []
+            for mr in meta_rows:
+                sha = str(mr.get("tree_sha256") or "")
+                if sha and self._cas.has(sha):
+                    try:
+                        trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
+                    except Exception:
+                        continue
+            stitched = stitch_as_reported_statement(
+                trees,
+                statement=statement,
+                periodicity=periodicity,
+                cf_mode=cf_mode,
+                fy_end_month=company.fy_end_month if company else 12,
+                period_scheme=company.period_scheme if company else "calendar-q",
+                max_periods=bounded_periods,
+            )
+            return {
+                "source_key": resolved,
+                "ticker": company.ticker if company else "",
+                "name": company.name if company else resolved,
+                **stitched,
+            }
+
+        return await self._run_db(_query)
+
+    async def export_as_reported_xlsx(
+        self,
+        person: str,
+        source_key: str,
+        *,
+        periodicity: Literal["annual", "quarterly"] = "annual",
+        cf_mode: Literal["ytd", "standalone"] = "ytd",
+    ) -> tuple[str, bytes]:
+        """Build a multi-tab As-Reported `.xlsx` workbook (`Income Statement`, `Balance Sheet`, `Cash Flow`, `Tie-Out Checks`)."""
+        from filings_library.xlsx_export import build_as_reported_xlsx
+
+        by_stmt: dict[str, dict[str, Any]] = {}
+        ticker = source_key
+        name = source_key
+        for sk in ("pnl", "bs", "cf"):
+            payload = await self.as_reported_statements(
+                person,
+                source_key,
+                statement=sk,  # type: ignore[arg-type]
+                periodicity=periodicity,
+                cf_mode=cf_mode,
+                max_periods=10,
+            )
+            by_stmt[sk] = payload
+            ticker = str(payload.get("ticker") or payload.get("source_key") or ticker)
+            name = str(payload.get("name") or name)
+        safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in ticker)
+        filename = f"{safe_slug}_as_reported_{periodicity}.xlsx"
+        return filename, build_as_reported_xlsx(name, ticker, by_stmt)
+
     async def facts(
         self,
         person: str,

@@ -637,3 +637,70 @@ def test_company_filings_pane_surfaces_load_error_with_retry_instead_of_empty_st
         assert.ok(okHtml.includes("Group Financial Results"));
         """
     )
+
+
+def test_render_as_reported_table_hierarchy_tieout_and_modes() -> None:
+    _run_node(
+        """
+        const payload = {
+          statement: "pnl",
+          periodicity: "annual",
+          unit: "USD",
+          scale_label: "$ in millions",
+          periods: ["FY2025", "FY2024"],
+          period_meta: {
+            FY2025: { period_end: "2025-12-31", tie_out: "pass" },
+            FY2024: { period_end: "2024-12-31", tie_out: "warn" },
+          },
+          rows: [
+            { concept: "us-gaap:OpExAbstract", label: "Operating Expenses <Test>", depth: 0, is_abstract: true, is_total: false, values: {} },
+            {
+              concept: "ext:FulfillmentExpense",
+              label: "Fulfillment",
+              depth: 2,
+              is_abstract: false,
+              is_total: false,
+              is_per_share: false,
+              is_shares: false,
+              values: {
+                FY2025: { val: 100000000000, unit: "USD", document_id: "doc-fy25", end: "2025-12-31", duration: "12M", derived: false, pct_of_rev: 14.3, yoy_pct: 8.5, tie_out: null },
+                FY2024: { val: -5000000000, unit: "USD", document_id: "doc-fy24", end: "2024-12-31", duration: "12M", derived: true, pct_of_rev: -0.8, yoy_pct: -2.1, tie_out: null },
+              },
+            },
+            {
+              concept: "us-gaap:OperatingIncomeLoss",
+              label: "Operating income",
+              depth: 0,
+              is_abstract: false,
+              is_total: true,
+              is_per_share: false,
+              is_shares: false,
+              values: {
+                FY2025: { val: 80000000000, unit: "USD", document_id: "doc-fy25", end: "2025-12-31", duration: "12M", derived: false, pct_of_rev: 11.4, yoy_pct: 17.6, tie_out: "pass" },
+              },
+            },
+          ],
+          checks: [{ period: "FY2024", parent_label: "Operating income", status: "warn", diff: 5000000 }],
+        };
+
+        const valHtml = app.renderAsReportedTableHtml(payload, { metricMode: "values" });
+        assert.ok(valHtml.includes('class="fin-row-abstract"'));
+        assert.ok(valHtml.includes("Operating Expenses &lt;Test&gt;"));
+        assert.ok(valHtml.includes('padding-left:44px')); // 12 + 2*16
+        assert.ok(valHtml.includes('class="fin-row-total"'));
+        assert.ok(valHtml.includes('class="fin-tieout-pass"'));
+        assert.ok(valHtml.includes('class="fin-tieout-warn"'));
+        assert.ok(valHtml.includes('data-jump-doc="doc-fy25"'));
+        assert.ok(valHtml.includes("100,000 ↗"));
+        assert.ok(valHtml.includes("(5,000) ~ ↗"));
+
+        const pctHtml = app.renderAsReportedTableHtml(payload, { metricMode: "pct_rev" });
+        assert.ok(pctHtml.includes("14.3% ↗"));
+
+        const yoyHtml = app.renderAsReportedTableHtml(payload, { metricMode: "yoy" });
+        assert.ok(yoyHtml.includes("+8.5% ↗"));
+        assert.ok(yoyHtml.includes("fin-num-pos"));
+        assert.ok(yoyHtml.includes("-2.1% ↗"));
+        assert.ok(yoyHtml.includes("fin-num-neg"));
+        """
+    )

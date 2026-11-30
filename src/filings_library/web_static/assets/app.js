@@ -115,6 +115,13 @@ const state = {
   companyFactsSourceKey: null,
   companyFactsPeriodicity: "annual",
   companyFactsLoading: false,
+  companyFinSubtab: "pnl", // "pnl" | "bs" | "cf" | "standardized"
+  companyAsReported: null,
+  companyAsReportedSourceKey: null,
+  companyAsReportedLoading: false,
+  companyAsReportedPeriodicity: "annual",
+  companyAsReportedCfMode: "ytd",
+  companyAsReportedMetricMode: "values",
   hitIndex: -1,
   // Command palette state
   cmdOpen: false,
@@ -126,6 +133,7 @@ const state = {
   companySeq: 0,
   latestSeq: 0,
   factsSeq: 0,
+  asReportedSeq: 0,
   openDocSeq: 0,
   articleSeq: 0,
 };
@@ -691,10 +699,14 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   state.companyCalendar = calData;
   state.companyMarket = mktData;
   state.companyCapitalReturns = capData;
+  state.companyFinSubtab = "pnl";
+  state.companyAsReported = null;
+  state.companyAsReportedSourceKey = null;
+  state.companyAsReportedMetricMode = "values";
   if (state.companyTab === "news") {
     loadCompanyNews(sourceKey);
   } else if (state.companyTab === "financials") {
-    loadCompanyFactsForTab(sourceKey);
+    loadCompanyFinancialsForTab(sourceKey);
   } else {
     renderCompaniesView();
   }
@@ -858,9 +870,199 @@ const STATEMENT_SECTION_LABELS = {
   kpi: "KPIs",
 };
 
+function formatAccountingNumber(val, { scaleLabel = "", isPerShare = false, isShares = false, unit = "" } = {}) {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  const num = Number(val);
+  if (isPerShare) {
+    const abs = Math.abs(num).toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    const prefix = unit.toUpperCase().startsWith("USD") ? "$" : unit.toUpperCase().startsWith("EUR") ? "€" : unit.toUpperCase().startsWith("GBP") ? "£" : "";
+    return num < 0 ? `(${prefix}${abs})` : `${prefix}${abs}`;
+  }
+  const lowerScale = String(scaleLabel || "").toLowerCase();
+  const divisor = isShares
+    ? Math.abs(num) >= 1e6
+      ? 1e6
+      : 1
+    : lowerScale.includes("million")
+      ? 1e6
+      : lowerScale.includes("thousand")
+        ? 1e3
+        : 1;
+  const scaled = num / divisor;
+  const absFormatted = Math.abs(scaled).toLocaleString(undefined, {
+    maximumFractionDigits: Math.abs(scaled) < 10 ? 1 : 0,
+  });
+  return scaled < 0 ? `(${absFormatted})` : absFormatted;
+}
+
+export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) {
+  const periods = Array.isArray(data?.periods) ? data.periods : [];
+  const periodMeta = data?.period_meta || {};
+  const rows = Array.isArray(data?.rows) ? data.rows : [];
+  const checks = Array.isArray(data?.checks) ? data.checks : [];
+  const scaleLabel = String(data?.scale_label || "");
+
+  if (!periods.length || !rows.length) {
+    return `<div class="empty-state">No as-reported ${esc(data?.periodicity || "annual")} data for this statement yet.</div>`;
+  }
+
+  const warnByPeriod = {};
+  for (const chk of checks) {
+    if (chk.status && chk.status !== "pass") {
+      warnByPeriod[chk.period] = warnByPeriod[chk.period] || [];
+      warnByPeriod[chk.period].push(`${chk.parent_label}: diff ${chk.diff}`);
+    }
+  }
+
+  const headerCells = periods
+    .map((p) => {
+      const meta = periodMeta[p] || {};
+      const pe = meta.period_end || "";
+      const tie = meta.tie_out;
+      const warnList = warnByPeriod[p] || [];
+      const badge =
+        tie === "pass"
+          ? `<span class="fin-tieout-pass" title="All calculation subtotals reconcile">✓</span>`
+          : tie === "warn"
+            ? `<span class="fin-tieout-warn" title="${esc(warnList.join("; ") || "Subtotal check warning")}">⚠</span>`
+            : "";
+      return `<th>${esc(p)} ${badge}${pe ? `<div class="xbrl-sub">${esc(pe)}</div>` : ""}</th>`;
+    })
+    .join("");
+
+  const bodyRows = rows
+    .map((r) => {
+      const depth = Math.max(0, Math.min(Number(r.depth || 0), 5));
+      const padLeft = 12 + depth * 16;
+      if (r.is_abstract) {
+        return `<tr class="fin-row-abstract"><td colspan="${periods.length + 1}" style="padding-left:${padLeft}px">${esc(r.label)}</td></tr>`;
+      }
+      const rowCls = r.is_total ? "fin-row-total" : "";
+      const cellsHtml = periods
+        .map((p) => {
+          const cell = r.values?.[p];
+          if (!cell) return `<td class="fin-num">—</td>`;
+          let txt = "—";
+          let numCls = "fin-num";
+          if (metricMode === "pct_rev") {
+            txt = cell.pct_of_rev != null ? `${Number(cell.pct_of_rev).toFixed(1)}%` : "—";
+          } else if (metricMode === "yoy") {
+            if (cell.yoy_pct != null) {
+              const v = Number(cell.yoy_pct);
+              txt = `${v > 0 ? "+" : ""}${v.toFixed(1)}%`;
+              numCls += v > 0 ? " fin-num-pos" : v < 0 ? " fin-num-neg" : "";
+            }
+          } else {
+            txt = formatAccountingNumber(cell.val, {
+              scaleLabel,
+              isPerShare: Boolean(r.is_per_share),
+              isShares: Boolean(r.is_shares),
+              unit: cell.unit || data?.unit || "",
+            });
+            if (cell.derived) txt += " ~";
+          }
+          const tieMark =
+            cell.tie_out === "warn"
+              ? ` <span class="fin-tieout-warn" title="Calculation subtotal mismatch">⚠</span>`
+              : "";
+          const title = `${r.concept || ""} · ${cell.duration || ""} · ${cell.end || ""}`;
+          return cell.document_id
+            ? `<td class="${numCls}"><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}">${esc(txt)} ↗</button>${tieMark}</td>`
+            : `<td class="${numCls}" title="${esc(title)}">${esc(txt)}${tieMark}</td>`;
+        })
+        .join("");
+
+      return `<tr class="${rowCls}"><td style="padding-left:${padLeft}px"><span class="fin-label">${esc(r.label)}</span></td>${cellsHtml}</tr>`;
+    })
+    .join("");
+
+  return `
+    <div class="table-card">
+      <div class="table-scroll">
+        <table class="fin-table fin-as-reported" id="company-xbrl-table">
+          <thead><tr><th>Line Item</th>${headerCells}</tr></thead>
+          <tbody>${bodyRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
 function renderCompanyFinancialsPane() {
+  const subtab = state.companyFinSubtab || "pnl";
+  const ar =
+    state.companyAsReportedSourceKey === state.selectedCompany ? state.companyAsReported : null;
+  const availStmts = Array.isArray(ar?.available_statements) ? ar.available_statements : [];
+  const hasAsReported = Boolean(ar?.has_as_reported || availStmts.length);
+
+  const subtabsHtml = hasAsReported
+    ? `
+      <div class="fin-subtabs" role="tablist" aria-label="Financial statement">
+        <button type="button" class="pill ${subtab === "pnl" ? "active" : ""}" data-fin-subtab="pnl">Income Statement</button>
+        <button type="button" class="pill ${subtab === "bs" ? "active" : ""}" data-fin-subtab="bs">Balance Sheet</button>
+        <button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>
+        <button type="button" class="pill ${subtab === "standardized" ? "active" : ""}" data-fin-subtab="standardized">Standardized</button>
+      </div>
+    `
+    : "";
+
+  if (subtab !== "standardized") {
+    if (state.companyAsReportedLoading) {
+      return `${subtabsHtml}<div class="empty-state">Loading financial statements…</div>`;
+    }
+    if (ar && ar.has_as_reported) {
+      const periodicity = state.companyAsReportedPeriodicity || "annual";
+      const cfMode = state.companyAsReportedCfMode || "ytd";
+      const metricMode =
+        subtab !== "pnl" && state.companyAsReportedMetricMode === "pct_rev"
+          ? "values"
+          : state.companyAsReportedMetricMode || "values";
+      const xlsxUrl = `/api/companies/${encodeURIComponent(state.selectedCompany)}/as-reported.xlsx?periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
+      const cfToggleHtml =
+        subtab === "cf" && periodicity === "quarterly"
+          ? `
+            <div class="seg-group" role="group" aria-label="Cash flow mode">
+              <button type="button" class="btn btn-xs${cfMode === "ytd" ? " btn-primary" : ""}" data-cf-mode="ytd">YTD (As Filed)</button>
+              <button type="button" class="btn btn-xs${cfMode === "standalone" ? " btn-primary" : ""}" data-cf-mode="standalone">Standalone Q</button>
+            </div>
+          `
+          : "";
+      const metricToggleHtml = `
+        <div class="seg-group" role="group" aria-label="Display mode">
+          <button type="button" class="btn btn-xs${metricMode === "values" ? " btn-primary" : ""}" data-metric-mode="values">Values</button>
+          ${subtab === "pnl" ? `<button type="button" class="btn btn-xs${metricMode === "pct_rev" ? " btn-primary" : ""}" data-metric-mode="pct_rev">% Rev</button>` : ""}
+          <button type="button" class="btn btn-xs${metricMode === "yoy" ? " btn-primary" : ""}" data-metric-mode="yoy">YoY %</button>
+        </div>
+      `;
+      const subtitleParts = [ar.title || "As-Reported Statement"];
+      if (ar.scale_label) subtitleParts.push(ar.scale_label);
+      subtitleParts.push("Click any figure to open its source filing");
+      return `
+        ${subtabsHtml}
+        <div class="xbrl-inline-bar">
+          <div class="doc-sub">${esc(subtitleParts.join(" · "))}</div>
+          <div class="toolbar-actions">
+            <div class="seg-group" role="group" aria-label="Statement periodicity">
+              <button type="button" class="btn btn-xs${periodicity === "annual" ? " btn-primary" : ""}" data-ar-periodicity="annual">Annual</button>
+              <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-ar-periodicity="quarterly">Quarterly</button>
+            </div>
+            ${cfToggleHtml}
+            ${metricToggleHtml}
+            <a class="btn btn-xs" href="${esc(xlsxUrl)}" download>Download .xlsx</a>
+            <button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
+            <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
+          </div>
+        </div>
+        ${renderAsReportedTableHtml(ar, { metricMode })}
+      `;
+    }
+  }
+
   if (state.companyFactsLoading) {
-    return `<div class="empty-state">Loading financial statements…</div>`;
+    return `${subtabsHtml}<div class="empty-state">Loading financial statements…</div>`;
   }
   const periodicity = normalizeFactsPeriodicity(state.companyFactsPeriodicity);
   const f =
@@ -876,7 +1078,7 @@ function renderCompanyFinancialsPane() {
     </div>
   `;
   if (!f || !f.has_facts) {
-    return `<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
+    return `${subtabsHtml}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const periods = f.periods || [];
   const periodMeta = f.period_meta || {};
@@ -895,6 +1097,7 @@ function renderCompanyFinancialsPane() {
     ? `<div class="doc-sub" style="color:var(--warn, #d97706);margin-bottom:8px;">Check warning: ${esc(warnChecks.map((c) => c.message).join(" · "))}</div>`
     : "";
   return `
+    ${subtabsHtml}
     <div class="xbrl-inline-bar">
       <div class="doc-sub">${periodLabel} ${tmpl} financials · Click any figure to open its source filing</div>
       <div class="toolbar-actions">
@@ -1547,9 +1750,10 @@ function renderCompaniesView() {
     } else if (
       state.selectedCompany &&
       state.companyTab === "financials" &&
+      state.companyAsReportedSourceKey !== state.selectedCompany &&
       state.companyFactsSourceKey !== state.selectedCompany
     ) {
-      loadCompanyFactsForTab(state.selectedCompany);
+      loadCompanyFinancialsForTab(state.selectedCompany);
     } else {
       renderCompaniesView();
     }
@@ -1616,6 +1820,47 @@ function renderCompaniesView() {
     renderCompaniesView();
   });
 
+  main.querySelectorAll("[data-fin-subtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.finSubtab || "pnl";
+      if (next === state.companyFinSubtab) return;
+      state.companyFinSubtab = next;
+      if (next !== "pnl" && state.companyAsReportedMetricMode === "pct_rev") {
+        state.companyAsReportedMetricMode = "values";
+      }
+      if (state.selectedCompany) {
+        loadCompanyFinancialsForTab(state.selectedCompany);
+      }
+    });
+  });
+  main.querySelectorAll("[data-ar-periodicity]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.arPeriodicity === "quarterly" ? "quarterly" : "annual";
+      if (next === state.companyAsReportedPeriodicity) return;
+      state.companyAsReportedPeriodicity = next;
+      if (state.selectedCompany) {
+        loadCompanyFinancialsForTab(state.selectedCompany);
+      }
+    });
+  });
+  main.querySelectorAll("[data-cf-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.cfMode === "standalone" ? "standalone" : "ytd";
+      if (next === state.companyAsReportedCfMode) return;
+      state.companyAsReportedCfMode = next;
+      if (state.selectedCompany) {
+        loadCompanyFinancialsForTab(state.selectedCompany);
+      }
+    });
+  });
+  main.querySelectorAll("[data-metric-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.metricMode || "values";
+      if (next === state.companyAsReportedMetricMode) return;
+      state.companyAsReportedMetricMode = next;
+      renderCompaniesView();
+    });
+  });
   main.querySelectorAll("[data-facts-periodicity]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = normalizeFactsPeriodicity(btn.dataset.factsPeriodicity);
@@ -2077,6 +2322,45 @@ async function loadCompanyNews(sourceKey) {
     state.companyNews = { unavailable: true };
   }
   renderCompaniesView();
+}
+
+async function loadCompanyFinancialsForTab(sourceKey) {
+  const subtab = state.companyFinSubtab || "pnl";
+  if (subtab === "standardized") {
+    await loadCompanyFactsForTab(sourceKey);
+    return;
+  }
+  const reqId = ++state.asReportedSeq;
+  state.companyAsReportedLoading = true;
+  renderCompaniesView();
+  try {
+    const periodicity = state.companyAsReportedPeriodicity || "annual";
+    const cfMode = state.companyAsReportedCfMode || "ytd";
+    const url = `/api/companies/${encodeURIComponent(sourceKey)}/as-reported?statement=${encodeURIComponent(subtab)}&periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
+    const data = await apiGet(url);
+    if (reqId !== state.asReportedSeq) return;
+    state.companyAsReported = data;
+    state.companyAsReportedSourceKey = sourceKey;
+    const avail = Array.isArray(data?.available_statements) ? data.available_statements : [];
+    if (!data?.has_as_reported && !avail.length) {
+      state.companyFinSubtab = "standardized";
+      state.companyAsReportedLoading = false;
+      await loadCompanyFactsForTab(sourceKey);
+      return;
+    }
+  } catch {
+    if (reqId !== state.asReportedSeq) return;
+    state.companyAsReported = null;
+    state.companyFinSubtab = "standardized";
+    state.companyAsReportedLoading = false;
+    await loadCompanyFactsForTab(sourceKey);
+    return;
+  } finally {
+    if (reqId === state.asReportedSeq) {
+      state.companyAsReportedLoading = false;
+      renderCompaniesView();
+    }
+  }
 }
 
 async function loadCompanyFactsForTab(sourceKey) {

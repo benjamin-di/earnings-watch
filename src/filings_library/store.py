@@ -265,6 +265,21 @@ CREATE TABLE IF NOT EXISTS esef_json_cache (
     fetched_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS filing_statement_trees (
+    document_id TEXT PRIMARY KEY REFERENCES documents(document_id) ON DELETE CASCADE,
+    source_key TEXT NOT NULL REFERENCES companies(source_key) ON DELETE CASCADE,
+    accession TEXT NOT NULL,
+    form_type TEXT NOT NULL DEFAULT '',
+    filing_date TEXT NOT NULL DEFAULT '',
+    period_end TEXT NOT NULL DEFAULT '',
+    tree_sha256 TEXT NOT NULL,
+    statement_kinds_json TEXT NOT NULL DEFAULT '[]',
+    fetched_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stmt_trees_company_period
+    ON filing_statement_trees(source_key, period_end DESC, filing_date DESC);
+
 CREATE TABLE IF NOT EXISTS dividend_declarations (
     id TEXT PRIMARY KEY,
     source_key TEXT NOT NULL,
@@ -2002,6 +2017,82 @@ class FilingsStore:
             return None
         out = dict(row)
         out["mapping"] = json.loads(str(out.get("mapping_json") or "{}"))
+        return out
+
+    def upsert_filing_statement_tree(
+        self,
+        *,
+        document_id: str,
+        source_key: str,
+        accession: str,
+        form_type: str,
+        filing_date: str,
+        period_end: str,
+        tree_sha256: str,
+        statement_kinds: Sequence[str],
+    ) -> None:
+        now = utc_now_iso()
+        with self._tx():
+            self._conn.execute(
+                """
+                INSERT INTO filing_statement_trees (
+                    document_id, source_key, accession, form_type, filing_date,
+                    period_end, tree_sha256, statement_kinds_json, fetched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(document_id) DO UPDATE SET
+                    accession = excluded.accession,
+                    form_type = excluded.form_type,
+                    filing_date = excluded.filing_date,
+                    period_end = excluded.period_end,
+                    tree_sha256 = excluded.tree_sha256,
+                    statement_kinds_json = excluded.statement_kinds_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    document_id,
+                    source_key,
+                    accession,
+                    form_type,
+                    filing_date,
+                    period_end,
+                    tree_sha256,
+                    json.dumps(list(statement_kinds)),
+                    now,
+                ),
+            )
+
+    def get_filing_statement_tree(self, document_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM filing_statement_trees WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["statement_kinds"] = json.loads(str(out.get("statement_kinds_json") or "[]"))
+        return out
+
+    def list_filing_statement_trees(
+        self,
+        source_key: str,
+        *,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM filing_statement_trees
+            WHERE source_key = ?
+            ORDER BY period_end DESC, filing_date DESC
+            LIMIT ?
+            """,
+            (source_key, max(1, int(limit))),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["statement_kinds"] = json.loads(str(item.get("statement_kinds_json") or "[]"))
+            out.append(item)
         return out
 
     def upsert_esef_json_cache(

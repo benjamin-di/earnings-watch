@@ -30,6 +30,7 @@ class ArtifactKind(StrEnum):
     OCR_PDF = "ocr_pdf"
     MARKDOWN = "markdown"
     FACTS_JSON = "facts_json"
+    STATEMENT_TREE = "statement_tree"
     ASR_JSON = "asr_json"
 
 

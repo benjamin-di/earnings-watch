@@ -274,6 +274,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_capret.add_argument("--json", action="store_true", dest="as_json")
 
+    # backfill-statements
+    p_stmts = sub.add_parser(
+        "backfill-statements",
+        help="Fetch and cache SEC XBRL linkbase As-Reported statement trees for ingested 10-K/10-Q/20-F filings",
+    )
+    _add_common_data_args(p_stmts)
+    p_stmts.add_argument(
+        "--source-key",
+        default=None,
+        help="Optional source_key to restrict backfill to one company",
+    )
+    p_stmts.add_argument(
+        "--max-filings-per-company",
+        type=int,
+        default=12,
+        help="Maximum SEC filings to parse per company (default: 12)",
+    )
+    p_stmts.add_argument(
+        "--sec-user-agent",
+        default=os.environ.get(
+            "FILINGS_SEC_USER_AGENT", "earnings-watch/1.0 (filings@dickgiesser.net)"
+        ),
+        help="SEC EDGAR User-Agent header",
+    )
+    p_stmts.add_argument("--json", action="store_true", dest="as_json")
+
     # backup
     p_backup = sub.add_parser("backup", help="Create a verified SQLite online backup")
     p_backup.add_argument("out_dir", help="Destination directory for dated online backup")
@@ -567,6 +593,61 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_backfill_statements(args: argparse.Namespace) -> int:
+    from filings_library.sec_statements import sync_sec_statement_trees_for_company
+
+    store, cas = _open_store_and_cas(args.data_dir)
+    try:
+        sk_rows = store.conn.execute(
+            "SELECT source_key FROM companies WHERE sec_cik IS NOT NULL ORDER BY source_key ASC"
+        ).fetchall()
+        sec_companies = []
+        for r in sk_rows:
+            sk = str(r["source_key"])
+            if args.source_key and sk != args.source_key:
+                continue
+            comp = store.get_company(sk)
+            if comp is not None:
+                sec_companies.append(comp)
+
+        async def _run() -> dict[str, Any]:
+            total_written = 0
+            per_company: dict[str, int] = {}
+            errors: list[str] = []
+            for comp in sec_companies:
+                try:
+                    n = await sync_sec_statement_trees_for_company(
+                        comp,
+                        store,
+                        cas,
+                        user_agent=args.sec_user_agent,
+                        max_filings=args.max_filings_per_company,
+                    )
+                    per_company[comp.source_key] = n
+                    total_written += n
+                except Exception as exc:
+                    errors.append(f"{comp.source_key}: {exc}")
+            return {
+                "companies_scanned": len(sec_companies),
+                "trees_written": total_written,
+                "per_company": per_company,
+                "errors": errors,
+            }
+
+        payload = asyncio.run(_run())
+        _print_output(
+            payload,
+            as_json=args.as_json,
+            text_formatter=lambda d: (
+                f"Scanned {d['companies_scanned']} SEC company(ies): "
+                f"trees_written={d['trees_written']}, errors={len(d['errors'])}"
+            ),
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_backup(args: argparse.Namespace) -> int:
     import fcntl
     import hashlib
@@ -709,6 +790,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "export-md": _cmd_export_md,
         "rebuild-fts": _cmd_rebuild_fts,
         "backfill-capital-returns": _cmd_backfill_capital_returns,
+        "backfill-statements": _cmd_backfill_statements,
         "backup": _cmd_backup,
         "serve": _cmd_serve,
         "extractor": _cmd_extractor,

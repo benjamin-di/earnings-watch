@@ -165,3 +165,132 @@ def build_financials_xlsx(
     wb.save(buf)
     wb.close()
     return buf.getvalue()
+
+
+_AS_REPORTED_TAB_NAMES: dict[str, str] = {
+    "pnl": "Income Statement",
+    "bs": "Balance Sheet",
+    "cf": "Cash Flow",
+}
+
+
+def build_as_reported_xlsx(
+    company_name: str,
+    ticker: str,
+    by_statement: Mapping[str, Mapping[str, Any]],
+) -> bytes:
+    """Render a multi-tab Excel workbook (`Income Statement`, `Balance Sheet`, `Cash Flow`, `Tie-Out Checks`)."""
+    wb = openpyxl.Workbook()
+    first_sheet = True
+    all_checks: list[tuple[str, Mapping[str, Any]]] = []
+
+    for stmt_key in ("pnl", "bs", "cf"):
+        payload = by_statement.get(stmt_key)
+        if not payload or not payload.get("rows"):
+            continue
+        tab_name = _AS_REPORTED_TAB_NAMES.get(stmt_key, stmt_key.upper())
+        if first_sheet:
+            ws = wb.active
+            assert ws is not None
+            ws.title = tab_name
+            first_sheet = False
+        else:
+            ws = wb.create_sheet(tab_name)
+
+        periods: list[str] = [str(p) for p in payload.get("periods", [])]
+        period_meta: Mapping[str, Mapping[str, Any]] = payload.get("period_meta") or {}
+        title = str(payload.get("title") or tab_name)
+        scale_label = str(payload.get("scale_label") or "")
+
+        ws.append(
+            [f"{company_name} ({ticker}) — {title}" + (f" ({scale_label})" if scale_label else "")]
+        )
+        ws["A1"].font = Font(size=13, bold=True)
+
+        header_row = ["Line Item", "Concept"]
+        for p in periods:
+            pe = str(period_meta.get(p, {}).get("period_end") or "")
+            header_row.append(f"{p}\n({pe})" if pe else p)
+        ws.append(header_row)
+        for col_idx in range(1, len(header_row) + 1):
+            cell = ws.cell(row=2, column=col_idx)
+            cell.fill = _HEADER_FILL
+            cell.font = _HEADER_FONT
+            cell.alignment = Alignment(
+                horizontal="center" if col_idx > 2 else "left", wrap_text=True
+            )
+
+        for row in payload.get("rows") or ():
+            depth = int(row.get("depth") or 0)
+            indent = "  " * min(depth, 5)
+            label = f"{indent}{row.get('label') or row.get('concept') or ''}"
+            concept = str(row.get("concept") or "")
+            is_abs = bool(row.get("is_abstract"))
+            is_tot = bool(row.get("is_total"))
+            vals: Mapping[str, Mapping[str, Any]] = row.get("values") or {}
+            out_row: list[Any] = [label, "" if is_abs else concept]
+            for p in periods:
+                c = vals.get(p)
+                out_row.append(None if (is_abs or c is None) else c.get("val"))
+            ws.append(out_row)
+            r_idx = ws.max_row
+            if is_abs:
+                for c_i in range(1, len(header_row) + 1):
+                    sc = ws.cell(row=r_idx, column=c_i)
+                    sc.fill = _SECTION_FILL
+                    sc.font = _SECTION_FONT
+            else:
+                for c_i in range(1, len(header_row) + 1):
+                    sc = ws.cell(row=r_idx, column=c_i)
+                    if is_tot:
+                        sc.font = Font(bold=True)
+                    if c_i >= 3 and isinstance(sc.value, (int, float)):
+                        sc.number_format = "#,##0.00" if abs(sc.value) < 1000 else "#,##0"
+
+        ws.column_dimensions["A"].width = 44
+        ws.column_dimensions["B"].width = 34
+        for idx in range(3, len(header_row) + 1):
+            ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = 18
+
+        for chk in payload.get("checks") or ():
+            all_checks.append((tab_name, chk))
+
+    ws_chk = wb.active if first_sheet else wb.create_sheet("Tie-Out Checks")
+    assert ws_chk is not None
+    ws_chk.title = "Tie-Out Checks"
+    chk_headers = [
+        "Statement",
+        "Period",
+        "Subtotal",
+        "Concept",
+        "Status",
+        "Expected",
+        "Actual",
+        "Diff",
+    ]
+    ws_chk.append(chk_headers)
+    for col_idx in range(1, len(chk_headers) + 1):
+        c = ws_chk.cell(row=1, column=col_idx)
+        c.fill = _HEADER_FILL
+        c.font = _HEADER_FONT
+    for stmt_name, chk in all_checks:
+        ws_chk.append(
+            [
+                stmt_name,
+                chk.get("period", ""),
+                chk.get("parent_label", ""),
+                chk.get("parent_concept", ""),
+                chk.get("status", ""),
+                chk.get("expected"),
+                chk.get("actual"),
+                chk.get("diff"),
+            ]
+        )
+        if chk.get("status") != "pass":
+            for c_i in range(1, len(chk_headers) + 1):
+                ws_chk.cell(row=ws_chk.max_row, column=c_i).fill = _WARN_FILL
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
