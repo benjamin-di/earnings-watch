@@ -22,6 +22,7 @@ DEFAULTS: dict[str, Any] = {
     "weekly_brief": False,
     "urgent": False,
     "hour": 8,
+    "dividend_calendar_mode": "ex_and_pay",
     "news_digest": False,
     "news_cadence": "twice_daily",
     "news_weekdays_only": False,
@@ -30,6 +31,7 @@ DEFAULTS: dict[str, Any] = {
     "news_mutes": [],
 }
 
+_DIVIDEND_CALENDAR_MODES = frozenset({"ex_and_pay", "ex_only", "off"})
 _NEWS_CADENCES = frozenset({"twice_daily", "slot_a", "slot_b"})
 _NEWS_SCOPES = frozenset({"both", "holdings", "watchlist"})
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -57,6 +59,8 @@ def _validate_preferences(values: dict[str, Any]) -> dict[str, Any]:
             raise EarningsError("invalid_argument", "invalid notification preferences")
     if type(merged["hour"]) is not int or not 0 <= merged["hour"] <= 23:
         raise EarningsError("invalid_argument", "invalid notification preferences")
+    if merged["dividend_calendar_mode"] not in _DIVIDEND_CALENDAR_MODES:
+        raise EarningsError("invalid_argument", "invalid dividend calendar mode")
     if merged["news_cadence"] not in _NEWS_CADENCES:
         raise EarningsError("invalid_argument", "invalid news digest cadence")
     if merged["news_scope"] not in _NEWS_SCOPES:

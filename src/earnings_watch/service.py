@@ -5,13 +5,15 @@ from __future__ import annotations
 import base64
 import json
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from . import calendar, ics
 from .engine.coverage import confirmation_deadline_days
 from .errors import EarningsError
+from .store.accounts import effective_follows, profile as account_profile
 from .store.database import LibraryReader, PersonalStore, connect, database_id
-from .store.accounts import effective_follows
+from .store.market import read_all_upcoming_dividends
 
 
 _DOC_ROLE_ALIASES: dict[str, str] = {
@@ -28,15 +30,199 @@ class PersonService:
         signing_key: bytes,
         *,
         include_holdings: bool = True,
+        market_db: Path | None = None,
+        filings_db: Path | None = None,
     ):
         self.library, self.person, self.signing_key = library, person, signing_key
         self.include_holdings = include_holdings
+        self.market_db = market_db
+        self.filings_db = filings_db
 
     def _effective_include_holdings(self, include_holdings: bool | None) -> bool:
         return self.include_holdings if include_holdings is None else include_holdings
 
+    def _dividend_calendar_mode(self) -> str:
+        try:
+            prefs = account_profile(self.person.path, self.person.person)["settings"]
+            mode = str(prefs.get("dividend_calendar_mode") or "ex_and_pay")
+            return mode if mode in {"ex_and_pay", "ex_only", "off"} else "ex_and_pay"
+        except Exception:
+            return "ex_and_pay"
+
+    def _read_filings_dividends(self, keys: set[str] | None) -> list[dict[str, Any]]:
+        if self.filings_db is None or not self.filings_db.is_file():
+            return []
+        try:
+            from filings_library.store import FilingsStore
+
+            return FilingsStore.read_dividend_declarations_readonly(
+                self.filings_db,
+                source_keys=sorted(keys) if keys is not None else None,
+            )
+        except Exception:
+            return []
+
+    def _merged_dividend_events(
+        self,
+        base_events: list[dict[str, Any]],
+        *,
+        scope: str,
+        keys: set[str],
+        calendar_mode: str = "ex_and_pay",
+    ) -> list[dict[str, Any]]:
+        """Merge read-time dividend declarations & US market hints without mutating `events`."""
+        if calendar_mode == "off":
+            return [row for row in base_events if row.get("type") != "dividend"]
+
+        sources_by_key = {s.key: s for s in self.library.sources()}
+        allowed_keys = None if scope == "all" else keys
+        decls = self._read_filings_dividends(allowed_keys)
+        mkt_upcoming = read_all_upcoming_dividends(self.market_db) if self.market_db else {}
+
+        projected: list[dict[str, Any]] = []
+        covered_pairs: set[tuple[str, str]] = set()
+        covered_milestones: list[tuple[str, str, date]] = []
+
+        def _format_amt(amount: Any, currency: str) -> str:
+            if amount is None:
+                return ""
+            try:
+                val = float(amount)
+            except (TypeError, ValueError):
+                return ""
+            if val <= 0:
+                return ""
+            amt_str = f"{val:.4f}".rstrip("0").rstrip(".")
+            return f"{currency} {amt_str}".strip() if currency else amt_str
+
+        for decl in decls:
+            sk = str(decl.get("source_key") or "")
+            if not sk or (allowed_keys is not None and sk not in allowed_keys):
+                continue
+            src = sources_by_key.get(sk)
+            ticker = src.ticker if src is not None else sk.upper()
+            kind = str(decl.get("kind") or "regular").strip().lower()
+            ccy = str(decl.get("currency") or "").strip().upper()
+            amt_txt = _format_amt(decl.get("amount"), ccy)
+            kind_prefix = f"{kind.capitalize()} " if kind in {"interim", "final", "special"} else ""
+            ex_basis = str(decl.get("ex_date_basis") or "stated")
+            decl_id = str(decl.get("id") or "")
+            src_url = str(decl.get("source_url") or "")
+            evidence = str(decl.get("evidence") or "")
+
+            milestones: list[tuple[str, str, str, str]] = []
+            ex_d = str(decl.get("ex_date") or "").strip()
+            pay_d = str(decl.get("pay_date") or "").strip()
+            if ex_d and calendar_mode in {"ex_and_pay", "ex_only"}:
+                note = "Derived Ex-Date" if ex_basis == "derived_us_t1" else "Ex-Date"
+                status = "secondary" if ex_basis == "derived_us_t1" else "ir-confirmed"
+                milestones.append(("ex", ex_d, note, status))
+            if pay_d and calendar_mode == "ex_and_pay":
+                milestones.append(("pay", pay_d, "Pay Date", "ir-confirmed"))
+
+            for m_code, m_date, m_label, m_status in milestones:
+                try:
+                    m_dt = date.fromisoformat(m_date)
+                except ValueError:
+                    continue
+                covered_pairs.add((sk, m_date))
+                covered_milestones.append((sk, m_code, m_dt))
+                amt_part = f"{amt_txt} " if amt_txt else ""
+                cal_title = f"{ticker} · {amt_part}{kind_prefix}Dividend ({m_label})"
+                period_slug = f"{m_date[:7]}-{m_code}-dividend"
+                projected.append(
+                    {
+                        "id": f"dividend-decl:{sk}:{decl_id}:{m_code}",
+                        "issuer_key": sk,
+                        "ticker": ticker,
+                        "type": "dividend",
+                        "period": period_slug,
+                        "date": m_date,
+                        "date_precision": "exact",
+                        "time_hint": None,
+                        "release_time": None,
+                        "release_tz": None,
+                        "timing_issue": None,
+                        "status": m_status,
+                        "source_url": src_url,
+                        "evidence": evidence,
+                        "revision": 1,
+                        "calendar_title": cal_title,
+                        "dividend_amount": decl.get("amount"),
+                        "dividend_currency": ccy or None,
+                        "dividend_kind": kind,
+                        "dividend_basis": ex_basis if m_code == "ex" else "stated",
+                    }
+                )
+
+        # Merge US-only yfinance secondary calendar dates when no declaration matches within +-5 days.
+        for sk, hint in mkt_upcoming.items():
+            if allowed_keys is not None and sk not in allowed_keys:
+                continue
+            src = sources_by_key.get(sk)
+            ticker = src.ticker if src is not None else sk.upper()
+            provider = str(hint.get("provider") or "yfinance")
+            hint_pairs: list[tuple[str, str, str]] = []
+            if hint.get("ex_date") and calendar_mode in {"ex_and_pay", "ex_only"}:
+                hint_pairs.append(("ex", str(hint["ex_date"]), "Ex-Date (Secondary)"))
+            if hint.get("pay_date") and calendar_mode == "ex_and_pay":
+                hint_pairs.append(("pay", str(hint["pay_date"]), "Pay Date (Secondary)"))
+            for m_code, m_date, m_label in hint_pairs:
+                try:
+                    m_dt = date.fromisoformat(m_date)
+                except ValueError:
+                    continue
+                if any(
+                    c_sk == sk and c_m == m_code and abs((c_dt - m_dt).days) <= 5
+                    for c_sk, c_m, c_dt in covered_milestones
+                ):
+                    continue
+                if (sk, m_date) in covered_pairs:
+                    continue
+                covered_pairs.add((sk, m_date))
+                projected.append(
+                    {
+                        "id": f"dividend-mkt:{sk}:{m_date}:{m_code}",
+                        "issuer_key": sk,
+                        "ticker": ticker,
+                        "type": "dividend",
+                        "period": f"{m_date[:7]}-{m_code}-dividend",
+                        "date": m_date,
+                        "date_precision": "exact",
+                        "time_hint": None,
+                        "release_time": None,
+                        "release_tz": None,
+                        "timing_issue": None,
+                        "status": "secondary",
+                        "source_url": "",
+                        "evidence": f"Secondary calendar hint from {provider}",
+                        "revision": 1,
+                        "calendar_title": f"{ticker} · Dividend ({m_label})",
+                        "dividend_basis": "secondary",
+                    }
+                )
+
+        merged: list[dict[str, Any]] = []
+        for row in base_events:
+            if row.get("type") == "dividend":
+                if (str(row.get("issuer_key") or ""), str(row.get("date") or "")) in covered_pairs:
+                    continue
+                if (
+                    calendar_mode == "ex_only"
+                    and "-pay-" in f"-{str(row.get('period') or '').lower()}-"
+                ):
+                    continue
+            merged.append(row)
+        merged.extend(projected)
+        merged.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("id") or "")))
+        return merged
+
     def _events(
-        self, scope: str = "following", *, include_holdings: bool | None = None
+        self,
+        scope: str = "following",
+        *,
+        include_holdings: bool | None = None,
+        calendar_mode: str = "ex_and_pay",
     ) -> list[dict[str, Any]]:
         if scope not in {"following", "all"}:
             raise EarningsError("invalid_argument", "scope must be following or all")
@@ -44,7 +230,10 @@ class PersonService:
         if not self._effective_include_holdings(include_holdings):
             follows = [row for row in follows if not row["origin"].startswith("holdings:")]
         keys = {row["source_key"] for row in follows}
-        return [row for row in self.library.events() if scope == "all" or row["issuer_key"] in keys]
+        base = [row for row in self.library.events() if scope == "all" or row["issuer_key"] in keys]
+        return self._merged_dividend_events(
+            base, scope=scope, keys=keys, calendar_mode=calendar_mode
+        )
 
     def upcoming(
         self,
@@ -98,6 +287,8 @@ class PersonService:
             present(e, self.person, self.library, sources_by_key=sources_by_key) for e in selected
         ]
         for row in selected:
+            if row.get("calendar_title"):
+                row["title"] = row["calendar_title"]
             if row.get("type") == "earnings" and row.get("status") == "expected":
                 src = sources_by_key.get(row["issuer_key"])
                 if src is not None:
@@ -131,6 +322,10 @@ class PersonService:
             "documents",
             "why_followed",
             "typical_lead_days",
+            "dividend_amount",
+            "dividend_currency",
+            "dividend_kind",
+            "dividend_basis",
         }
         return {
             "events": [{k: v for k, v in row.items() if k in fields} for row in selected],
@@ -316,7 +511,10 @@ class PersonService:
 
     def calendar_ics(self, *, include_holdings: bool | None = None) -> str:
         return ics.render(
-            self._events(include_holdings=self._effective_include_holdings(include_holdings))
+            self._events(
+                include_holdings=self._effective_include_holdings(include_holdings),
+                calendar_mode=self._dividend_calendar_mode(),
+            )
         )
 
     def status(self) -> dict[str, Any]:

@@ -169,17 +169,22 @@ def test_half_year_scheme_rejects_non_boundary_quarter() -> None:
 @pytest.mark.parametrize(
     ("raw", "event_type", "event_date", "expected"),
     [
-        ("FY 2025 Dividend", EventType.DIVIDEND, date(2026, 5, 18), "2025-dividend"),
-        ("FY2025 dividend", EventType.DIVIDEND, date(2026, 5, 18), "2025-dividend"),
-        ("2025", EventType.DIVIDEND, date(2026, 6, 10), "2025-dividend"),
+        ("FY 2025 Dividend", EventType.DIVIDEND, date(2026, 5, 18), "2026-05-dividend"),
+        ("FY2025 dividend", EventType.DIVIDEND, date(2026, 5, 18), "2026-05-dividend"),
+        ("2025", EventType.DIVIDEND, date(2026, 6, 10), "2026-06-dividend"),
         (
             "FY2026 Interim Dividend",
             EventType.DIVIDEND,
             date(2026, 11, 23),
-            "2026-interim-dividend",
+            "2026-11-interim-dividend",
         ),
-        ("Interim Dividend 2026", EventType.DIVIDEND, date(2026, 11, 23), "2026-interim-dividend"),
-        ("Special dividend", EventType.DIVIDEND, date(2026, 12, 1), "2026-special-dividend"),
+        (
+            "Interim Dividend 2026",
+            EventType.DIVIDEND,
+            date(2026, 11, 23),
+            "2026-11-interim-dividend",
+        ),
+        ("Special dividend", EventType.DIVIDEND, date(2026, 12, 1), "2026-12-special-dividend"),
         ("2027 AGM", EventType.AGM, date(2027, 4, 27), "2027"),
         ("2026 EGM", EventType.AGM, date(2026, 9, 10), "2026-egm"),
         ("2026 Extraordinary Shareholders Meeting", EventType.AGM, date(2026, 9, 10), "2026-egm"),

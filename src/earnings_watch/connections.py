@@ -1213,6 +1213,17 @@ def create_app(
                 ("urgent", "Urgent date changes"),
             ]
         )
+        current_div_mode = str(prefs.get("dividend_calendar_mode") or "ex_and_pay")
+        div_mode_opts = "".join(
+            f'<option value="{val}"'
+            + (" selected" if current_div_mode == val else "")
+            + f">{html.escape(label)}</option>"
+            for val, label in [
+                ("ex_and_pay", "Ex-Date and Pay Date"),
+                ("ex_only", "Ex-Date only"),
+                ("off", "Off (hide dividends from calendar)"),
+            ]
+        )
         alerts_card = (
             '<article class="panel">'
             '<div class="card-head"><h2>Earnings alerts</h2></div>'
@@ -1221,6 +1232,8 @@ def create_app(
             + " (your sign-in email).</p>"
             '<div class="stack">'
             + alert_toggles
+            + '<div class="field"><label for="pref-div-cal">Calendar dividends (ICS feed)</label>'
+            + f'<select id="pref-div-cal" name="dividend_calendar_mode">{div_mode_opts}</select></div>'
             + '<div class="field"><label for="pref-hour">Daily brief time</label>'
             + _render_hour_select(int(prefs["hour"]))
             + "</div>"
@@ -1665,6 +1678,10 @@ def create_app(
                 elif section != "news":
                     for key in ("results", "brief", "weekly_brief", "urgent"):
                         updated[key] = form.get(key) == "on"
+                    if form.get("dividend_calendar_mode") is not None:
+                        updated["dividend_calendar_mode"] = str(
+                            form.get("dividend_calendar_mode")
+                        ).strip()
                     updated["hour"] = int(str(form.get("hour")))
                     tz = str(form.get("timezone"))
                 accounts.preferences(settings.db, person, revision, updated, tz)
@@ -2498,6 +2515,36 @@ def create_app(
             payload = await asyncio.to_thread(_load_market)
             return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
 
+        async def api_company_capital_returns(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            source_key = str(request.path_params["source_key"]).strip()
+            from filings_library.targets_client import HubUnavailableError
+
+            from .store.market import read_upcoming_dividend
+
+            try:
+                allowed = await filings_svc._allowed_keys(subject)
+                if source_key not in allowed:
+                    return JSONResponse(
+                        {"error": "not_found", "detail": "Company not accessible"},
+                        status_code=404,
+                        headers=API_SECURITY_HEADERS,
+                    )
+                payload = await filings_svc.get_company_capital_returns(subject, source_key)
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+            mkt_up = await asyncio.to_thread(read_upcoming_dividend, settings.market_db, source_key)
+            payload["upcoming_market_dividend"] = mkt_up
+            return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
+
         async def api_news_article(request):
             subject, _, err = await _resolve_web_subject(request)
             if err is not None or subject is None:
@@ -2684,6 +2731,11 @@ def create_app(
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
             Route("/api/companies/{source_key}/market", api_company_market, methods=["GET"]),
+            Route(
+                "/api/companies/{source_key}/capital-returns",
+                api_company_capital_returns,
+                methods=["GET"],
+            ),
             Route("/api/news-article", api_news_article, methods=["GET"]),
             *build_web_routes(
                 filings_svc,

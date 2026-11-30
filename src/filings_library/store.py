@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -263,6 +264,54 @@ CREATE TABLE IF NOT EXISTS esef_json_cache (
     fact_count INTEGER NOT NULL DEFAULT 0,
     fetched_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dividend_declarations (
+    id TEXT PRIMARY KEY,
+    source_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    dedupe_date TEXT NOT NULL,
+    amount REAL,
+    currency TEXT NOT NULL DEFAULT '',
+    declaration_date TEXT,
+    ex_date TEXT,
+    ex_date_basis TEXT NOT NULL DEFAULT 'stated',
+    record_date TEXT,
+    pay_date TEXT,
+    document_id TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    filing_date TEXT,
+    extracted_at TEXT NOT NULL,
+    UNIQUE(source_key, kind, dedupe_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dividend_decl_source_dates
+    ON dividend_declarations(source_key, ex_date, pay_date);
+
+CREATE TABLE IF NOT EXISTS buyback_events (
+    id TEXT PRIMARY KEY,
+    source_key TEXT NOT NULL,
+    program_key TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    dedupe_date TEXT NOT NULL,
+    authorized_amount REAL,
+    currency TEXT NOT NULL DEFAULT '',
+    max_shares REAL,
+    announced_date TEXT,
+    window_start TEXT,
+    window_end TEXT,
+    window_note TEXT NOT NULL DEFAULT '',
+    document_id TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    extracted_at TEXT NOT NULL,
+    UNIQUE(source_key, document_id, event_kind, dedupe_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_buyback_events_source_date
+    ON buyback_events(source_key, announced_date DESC, window_end DESC);
 """
 
 
@@ -2010,3 +2059,296 @@ class FilingsStore:
             return [str(x) for x in parsed] if isinstance(parsed, list) else []
         except json.JSONDecodeError:
             return []
+
+    # ------------------------------------------------------------------
+    # Capital returns: dividend declarations and buyback events
+    # ------------------------------------------------------------------
+    def _has_table(self, table_name: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    def upsert_dividend_declarations(self, rows: Sequence[dict[str, Any]]) -> int:
+        """Idempotently upsert dividend declarations; returns count written."""
+        if not rows:
+            return 0
+        now = utc_now_iso()
+        params: list[tuple[Any, ...]] = []
+        for row in rows:
+            source_key = str(row["source_key"])
+            kind = str(row["kind"])
+            dedupe_date = str(row["dedupe_date"])
+            row_id = (
+                str(row.get("id") or "").strip()
+                or hashlib.sha256(
+                    f"div|{source_key}|{kind}|{dedupe_date}".encode("utf-8")
+                ).hexdigest()[:24]
+            )
+            params.append(
+                (
+                    row_id,
+                    source_key,
+                    kind,
+                    dedupe_date,
+                    float(row["amount"]) if row.get("amount") is not None else None,
+                    str(row.get("currency") or ""),
+                    str(row["declaration_date"]) if row.get("declaration_date") else None,
+                    str(row["ex_date"]) if row.get("ex_date") else None,
+                    str(row.get("ex_date_basis") or "stated"),
+                    str(row["record_date"]) if row.get("record_date") else None,
+                    str(row["pay_date"]) if row.get("pay_date") else None,
+                    str(row.get("document_id") or ""),
+                    str(row.get("source_url") or ""),
+                    str(row.get("source_sha256") or ""),
+                    str(row.get("evidence") or ""),
+                    str(row["filing_date"]) if row.get("filing_date") else None,
+                    str(row.get("extracted_at") or now),
+                )
+            )
+        with self._tx():
+            self._conn.executemany(
+                """
+                INSERT INTO dividend_declarations (
+                    id, source_key, kind, dedupe_date, amount, currency,
+                    declaration_date, ex_date, ex_date_basis, record_date, pay_date,
+                    document_id, source_url, source_sha256, evidence, filing_date, extracted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_key, kind, dedupe_date) DO UPDATE SET
+                    amount = COALESCE(excluded.amount, dividend_declarations.amount),
+                    currency = CASE
+                        WHEN excluded.currency != '' THEN excluded.currency
+                        ELSE dividend_declarations.currency
+                    END,
+                    declaration_date = COALESCE(
+                        excluded.declaration_date, dividend_declarations.declaration_date
+                    ),
+                    ex_date = COALESCE(excluded.ex_date, dividend_declarations.ex_date),
+                    ex_date_basis = CASE
+                        WHEN excluded.ex_date IS NOT NULL THEN excluded.ex_date_basis
+                        ELSE dividend_declarations.ex_date_basis
+                    END,
+                    record_date = COALESCE(
+                        excluded.record_date, dividend_declarations.record_date
+                    ),
+                    pay_date = COALESCE(excluded.pay_date, dividend_declarations.pay_date),
+                    document_id = CASE
+                        WHEN excluded.document_id != '' THEN excluded.document_id
+                        ELSE dividend_declarations.document_id
+                    END,
+                    source_url = CASE
+                        WHEN excluded.source_url != '' THEN excluded.source_url
+                        ELSE dividend_declarations.source_url
+                    END,
+                    source_sha256 = CASE
+                        WHEN excluded.source_sha256 != '' THEN excluded.source_sha256
+                        ELSE dividend_declarations.source_sha256
+                    END,
+                    evidence = CASE
+                        WHEN excluded.evidence != '' THEN excluded.evidence
+                        ELSE dividend_declarations.evidence
+                    END,
+                    filing_date = COALESCE(
+                        excluded.filing_date, dividend_declarations.filing_date
+                    ),
+                    extracted_at = excluded.extracted_at
+                """,
+                params,
+            )
+        return len(params)
+
+    def list_dividend_declarations(
+        self,
+        source_keys: Sequence[str] | None = None,
+        *,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List stored dividend declarations; returns `[]` if the table is absent."""
+        if not self._has_table("dividend_declarations"):
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source_keys is not None:
+            keys = sorted({str(k) for k in source_keys if str(k)})
+            if not keys:
+                return []
+            placeholders = ", ".join("?" for _ in keys)
+            clauses.append(f"source_key IN ({placeholders})")
+            params.extend(keys)
+        if from_date:
+            clauses.append("dedupe_date >= ?")
+            params.append(str(from_date))
+        if to_date:
+            clauses.append("dedupe_date <= ?")
+            params.append(str(to_date))
+        where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        bounded_limit = max(MIN_QUERY_LIMIT, min(int(limit), 1000))
+        params.append(bounded_limit)
+        sql = (
+            "SELECT * FROM dividend_declarations "
+            f"{where_sql}"
+            "ORDER BY dedupe_date DESC, source_key ASC, kind ASC "
+            "LIMIT ?"
+        )
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def upsert_buyback_events(self, rows: Sequence[dict[str, Any]]) -> int:
+        """Idempotently upsert append-only buyback events; returns count written."""
+        if not rows:
+            return 0
+        now = utc_now_iso()
+        params: list[tuple[Any, ...]] = []
+        for row in rows:
+            source_key = str(row["source_key"])
+            document_id = str(row.get("document_id") or "")
+            event_kind = str(row["event_kind"])
+            dedupe_date = str(row["dedupe_date"])
+            row_id = (
+                str(row.get("id") or "").strip()
+                or hashlib.sha256(
+                    f"bb|{source_key}|{document_id}|{event_kind}|{dedupe_date}".encode("utf-8")
+                ).hexdigest()[:24]
+            )
+            params.append(
+                (
+                    row_id,
+                    source_key,
+                    str(row["program_key"]),
+                    event_kind,
+                    dedupe_date,
+                    float(row["authorized_amount"])
+                    if row.get("authorized_amount") is not None
+                    else None,
+                    str(row.get("currency") or ""),
+                    float(row["max_shares"]) if row.get("max_shares") is not None else None,
+                    str(row["announced_date"]) if row.get("announced_date") else None,
+                    str(row["window_start"]) if row.get("window_start") else None,
+                    str(row["window_end"]) if row.get("window_end") else None,
+                    str(row.get("window_note") or ""),
+                    document_id,
+                    str(row.get("source_url") or ""),
+                    str(row.get("source_sha256") or ""),
+                    str(row.get("evidence") or ""),
+                    str(row.get("extracted_at") or now),
+                )
+            )
+        with self._tx():
+            self._conn.executemany(
+                """
+                INSERT INTO buyback_events (
+                    id, source_key, program_key, event_kind, dedupe_date,
+                    authorized_amount, currency, max_shares,
+                    announced_date, window_start, window_end, window_note,
+                    document_id, source_url, source_sha256, evidence, extracted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_key, document_id, event_kind, dedupe_date) DO UPDATE SET
+                    program_key = excluded.program_key,
+                    authorized_amount = COALESCE(
+                        excluded.authorized_amount, buyback_events.authorized_amount
+                    ),
+                    currency = CASE
+                        WHEN excluded.currency != '' THEN excluded.currency
+                        ELSE buyback_events.currency
+                    END,
+                    max_shares = COALESCE(excluded.max_shares, buyback_events.max_shares),
+                    announced_date = COALESCE(
+                        excluded.announced_date, buyback_events.announced_date
+                    ),
+                    window_start = COALESCE(excluded.window_start, buyback_events.window_start),
+                    window_end = COALESCE(excluded.window_end, buyback_events.window_end),
+                    window_note = CASE
+                        WHEN excluded.window_note != '' THEN excluded.window_note
+                        ELSE buyback_events.window_note
+                    END,
+                    source_url = CASE
+                        WHEN excluded.source_url != '' THEN excluded.source_url
+                        ELSE buyback_events.source_url
+                    END,
+                    source_sha256 = CASE
+                        WHEN excluded.source_sha256 != '' THEN excluded.source_sha256
+                        ELSE buyback_events.source_sha256
+                    END,
+                    evidence = CASE
+                        WHEN excluded.evidence != '' THEN excluded.evidence
+                        ELSE buyback_events.evidence
+                    END,
+                    extracted_at = excluded.extracted_at
+                """,
+                params,
+            )
+        return len(params)
+
+    def list_buyback_events(
+        self,
+        source_keys: Sequence[str] | None = None,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """List stored buyback events; returns `[]` if the table is absent."""
+        if not self._has_table("buyback_events"):
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if source_keys is not None:
+            keys = sorted({str(k) for k in source_keys if str(k)})
+            if not keys:
+                return []
+            placeholders = ", ".join("?" for _ in keys)
+            clauses.append(f"source_key IN ({placeholders})")
+            params.extend(keys)
+        where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        bounded_limit = max(MIN_QUERY_LIMIT, min(int(limit), 1000))
+        params.append(bounded_limit)
+        sql = (
+            "SELECT * FROM buyback_events "
+            f"{where_sql}"
+            "ORDER BY COALESCE(announced_date, dedupe_date) DESC, "
+            "COALESCE(window_end, '') DESC, source_key ASC "
+            "LIMIT ?"
+        )
+        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    @classmethod
+    def read_dividend_declarations_readonly(
+        cls,
+        db_path: Path | str,
+        source_keys: Sequence[str] | None = None,
+        *,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Pure read-only helper for external readers (e.g. `earnings_watch.service`)."""
+        path = Path(db_path)
+        if not path.is_file():
+            return []
+        store = cls.open_readonly(path)
+        try:
+            return store.list_dividend_declarations(
+                source_keys, from_date=from_date, to_date=to_date, limit=limit
+            )
+        finally:
+            store.close()
+
+    @classmethod
+    def read_buyback_events_readonly(
+        cls,
+        db_path: Path | str,
+        source_keys: Sequence[str] | None = None,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Pure read-only helper for external readers (e.g. `earnings_watch.service`)."""
+        path = Path(db_path)
+        if not path.is_file():
+            return []
+        store = cls.open_readonly(path)
+        try:
+            return store.list_buyback_events(source_keys, limit=limit)
+        finally:
+            store.close()

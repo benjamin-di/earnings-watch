@@ -1078,6 +1078,21 @@ async def sync_once(
             except Exception as exc:
                 result.errors.append(f"persist {cand.external_id}: {exc}")
                 continue
+            # Deterministic capital returns extraction (dividends & buybacks)
+            try:
+                from filings_library.capital_returns import (
+                    extract_and_store_capital_returns,
+                    is_us_domestic_issuer,
+                )
+
+                extract_and_store_capital_returns(
+                    store,
+                    doc_record.model_dump(),
+                    extracted.markdown,
+                    is_us_issuer=is_us_domestic_issuer(company, form_type=doc_record.form_type),
+                )
+            except Exception as exc:
+                result.errors.append(f"{company.source_key}/capital_returns: {exc}")
             # Tier 2 deterministic databook extraction (openpyxl with merged-header forward-fill)
             if (
                 cand.form_family == FormFamily.DATABOOK

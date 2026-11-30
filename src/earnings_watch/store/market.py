@@ -53,6 +53,15 @@ CREATE TABLE IF NOT EXISTS market_corporate_actions (
 
 CREATE INDEX IF NOT EXISTS idx_market_actions_source_date
     ON market_corporate_actions(source_key, action_date DESC);
+
+CREATE TABLE IF NOT EXISTS market_upcoming_dividends (
+    source_key TEXT NOT NULL,
+    ex_date TEXT,
+    pay_date TEXT,
+    provider TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_key)
+);
 """
 
 
@@ -365,6 +374,65 @@ def read_all_actions_for_summary(path: Path, *, since_date: str) -> dict[str, li
         for r in rows:
             out.setdefault(str(r["source_key"]), []).append(dict(r))
         return out
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
+def upsert_upcoming_dividend(
+    path: Path,
+    *,
+    source_key: str,
+    ex_date: str | None,
+    pay_date: str | None,
+    provider: str,
+    updated_at: str,
+) -> None:
+    init_market_db(path)
+    conn = _connect_rw(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO market_upcoming_dividends (
+                source_key, ex_date, pay_date, provider, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(source_key) DO UPDATE SET
+                ex_date = excluded.ex_date,
+                pay_date = excluded.pay_date,
+                provider = excluded.provider,
+                updated_at = excluded.updated_at
+            """,
+            (source_key, ex_date, pay_date, provider, updated_at),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def read_upcoming_dividend(path: Path, source_key: str) -> dict[str, Any] | None:
+    conn = _connect_ro(path)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT * FROM market_upcoming_dividends WHERE source_key = ?",
+            (source_key,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def read_all_upcoming_dividends(path: Path) -> dict[str, dict[str, Any]]:
+    conn = _connect_ro(path)
+    if conn is None:
+        return {}
+    try:
+        rows = conn.execute("SELECT * FROM market_upcoming_dividends").fetchall()
+        return {str(r["source_key"]): dict(r) for r in rows}
     except sqlite3.Error:
         return {}
     finally:

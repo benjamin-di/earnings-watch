@@ -302,7 +302,9 @@ def _canonical_non_earnings_period(raw: str, event_type: EventType, event_date) 
                 if qualifier
                 else f"{month_year}-{month:02d}-dividend"
             )
-        parts = [str(year)]
+        parts = [
+            f"{event_date.year}-{event_date.month:02d}" if event_date is not None else str(year)
+        ]
         if kind:
             parts.append(kind)
         if milestone:
@@ -658,7 +660,14 @@ def same_day_dedupe_key(
         return (kind, day, subtype)
     if kind == "dividend":
         div_class = "special" if "-special-" in lowered else "regular"
-        milestone = "record" if "-record-" in lowered else "pay" if "-pay-" in lowered else "ex"
+        if "-ex-" in lowered:
+            milestone = "ex"
+        elif "-record-" in lowered:
+            milestone = "record"
+        elif "-pay-" in lowered:
+            milestone = "pay"
+        else:
+            milestone = "unqualified"
         return (kind, day, f"{div_class}:{milestone}")
     if kind in {"cmd", "conference"}:
         return ("investor-event", day, "")

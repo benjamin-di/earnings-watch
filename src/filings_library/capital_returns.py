@@ -1,0 +1,783 @@
+"""Deterministic extraction of dividend declarations and buyback programs from filings."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from datetime import date, timedelta
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from filings_library.store import FilingsStore
+
+ELIGIBLE_FORM_FAMILIES = frozenset({"current_report", "results_release"})
+_US_EXCHANGES = frozenset({"XNYS", "XNAS", "ARCX", "XASE", "BATS", ""})
+_FPI_FORM_PREFIXES = ("6-K", "20-F", "40-F")
+
+_DIVIDEND_GATE_RE = re.compile(
+    r"\b(?:dividend|payable|record\s+date|ex-?dividend)\b",
+    re.IGNORECASE,
+)
+
+_DAILY_BUYBACK_EXCLUDE_RE = re.compile(
+    r"\b(?:"
+    r"transactions?\s+in\s+own\s+shares|"
+    r"purchase\s+of\s+own\s+(?:shares|securities)|"
+    r"own\s+share\s+purchase|"
+    r"daily\s+share\s+buy-?back"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BUYBACK_PROGRAM_RE = re.compile(
+    r"\b(?:"
+    r"share\s+buy-?back\s+program(?:me)?|"
+    r"share\s+repurchase\s+program(?:me)?|"
+    r"commencement\s+of\b[^.\n]{0,60}\bbuy-?back|"
+    r"completion\s+of\b[^.\n]{0,60}\bbuy-?back|"
+    r"extension\s+of\b[^.\n]{0,60}\bbuy-?back|"
+    r"authoriz\w*\b[^.\n]{0,60}\brepurchase|"
+    r"buy-?back\s+(?:program(?:me)?|tranche)|"
+    r"repurchase\s+authorization"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_MONTHS: dict[str, int] = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sept": 9,
+    "sep": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+
+_MONTH_PAT = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?)"
+)
+
+_DATE_PAT = (
+    rf"(?:"
+    rf"(?P<iso>\d{{4}}-\d{{2}}-\d{{2}})|"
+    rf"(?P<m1>{_MONTH_PAT})\s+(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y1>\d{{4}})|"
+    rf"(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m2>{_MONTH_PAT}),?\s+(?P<y2>\d{{4}})"
+    rf")"
+)
+_DATE_ANON_PAT = (
+    rf"(?:"
+    rf"\d{{4}}-\d{{2}}-\d{{2}}|"
+    rf"{_MONTH_PAT}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}|"
+    rf"\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_PAT},?\s+\d{{4}}"
+    rf")"
+)
+_DATE_RE = re.compile(_DATE_PAT, re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_SCALE_WORDS = r"(?:million|billion|thousand|mn|bn|m|b)\b"
+
+_PER_SHARE_AMOUNT_RE = re.compile(
+    r"(?:"
+    r"(?P<sym_cur>US\$|HK\$|A\$|C\$|S\$|NZ\$|\$|£|€|¥)\s*(?P<sym_val>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"|"
+    r"\b(?P<iso_cur>USD|EUR|GBP|HKD|RMB|CNY|AUD|CAD|CHF|JPY|SGD|SEK|DKK|NOK|KRW|TWD|ZAR)\s*"
+    r"(?P<iso_val>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"|"
+    r"(?P<pence_val>\d+(?:\.\d+)?)\s*(?:pence|GBp|GBX|p(?=\s*(?:per\b|ordinary|share|,|\.|;|\)|$)))"
+    r")"
+    r"(?!\s*" + _SCALE_WORDS + r")",
+    re.IGNORECASE,
+)
+
+_PROGRAM_AMOUNT_RE = re.compile(
+    r"(?:"
+    r"(?P<sym_cur>US\$|HK\$|A\$|C\$|S\$|\$|£|€|¥)\s*(?P<sym_val>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"|"
+    r"\b(?P<iso_cur>USD|EUR|GBP|HKD|RMB|CNY|AUD|CAD|CHF|JPY|SGD|SEK|DKK|NOK|KRW|TWD|ZAR)\s*"
+    r"(?P<iso_val>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r")\s*(?P<scale>billion|bn|b|million|mn|m)?\b",
+    re.IGNORECASE,
+)
+
+_MAX_SHARES_RE = re.compile(
+    r"(?:up\s+to|maximum\s+of|not\s+exceed(?:ing)?)\s+"
+    r"(?P<val>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?P<scale>billion|bn|million|mn|m|thousand)?\s*"
+    r"(?:ordinary\s+|common\s+|class\s+[a-z]\s+)?shares\b",
+    re.IGNORECASE,
+)
+
+_CURRENCY_SYMBOL_MAP: dict[str, str] = {
+    "$": "USD",
+    "US$": "USD",
+    "HK$": "HKD",
+    "A$": "AUD",
+    "C$": "CAD",
+    "S$": "SGD",
+    "NZ$": "NZD",
+    "£": "GBP",
+    "€": "EUR",
+    "¥": "CNY",
+}
+
+_CURRENCY_ALIAS_MAP: dict[str, str] = {
+    "RMB": "CNY",
+}
+
+_EX_DATE_PATTERNS = (
+    re.compile(
+        rf"(?:ex-?dividend\s+date|ex-?date)\s*(?:is|of|:|will\s+be|on)?\s*{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"trade\s+ex-?dividend\s+(?:on|from)\s+{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+)
+
+_RECORD_DATE_PATTERNS = (
+    re.compile(
+        rf"record\s+date\s*(?:is|of|:|will\s+be|on)?\s*{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:shareholders|stockholders|holders)\s+of\s+record\s+"
+        rf"(?:as\s+of\s+(?:the\s+close\s+of\s+business\s+on\s+)?|"
+        rf"at\s+(?:the\s+)?close\s+of\s+business\s+on\s+|on\s+|as\s+at\s+)?{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+)
+
+_PAY_DATE_PATTERNS = (
+    re.compile(
+        rf"(?:payment|pay|payable|distribution)\s+date\s*(?:is|of|:|will\s+be|on)?\s*{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?:will\s+be\s+|to\s+be\s+)?(?:paid|payable|distributed)\s+"
+        rf"(?:on\s+or\s+(?:about|around)\s+|on\s+|by\s+)?{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+)
+
+_DECL_DATE_PATTERNS = (
+    re.compile(
+        rf"(?:declaration\s+date\s*(?:is|of|:)?|declared\s+on|approved\s+on)\s*{_DATE_PAT}",
+        re.IGNORECASE,
+    ),
+)
+
+_STOCK_DIVIDEND_RE = re.compile(
+    r"\b(?:stock\s+dividend|scrip\s+dividend|share\s+dividend|"
+    r"class\s+[a-z]\s+share\s+distribution|distribution\s+in\s+specie|bonus\s+share)\b",
+    re.IGNORECASE,
+)
+
+_WINDOW_RANGE_RE = re.compile(
+    rf"(?:from|between)\s+(?P<start>{_DATE_ANON_PAT})\s+(?:to|through|until|and)\s+(?P<end>{_DATE_ANON_PAT})",
+    re.IGNORECASE,
+)
+_WINDOW_START_RE = re.compile(
+    rf"(?:commenc(?:e|es|ed|ing)|start(?:s|ed|ing)?|begin(?:s|ning)?|effective)\s+"
+    rf"(?:on\s+|from\s+)?{_DATE_PAT}",
+    re.IGNORECASE,
+)
+_WINDOW_END_RE = re.compile(
+    rf"(?:end(?:s|ed|ing)?\s+(?:no\s+later\s+than|on\s+or\s+before|by|on)?|"
+    rf"no\s+later\s+than|through|until|expir(?:e|es|ing)\s+(?:on\s+)?|up\s+to)\s*{_DATE_PAT}",
+    re.IGNORECASE,
+)
+_WINDOW_NOTE_RE = re.compile(
+    r"((?:commencing\s+|starting\s+)?(?:following|after)\s+completion\s+of\b[^.;\n]{0,120}|"
+    r"subject\s+to\s+(?:completion\s+of|shareholder\s+approval|regulatory\s+approval)\b[^.;\n]{0,120}|"
+    r"no\s+(?:fixed\s+)?expiration\s+date|open-?ended)",
+    re.IGNORECASE,
+)
+
+
+def is_us_domestic_issuer(
+    company: Any | None,
+    *,
+    form_type: str = "",
+) -> bool:
+    """Return True when company metadata identifies a US domestic issuer (eligible for US T+1)."""
+    upper_form = (form_type or "").strip().upper()
+    if any(upper_form.startswith(prefix) for prefix in _FPI_FORM_PREFIXES):
+        return False
+    if company is None:
+        return False
+    if isinstance(company, Mapping):
+        sec_cik = company.get("sec_cik")
+        isin = str(company.get("isin") or "").strip().upper()
+        exchange = str(company.get("exchange") or "").strip().upper()
+    else:
+        sec_cik = getattr(company, "sec_cik", None)
+        isin = str(getattr(company, "isin", None) or "").strip().upper()
+        exchange = str(getattr(company, "exchange", None) or "").strip().upper()
+    if not sec_cik:
+        return False
+    return isin.startswith("US") or exchange in _US_EXCHANGES
+
+
+def _valid_iso_date(value: str | None) -> str | None:
+    cleaned = (value or "").strip()
+    if not cleaned or not _ISO_DATE_RE.match(cleaned):
+        return None
+    try:
+        parsed = date.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if not (2000 <= parsed.year <= 2100):
+        return None
+    return parsed.isoformat()
+
+
+def _parse_date_match(match: re.Match[str]) -> str | None:
+    iso = match.group("iso")
+    if iso:
+        return _valid_iso_date(iso)
+    m_raw = match.group("m1") or match.group("m2")
+    d_raw = match.group("d1") or match.group("d2")
+    y_raw = match.group("y1") or match.group("y2")
+    if not (m_raw and d_raw and y_raw):
+        return None
+    month = _MONTHS.get(m_raw.rstrip(".").lower())
+    if month is None:
+        return None
+    try:
+        parsed = date(int(y_raw), month, int(d_raw))
+    except ValueError:
+        return None
+    if not (2000 <= parsed.year <= 2100):
+        return None
+    return parsed.isoformat()
+
+
+def _parse_first_date(text: str, patterns: Sequence[re.Pattern[str]]) -> str | None:
+    for pat in patterns:
+        match = pat.search(text)
+        if match is not None:
+            parsed = _parse_date_match(match)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _clean_text(text: str) -> str:
+    cleaned = re.sub(r"[*_`#]+", "", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _make_evidence(text: str, *, max_len: int = 360) -> str:
+    cleaned = _clean_text(text)
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 3].rstrip(" ,;:-") + "..."
+
+
+def _normalize_currency(raw: str) -> str:
+    upper = raw.strip().upper()
+    if upper in _CURRENCY_SYMBOL_MAP:
+        return _CURRENCY_SYMBOL_MAP[upper]
+    return _CURRENCY_ALIAS_MAP.get(upper, upper)
+
+
+def _extract_per_share_amount(text: str) -> tuple[float | None, str]:
+    candidates: list[tuple[int, float, str]] = []
+    for match in _PER_SHARE_AMOUNT_RE.finditer(text):
+        pence_val = match.group("pence_val")
+        if pence_val is not None:
+            val = round(float(pence_val) / 100.0, 6)
+            cur = "GBP"
+        elif match.group("sym_val") is not None:
+            val = float(match.group("sym_val").replace(",", ""))
+            cur = _normalize_currency(match.group("sym_cur"))
+        elif match.group("iso_val") is not None:
+            val = float(match.group("iso_val").replace(",", ""))
+            cur = _normalize_currency(match.group("iso_cur"))
+        else:
+            continue
+        if val <= 0:
+            continue
+        # Score candidates that appear near "per share" / "dividend" higher.
+        start = max(0, match.start() - 40)
+        end = min(len(text), match.end() + 45)
+        ctx = text[start:end].lower()
+        score = 0
+        if re.search(
+            r"\bper\s+(?:common\s+|ordinary\s+|class\s+[a-z]\s+)?(?:share|ads|adr|unit)\b", ctx
+        ):
+            score += 3
+        if "dividend" in ctx or "distribution" in ctx:
+            score += 2
+        candidates.append((score, val, cur))
+    if not candidates:
+        return None, ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, best_val, best_cur = candidates[0]
+    return best_val, best_cur
+
+
+def _classify_dividend_kind(text: str) -> str:
+    if _STOCK_DIVIDEND_RE.search(text):
+        return "stock"
+    if re.search(r"\bspecial\s+(?:cash\s+)?dividend\b", text, re.IGNORECASE):
+        return "special"
+    if re.search(r"\binterim\s+(?:cash\s+)?dividend\b", text, re.IGNORECASE):
+        return "interim"
+    if re.search(r"\bfinal\s+(?:cash\s+)?dividend\b", text, re.IGNORECASE):
+        return "final"
+    return "regular"
+
+
+def _build_paragraph_windows(markdown: str) -> list[str]:
+    raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", markdown) if p.strip()]
+    if not raw_paras:
+        return []
+    windows: list[str] = []
+    idx = 0
+    while idx < len(raw_paras):
+        para = raw_paras[idx]
+        # Merge immediately following short label/date paragraphs (e.g. bullet/table rows)
+        # when the current paragraph introduces a dividend without all dates.
+        if _DIVIDEND_GATE_RE.search(para):
+            combined = para
+            j = idx + 1
+            while j < len(raw_paras) and len(combined) < 900:
+                nxt = raw_paras[j]
+                if (
+                    len(nxt) <= 320
+                    and re.search(
+                        r"\b(?:ex-?dividend|ex-?date|record\s+date|payment\s+date|pay\s+date|payable)\b",
+                        nxt,
+                        re.IGNORECASE,
+                    )
+                    and not re.search(
+                        r"\b(?:special|interim|final|quarterly|stock)\s+dividend\b",
+                        nxt,
+                        re.IGNORECASE,
+                    )
+                ):
+                    combined = f"{combined} {nxt}"
+                    j += 1
+                else:
+                    break
+            windows.append(combined)
+            idx = j
+        else:
+            idx += 1
+    return windows
+
+
+def _dividend_row_id(source_key: str, kind: str, dedupe_date: str) -> str:
+    raw = f"div|{source_key}|{kind}|{dedupe_date}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _buyback_row_id(source_key: str, document_id: str, event_kind: str, dedupe_date: str) -> str:
+    raw = f"bb|{source_key}|{document_id}|{event_kind}|{dedupe_date}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def extract_dividend_declarations(
+    doc: dict[str, Any],
+    markdown: str,
+    *,
+    is_us_issuer: bool = False,
+) -> list[dict[str, Any]]:
+    """Deterministically extract dividend declarations from a filing's markdown."""
+    form_family = str(doc.get("form_family") or "").strip().lower()
+    if form_family not in ELIGIBLE_FORM_FAMILIES:
+        return []
+    if not markdown or not _DIVIDEND_GATE_RE.search(markdown):
+        return []
+
+    source_key = str(doc.get("source_key") or "").strip()
+    document_id = str(doc.get("document_id") or "").strip()
+    source_url = str(doc.get("source_url") or "").strip()
+    source_sha256 = str(doc.get("source_sha256") or "").strip()
+    filing_date = _valid_iso_date(str(doc.get("filing_date") or ""))
+
+    windows = _build_paragraph_windows(markdown)
+    by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for window in windows:
+        cleaned = _clean_text(window)
+        if not cleaned:
+            continue
+        if re.search(
+            r"\b(?:no\s+(?:interim|final|special|cash)?\s*dividend|not\s+recommend(?:ed|ing)?\s+(?:a|any)\s+dividend|"
+            r"does\s+not\s+intend\s+to\s+pay\s+a\s+dividend)\b",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            continue
+
+        ex_date = _parse_first_date(cleaned, _EX_DATE_PATTERNS)
+        record_date = _parse_first_date(cleaned, _RECORD_DATE_PATTERNS)
+        pay_date = _parse_first_date(cleaned, _PAY_DATE_PATTERNS)
+        if not (ex_date or record_date or pay_date):
+            continue
+
+        kind = _classify_dividend_kind(cleaned)
+        if kind == "stock":
+            amount: float | None = None
+            currency = ""
+        else:
+            amount, currency = _extract_per_share_amount(cleaned)
+
+        ex_date_basis = "stated"
+        if ex_date is None and record_date is not None and kind != "stock" and is_us_issuer:
+            ex_date = record_date
+            ex_date_basis = "derived_us_t1"
+
+        declaration_date = _parse_first_date(cleaned, _DECL_DATE_PATTERNS) or filing_date
+        dedupe_date = ex_date or record_date or pay_date
+        assert dedupe_date is not None
+
+        row = {
+            "id": _dividend_row_id(source_key, kind, dedupe_date),
+            "source_key": source_key,
+            "kind": kind,
+            "dedupe_date": dedupe_date,
+            "amount": amount,
+            "currency": currency,
+            "declaration_date": declaration_date,
+            "ex_date": ex_date,
+            "ex_date_basis": ex_date_basis,
+            "record_date": record_date,
+            "pay_date": pay_date,
+            "document_id": document_id,
+            "source_url": source_url,
+            "source_sha256": source_sha256,
+            "evidence": _make_evidence(cleaned),
+            "filing_date": filing_date,
+        }
+        key = (source_key, kind, dedupe_date)
+        existing = by_key.get(key)
+        if existing is None or _dividend_richness(row) > _dividend_richness(existing):
+            by_key[key] = row
+
+    return list(by_key.values())
+
+
+def _dividend_richness(row: Mapping[str, Any]) -> int:
+    score = 0
+    if row.get("amount") is not None:
+        score += 3
+    if row.get("ex_date"):
+        score += 2 if row.get("ex_date_basis") == "stated" else 1
+    if row.get("record_date"):
+        score += 2
+    if row.get("pay_date"):
+        score += 2
+    return score
+
+
+def _scale_multiplier(scale: str | None) -> float:
+    low = (scale or "").strip().lower()
+    if low in {"billion", "bn", "b"}:
+        return 1_000_000_000.0
+    if low in {"million", "mn", "m"}:
+        return 1_000_000.0
+    if low == "thousand":
+        return 1_000.0
+    return 1.0
+
+
+def _extract_buyback_amount(text: str) -> tuple[float | None, str]:
+    best: tuple[int, float, str] | None = None
+    for match in _PROGRAM_AMOUNT_RE.finditer(text):
+        scale = match.group("scale")
+        if match.group("sym_val") is not None:
+            raw_val = float(match.group("sym_val").replace(",", ""))
+            cur = _normalize_currency(match.group("sym_cur"))
+        elif match.group("iso_val") is not None:
+            raw_val = float(match.group("iso_val").replace(",", ""))
+            cur = _normalize_currency(match.group("iso_cur"))
+        else:
+            continue
+        amount = raw_val * _scale_multiplier(scale)
+        # Program authorizations are at least 1M in major currency units.
+        if amount < 1_000_000.0:
+            continue
+        start = max(0, match.start() - 50)
+        end = min(len(text), match.end() + 50)
+        ctx = text[start:end].lower()
+        score = 1
+        if scale:
+            score += 2
+        if re.search(
+            r"\b(?:buy-?back|repurchase|up\s+to|aggregate|authoriz|program|tranche)\b", ctx
+        ):
+            score += 3
+        if best is None or score > best[0]:
+            best = (score, amount, cur)
+    if best is None:
+        return None, ""
+    return best[1], best[2]
+
+
+def _extract_max_shares(text: str) -> float | None:
+    match = _MAX_SHARES_RE.search(text)
+    if match is None:
+        return None
+    raw_val = float(match.group("val").replace(",", ""))
+    return raw_val * _scale_multiplier(match.group("scale"))
+
+
+def _classify_buyback_event_kind(text: str, title: str) -> str:
+    combined = f"{title} {text}"
+    # Check commencement/launch first so "commencement of tranche following completion of prior tranche"
+    # is classified as "commenced", not "completed".
+    if re.search(
+        r"\b(?:commenc(?:e|es|ed|ement|ing)|launch(?:es|ed|ing)?|initiat(?:e|es|ed|ing)|begin(?:s|ning)?)\b",
+        combined,
+        re.IGNORECASE,
+    ):
+        return "commenced"
+    if re.search(r"\bexten(?:d|ds|ded|sion|ding)\b", combined, re.IGNORECASE):
+        return "extended"
+    if re.search(
+        r"\b(?:cancel(?:led|ed|lation|s)?|terminat(?:e|es|ed|ion))\b", combined, re.IGNORECASE
+    ):
+        return "cancelled"
+    if re.search(r"\b(?:complet(?:ed|ion)|conclud(?:ed|ing))\b", combined, re.IGNORECASE):
+        return "completed"
+    if re.search(r"\bapprov(?:ed|al)\b", combined, re.IGNORECASE):
+        return "approved"
+    return "authorized"
+
+
+def _extract_buyback_window(text: str) -> tuple[str | None, str | None, str]:
+    window_start: str | None = None
+    window_end: str | None = None
+    range_match = _WINDOW_RANGE_RE.search(text)
+    if range_match is not None:
+        start_str = range_match.group("start")
+        end_str = range_match.group("end")
+        s_m = _DATE_RE.search(start_str)
+        e_m = _DATE_RE.search(end_str)
+        if s_m is not None:
+            window_start = _parse_date_match(s_m)
+        if e_m is not None:
+            window_end = _parse_date_match(e_m)
+    if window_start is None:
+        s_match = _WINDOW_START_RE.search(text)
+        if s_match is not None:
+            window_start = _parse_date_match(s_match)
+    if window_end is None:
+        e_match = _WINDOW_END_RE.search(text)
+        if e_match is not None:
+            window_end = _parse_date_match(e_match)
+    note_match = _WINDOW_NOTE_RE.search(text)
+    window_note = _clean_text(note_match.group(1))[:160] if note_match is not None else ""
+    return window_start, window_end, window_note
+
+
+def _format_program_key(
+    *,
+    year: str,
+    currency: str,
+    authorized_amount: float | None,
+) -> str:
+    if authorized_amount is not None and authorized_amount > 0 and currency:
+        if authorized_amount >= 1_000_000_000.0:
+            scaled = authorized_amount / 1_000_000_000.0
+            label = f"{scaled:g}b"
+        elif authorized_amount >= 1_000_000.0:
+            scaled = authorized_amount / 1_000_000.0
+            label = f"{scaled:g}m"
+        else:
+            label = f"{authorized_amount:g}"
+        return f"{year}-{currency.lower()}-{label}"
+    return f"{year}-buyback"
+
+
+def extract_buyback_events(
+    doc: dict[str, Any],
+    markdown: str,
+) -> list[dict[str, Any]]:
+    """Deterministically extract buyback program/tranche events from a filing's markdown."""
+    form_family = str(doc.get("form_family") or "").strip().lower()
+    if form_family not in ELIGIBLE_FORM_FAMILIES:
+        return []
+    if not markdown:
+        return []
+
+    title = str(doc.get("title") or "").strip()
+    opening = markdown[:600]
+    if _DAILY_BUYBACK_EXCLUDE_RE.search(title) or _DAILY_BUYBACK_EXCLUDE_RE.search(opening):
+        return []
+
+    if not _BUYBACK_PROGRAM_RE.search(markdown) and not _BUYBACK_PROGRAM_RE.search(title):
+        return []
+
+    source_key = str(doc.get("source_key") or "").strip()
+    document_id = str(doc.get("document_id") or "").strip()
+    source_url = str(doc.get("source_url") or "").strip()
+    source_sha256 = str(doc.get("source_sha256") or "").strip()
+    filing_date = _valid_iso_date(str(doc.get("filing_date") or ""))
+
+    raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", markdown) if p.strip()]
+    selected_indices: list[int] = []
+    for idx, para in enumerate(raw_paras):
+        if _BUYBACK_PROGRAM_RE.search(para) or re.search(
+            r"\b(?:buy-?back|repurchase)\b", para, re.IGNORECASE
+        ):
+            if idx not in selected_indices:
+                selected_indices.append(idx)
+            # Include the immediately following paragraph if it carries programme dates/limits.
+            if idx + 1 < len(raw_paras) and (idx + 1) not in selected_indices:
+                nxt = raw_paras[idx + 1]
+                if re.search(
+                    r"\b(?:program(?:me)?|tranche|no\s+later\s+than|through|until|from|commenc|shares)\b",
+                    nxt,
+                    re.IGNORECASE,
+                ):
+                    selected_indices.append(idx + 1)
+    matched_paras = [raw_paras[i] for i in selected_indices[:4]]
+    if not matched_paras:
+        return []
+
+    combined_text = _clean_text(" ".join(matched_paras))
+    if not combined_text:
+        return []
+
+    event_kind = _classify_buyback_event_kind(combined_text, title)
+    authorized_amount, currency = _extract_buyback_amount(combined_text)
+    max_shares = _extract_max_shares(combined_text)
+    window_start, window_end, window_note = _extract_buyback_window(combined_text)
+
+    announced_date = filing_date or window_start or window_end
+    dedupe_date = window_end or announced_date or filing_date or window_start or "undated"
+
+    year_source = window_start or announced_date or window_end or filing_date or ""
+    year = year_source[:4] if len(year_source) >= 4 and year_source[:4].isdigit() else "unknown"
+    program_key = _format_program_key(
+        year=year,
+        currency=currency,
+        authorized_amount=authorized_amount,
+    )
+
+    row = {
+        "id": _buyback_row_id(source_key, document_id, event_kind, dedupe_date),
+        "source_key": source_key,
+        "program_key": program_key,
+        "event_kind": event_kind,
+        "dedupe_date": dedupe_date,
+        "authorized_amount": authorized_amount,
+        "currency": currency,
+        "max_shares": max_shares,
+        "announced_date": announced_date,
+        "window_start": window_start,
+        "window_end": window_end,
+        "window_note": window_note,
+        "document_id": document_id,
+        "source_url": source_url,
+        "source_sha256": source_sha256,
+        "evidence": _make_evidence(combined_text),
+    }
+    return [row]
+
+
+def derive_active_buybacks(
+    events: Sequence[dict[str, Any]],
+    *,
+    as_of: date | None = None,
+) -> list[dict[str, Any]]:
+    """Collapse append-only buyback events per (source_key, program_key) into active programs."""
+    ref_date = as_of or date.today()
+    ref_iso = ref_date.isoformat()
+    cutoff_iso = (ref_date - timedelta(days=365)).isoformat()
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ev in events:
+        sk = str(ev.get("source_key") or "").strip()
+        pk = str(ev.get("program_key") or "").strip()
+        if not sk or not pk:
+            continue
+        grouped.setdefault((sk, pk), []).append(dict(ev))
+
+    active: list[dict[str, Any]] = []
+    for (_sk, _pk), group in grouped.items():
+        group.sort(
+            key=lambda e: (
+                str(e.get("announced_date") or e.get("dedupe_date") or ""),
+                str(e.get("extracted_at") or ""),
+                str(e.get("document_id") or ""),
+            )
+        )
+        merged: dict[str, Any] = {}
+        for ev in group:
+            for key, val in ev.items():
+                if val is not None and val != "":
+                    merged[key] = val
+                elif key not in merged:
+                    merged[key] = val
+        latest = group[-1]
+        status = str(latest.get("event_kind") or "").strip().lower()
+        merged["event_kind"] = status
+        merged["status"] = status
+        merged["event_count"] = len(group)
+
+        if status in {"completed", "cancelled"}:
+            continue
+
+        window_end = _valid_iso_date(str(merged.get("window_end") or ""))
+        announced = _valid_iso_date(
+            str(merged.get("announced_date") or merged.get("dedupe_date") or "")
+        )
+        if window_end is not None:
+            if window_end < ref_iso:
+                continue
+        else:
+            if announced is None or announced < cutoff_iso:
+                continue
+
+        active.append(merged)
+
+    active.sort(
+        key=lambda item: (
+            str(item.get("source_key") or ""),
+            str(item.get("window_end") or "9999-12-31"),
+            str(item.get("announced_date") or ""),
+            str(item.get("program_key") or ""),
+        )
+    )
+    return active
+
+
+def extract_and_store_capital_returns(
+    store: FilingsStore,
+    doc: dict[str, Any],
+    markdown: str,
+    *,
+    is_us_issuer: bool = False,
+) -> dict[str, int]:
+    """Extract and upsert dividend declarations and buyback events for one document."""
+    dividends = extract_dividend_declarations(doc, markdown, is_us_issuer=is_us_issuer)
+    buybacks = extract_buyback_events(doc, markdown)
+    div_written = store.upsert_dividend_declarations(dividends) if dividends else 0
+    bb_written = store.upsert_buyback_events(buybacks) if buybacks else 0
+    return {"dividends": div_written, "buybacks": bb_written}

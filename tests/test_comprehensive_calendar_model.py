@@ -120,23 +120,23 @@ def test_event_types_and_date_precision_defaults() -> None:
             date(2026, 11, 5),
             "2026-11-05-trading-update",
         ),
-        ("FY 2025 Dividend", EventType.DIVIDEND, date(2026, 5, 18), "2025-dividend"),
+        ("FY 2025 Dividend", EventType.DIVIDEND, date(2026, 5, 18), "2026-05-dividend"),
         (
             "FY2026 Interim Dividend",
             EventType.DIVIDEND,
             date(2026, 11, 23),
-            "2026-interim-dividend",
+            "2026-11-interim-dividend",
         ),
-        ("Special dividend", EventType.DIVIDEND, date(2026, 12, 1), "2026-special-dividend"),
+        ("Special dividend", EventType.DIVIDEND, date(2026, 12, 1), "2026-12-special-dividend"),
         ("Q4 2026 Dividend", EventType.DIVIDEND, date(2026, 12, 15), "2026Q4-dividend"),
-        ("2026 ex-dividend", EventType.DIVIDEND, date(2026, 5, 12), "2026-ex-dividend"),
-        ("2026 dividend payment", EventType.DIVIDEND, date(2026, 5, 18), "2026-pay-dividend"),
-        ("2026 payable dividend", EventType.DIVIDEND, date(2026, 5, 18), "2026-pay-dividend"),
+        ("2026 ex-dividend", EventType.DIVIDEND, date(2026, 5, 12), "2026-05-ex-dividend"),
+        ("2026 dividend payment", EventType.DIVIDEND, date(2026, 5, 18), "2026-05-pay-dividend"),
+        ("2026 payable dividend", EventType.DIVIDEND, date(2026, 5, 18), "2026-05-pay-dividend"),
         (
             "2026 record date dividend",
             EventType.DIVIDEND,
             date(2026, 5, 14),
-            "2026-record-dividend",
+            "2026-05-record-dividend",
         ),
         ("December 2026 dividend", EventType.DIVIDEND, date(2026, 12, 15), "2026-12-dividend"),
         ("Quarterly dividend", EventType.DIVIDEND, date(2026, 12, 15), "2026-12-dividend"),
@@ -178,9 +178,9 @@ def test_verify_claims_preserves_multi_milestone_dividends_as_distinct_events() 
     result = verify_claims(claims, _source(), page, today=date(2026, 4, 1))
     assert not result.rejected
     assert [e.period for e in result.events] == [
-        "2026-ex-dividend",
-        "2026-record-dividend",
-        "2026-pay-dividend",
+        "2026-05-ex-dividend",
+        "2026-05-record-dividend",
+        "2026-05-pay-dividend",
     ]
 
 

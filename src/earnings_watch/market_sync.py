@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -22,6 +23,7 @@ from .store.market import (
     upsert_bars,
     upsert_corporate_actions,
     upsert_instrument,
+    upsert_upcoming_dividend,
 )
 
 log = logging.getLogger(__name__)
@@ -68,6 +70,40 @@ def _fetch_fast_snapshot(symbol: str) -> tuple[str | None, float | None, float |
     except Exception as exc:
         log.debug("yfinance fast_info unavailable for %s: %s", symbol, exc)
         return None, None, None
+
+
+def _to_iso_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, datetime):
+            iso = value.date().isoformat()
+            return iso if len(iso) == 10 else None
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, str):
+            raw = value.strip()
+            if len(raw) >= 10:
+                return date.fromisoformat(raw[:10]).isoformat()
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
+def _fetch_upcoming_us_dividend(symbol: str) -> tuple[str | None, str | None]:
+    """Return `(ex_date, pay_date)` ISO strings from yfinance `calendar` for US listings."""
+    try:
+        import yfinance as yf
+
+        cal = yf.Ticker(symbol).calendar
+        if not isinstance(cal, Mapping):
+            return None, None
+        ex_date = _to_iso_date(cal.get("Ex-Dividend Date"))
+        pay_date = _to_iso_date(cal.get("Dividend Date"))
+        return ex_date, pay_date
+    except Exception as exc:
+        log.debug("yfinance calendar unavailable for %s: %s", symbol, exc)
+        return None, None
 
 
 def _sync_single_source(
@@ -205,6 +241,17 @@ def _sync_single_source(
 
     upserted_bars = upsert_bars(settings.market_db, source.key, bars_to_write)
     upserted_actions = upsert_corporate_actions(settings.market_db, source.key, actions_to_write)
+    if norm_ccy == "USD" and "." not in symbol:
+        ex_date, pay_date = _fetch_upcoming_us_dividend(symbol)
+        if ex_date or pay_date:
+            upsert_upcoming_dividend(
+                settings.market_db,
+                source_key=source.key,
+                ex_date=ex_date,
+                pay_date=pay_date,
+                provider=provider_label,
+                updated_at=now_iso,
+            )
     final_status = "ok" if (upserted_bars > 0 or latest_existing) else "error"
     upsert_instrument(
         settings.market_db,

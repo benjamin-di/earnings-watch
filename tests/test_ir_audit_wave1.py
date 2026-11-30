@@ -341,7 +341,7 @@ def test_same_day_dividend_and_cmd_conference_dedupe() -> None:
     k_generic = same_day_dedupe_key(EventType.DIVIDEND, "2026-interim-dividend", day)
     k_ex = same_day_dedupe_key(EventType.DIVIDEND, "2026-interim-ex-dividend", day)
     k_record = same_day_dedupe_key(EventType.DIVIDEND, "2026-interim-record-dividend", day)
-    assert k_generic == k_ex
+    assert k_generic != k_ex
     assert k_ex != k_record
 
     k_cmd = same_day_dedupe_key(EventType.CMD, "2026", date(2026, 10, 15))

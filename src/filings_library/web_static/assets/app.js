@@ -87,6 +87,7 @@ const state = {
   companyCalendar: null,
   companyNews: null,
   companyMarket: null,
+  companyCapitalReturns: null,
   marketRange: "1y",
   marketChartOpen: false,
   activeArticle: null,
@@ -662,18 +663,20 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   state.companyCalendar = null;
   state.companyNews = null;
   state.companyMarket = null;
+  state.companyCapitalReturns = null;
   state.activeArticle = null;
   state.articleLoading = false;
   updateUrl(replaceUrl);
   const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
   let docsError = null;
-  const [docsData, calData, mktData] = await Promise.all([
+  const [docsData, calData, mktData, capData] = await Promise.all([
     apiGet(`/api/documents?${qs}`).catch((err) => {
       docsError = err?.message || "Failed to load filings";
       return null;
     }),
     apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`).catch(() => ({ unavailable: true })),
     apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(state.marketRange)}`).catch(() => null),
+    apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/capital-returns`).catch(() => null),
   ]);
   if (reqId !== state.companySeq) return;
   if (docsData && Array.isArray(docsData.documents)) {
@@ -687,6 +690,7 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   }
   state.companyCalendar = calData;
   state.companyMarket = mktData;
+  state.companyCapitalReturns = capData;
   if (state.companyTab === "news") {
     loadCompanyNews(sourceKey);
   } else if (state.companyTab === "financials") {
@@ -1118,6 +1122,25 @@ function renderMarketHeaderStrip(marketData) {
     return `<span class="mkt-chip"><em>${esc(label)}</em> <strong class="mkt-delta ${cls}">${esc(formatSignedPct(val))}</strong></span>`;
   };
   const mcap = formatMarketCap(s.market_cap, ccy);
+  const yieldChip =
+    s.ttm_yield_pct != null
+      ? `<span class="mkt-chip" title="${esc(s.ttm_dividend != null ? `TTM dividend: ${ccy ? ccy + " " : ""}${s.ttm_dividend}` : "TTM dividend yield")}"><em>Yield</em> <strong>${esc(Number(s.ttm_yield_pct).toFixed(2))}%</strong></span>`
+      : "";
+  const activeBuybacks = Array.isArray(state.companyCapitalReturns?.active_buybacks)
+    ? state.companyCapitalReturns.active_buybacks
+    : [];
+  const topBuyback = activeBuybacks[0] || null;
+  const buybackChip = topBuyback
+    ? (() => {
+        const bAmt =
+          topBuyback.authorized_amount != null
+            ? formatMarketCap(topBuyback.authorized_amount, topBuyback.currency || "")
+            : "";
+        const bEnd = topBuyback.window_end ? ` thru ${topBuyback.window_end}` : "";
+        const bText = [bAmt, bEnd.trim()].filter(Boolean).join(" ") || "Active";
+        return `<span class="mkt-chip" title="${esc(topBuyback.window_note || "Active share buyback programme")}"><em>Buyback</em> <strong>${esc(bText)}</strong></span>`;
+      })()
+    : "";
   const rangeBar =
     s.low_52w != null && s.high_52w != null && s.range_52w_pct != null
       ? `<span class="mkt-range" title="52-week range">
@@ -1162,6 +1185,8 @@ function renderMarketHeaderStrip(marketData) {
           ${pill("YTD", s.change_ytd_pct)}
           ${pill("1Y", s.change_1y_pct)}
           ${mcap ? `<span class="mkt-chip"><em>Mkt Cap</em> <strong>${esc(mcap)}</strong></span>` : ""}
+          ${yieldChip}
+          ${buybackChip}
         </div>
         ${rangeBar}
         <div class="mkt-strip-right">
@@ -1172,6 +1197,93 @@ function renderMarketHeaderStrip(marketData) {
       ${chartBlock}
     </div>
   `;
+}
+
+function renderCapitalReturnsSection(capData) {
+  if (!capData) return "";
+  const divs = Array.isArray(capData.dividends) ? capData.dividends : [];
+  const buybacks = Array.isArray(capData.buybacks) ? capData.buybacks : [];
+  const mktUp = capData.upcoming_market_dividend || null;
+  if (!divs.length && !buybacks.length && !mktUp) return "";
+
+  const parts = [];
+  if (divs.length || mktUp) {
+    const rows = divs.slice(0, 12).map((d) => {
+      const amt =
+        d.amount != null
+          ? `${d.currency ? d.currency + " " : ""}${Number(d.amount).toFixed(4).replace(/\.?0+$/, "")}`
+          : "—";
+      const exTxt = d.ex_date
+        ? d.ex_date_basis === "derived_us_t1"
+          ? `${d.ex_date} (est. T+1)`
+          : d.ex_date
+        : "—";
+      const link = isSafeHttpsUrl(d.source_url)
+        ? `<a href="${esc(d.source_url)}" target="_blank" rel="noopener noreferrer" class="event-link">Filing ↗</a>`
+        : "—";
+      return `<tr>
+        <td class="mono">${esc(exTxt)}</td>
+        <td class="mono">${esc(d.pay_date || "—")}</td>
+        <td class="mono">${esc(amt)}</td>
+        <td><span class="badge badge-muted">${esc(formatEventType(d.kind || "regular"))}</span></td>
+        <td>${link}</td>
+      </tr>`;
+    });
+    if (!divs.length && mktUp && (mktUp.ex_date || mktUp.pay_date)) {
+      rows.push(`<tr>
+        <td class="mono">${esc(mktUp.ex_date || "—")}</td>
+        <td class="mono">${esc(mktUp.pay_date || "—")}</td>
+        <td class="mono">—</td>
+        <td><span class="badge badge-muted">Secondary</span></td>
+        <td><span class="doc-sub">${esc(mktUp.provider || "market")}</span></td>
+      </tr>`);
+    }
+    if (rows.length) {
+      parts.push(`
+        <div class="events-section">
+          <div class="events-section-head">Dividends <span class="badge badge-muted">${rows.length}</span></div>
+          <div class="filing-table-wrap">
+            <table class="filing-table events-table">
+              <thead><tr><th>Ex-Date</th><th>Pay Date</th><th>Amount</th><th>Type</th><th>Source</th></tr></thead>
+              <tbody>${rows.join("")}</tbody>
+            </table>
+          </div>
+        </div>
+      `);
+    }
+  }
+  if (buybacks.length) {
+    const bRows = buybacks.slice(0, 12).map((b) => {
+      const amt =
+        b.authorized_amount != null ? formatMarketCap(b.authorized_amount, b.currency || "") : "—";
+      const win = [b.window_start || "", b.window_end ? `→ ${b.window_end}` : ""]
+        .filter(Boolean)
+        .join(" ");
+      const winCell = win || b.window_note || "—";
+      const link = isSafeHttpsUrl(b.source_url)
+        ? `<a href="${esc(b.source_url)}" target="_blank" rel="noopener noreferrer" class="event-link">Filing ↗</a>`
+        : "—";
+      return `<tr>
+        <td class="mono">${esc(b.announced_date || "—")}</td>
+        <td><span class="badge badge-muted">${esc(formatEventType(b.event_kind || "announced"))}</span></td>
+        <td class="mono">${esc(amt)}</td>
+        <td class="mono">${esc(winCell)}</td>
+        <td>${link}</td>
+      </tr>`;
+    });
+    parts.push(`
+      <div class="events-section">
+        <div class="events-section-head">Share Buybacks <span class="badge badge-muted">${bRows.length}</span></div>
+        <div class="filing-table-wrap">
+          <table class="filing-table events-table">
+            <thead><tr><th>Date</th><th>Milestone</th><th>Authorization</th><th>Window</th><th>Source</th></tr></thead>
+            <tbody>${bRows.join("")}</tbody>
+          </table>
+        </div>
+      </div>
+    `);
+  }
+  return parts.join("");
 }
 
 function renderEarningsReactionsSection(marketData) {
@@ -1694,6 +1806,10 @@ export function renderCompanyEventsHtml(calendarData) {
   const reactionsHtml = renderEarningsReactionsSection(state.companyMarket);
   if (reactionsHtml) {
     sections.push(reactionsHtml);
+  }
+  const capitalReturnsHtml = renderCapitalReturnsSection(state.companyCapitalReturns);
+  if (capitalReturnsHtml) {
+    sections.push(capitalReturnsHtml);
   }
   if (irAssets.length) {
     sections.push(`

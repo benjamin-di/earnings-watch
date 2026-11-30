@@ -251,6 +251,24 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_data_args(p_rebuild)
     p_rebuild.add_argument("--json", action="store_true", dest="as_json")
 
+    # backfill-capital-returns
+    p_capret = sub.add_parser(
+        "backfill-capital-returns",
+        help="Deterministically extract dividend declarations and buyback events from stored filings",
+    )
+    _add_common_data_args(p_capret)
+    p_capret.add_argument(
+        "--source-key",
+        default=None,
+        help="Optional source_key to restrict backfill to one company",
+    )
+    p_capret.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Extract and report counts without writing to SQLite",
+    )
+    p_capret.add_argument("--json", action="store_true", dest="as_json")
+
     # backup
     p_backup = sub.add_parser("backup", help="Create a verified SQLite online backup")
     p_backup.add_argument("out_dir", help="Destination directory for dated online backup")
@@ -448,6 +466,87 @@ def _cmd_rebuild_fts(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
+    from filings_library.capital_returns import (
+        extract_buyback_events,
+        extract_dividend_declarations,
+        is_us_domestic_issuer,
+    )
+
+    store, _cas = _open_store_and_cas(args.data_dir)
+    try:
+        clauses = ["form_family IN ('current_report', 'results_release')"]
+        params: list[Any] = []
+        if args.source_key:
+            clauses.append("source_key = ?")
+            params.append(str(args.source_key))
+        rows = store.conn.execute(
+            f"""
+            SELECT document_id, source_key, form_type, form_family, title,
+                   filing_date, source_url, source_sha256
+            FROM documents
+            WHERE {" AND ".join(clauses)}
+            ORDER BY source_key ASC,
+                     CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END ASC,
+                     document_id ASC
+            """,
+            params,
+        ).fetchall()
+
+        company_cache: dict[str, Any] = {}
+        docs_scanned = 0
+        dividends_extracted = 0
+        buybacks_extracted = 0
+        dividends_stored = 0
+        buybacks_stored = 0
+
+        for row in rows:
+            docs_scanned += 1
+            doc_id = str(row["document_id"])
+            sk = str(row["source_key"])
+            if sk not in company_cache:
+                company_cache[sk] = store.get_company(sk)
+            company = company_cache[sk]
+            sections = store.get_sections(doc_id)
+            markdown = "\n\n".join(s.markdown for s in sections)
+            if not markdown.strip():
+                continue
+            doc_meta = dict(row)
+            is_us = is_us_domestic_issuer(company, form_type=str(row["form_type"] or ""))
+            divs = extract_dividend_declarations(doc_meta, markdown, is_us_issuer=is_us)
+            bbs = extract_buyback_events(doc_meta, markdown)
+            dividends_extracted += len(divs)
+            buybacks_extracted += len(bbs)
+            if not args.dry_run:
+                if divs:
+                    dividends_stored += store.upsert_dividend_declarations(divs)
+                if bbs:
+                    buybacks_stored += store.upsert_buyback_events(bbs)
+
+        payload = {
+            "dry_run": bool(args.dry_run),
+            "source_key": args.source_key,
+            "documents_scanned": docs_scanned,
+            "dividends_extracted": dividends_extracted,
+            "buybacks_extracted": buybacks_extracted,
+            "dividends_stored": dividends_stored,
+            "buybacks_stored": buybacks_stored,
+        }
+        _print_output(
+            payload,
+            as_json=args.as_json,
+            text_formatter=lambda d: (
+                f"Scanned {d['documents_scanned']} doc(s): "
+                f"dividends={d['dividends_extracted']} (stored={d['dividends_stored']}), "
+                f"buybacks={d['buybacks_extracted']} (stored={d['buybacks_stored']})"
+                + (" [dry-run]" if d["dry_run"] else "")
+            ),
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_backup(args: argparse.Namespace) -> int:
     import fcntl
     import hashlib
@@ -589,6 +688,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "status": _cmd_status,
         "export-md": _cmd_export_md,
         "rebuild-fts": _cmd_rebuild_fts,
+        "backfill-capital-returns": _cmd_backfill_capital_returns,
         "backup": _cmd_backup,
         "serve": _cmd_serve,
         "extractor": _cmd_extractor,

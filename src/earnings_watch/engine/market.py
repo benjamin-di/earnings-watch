@@ -366,6 +366,8 @@ def build_market_summary(
             "as_of": None,
             "change_1d_pct": None,
             "change_ytd_pct": None,
+            "ttm_dividend": None,
+            "ttm_yield_pct": None,
             "market_cap": (instrument or {}).get("market_cap"),
             "provider": (instrument or {}).get("provider") or None,
         }
@@ -373,6 +375,33 @@ def build_market_summary(
     metrics = compute_returns_and_range(series)
     currency = str((instrument or {}).get("currency") or series[-1].get("currency") or "")
     provider = str(series[-1].get("provider") or (instrument or {}).get("provider") or "")
+
+    latest_date = date.fromisoformat(str(series[-1]["trade_date"]))
+    cutoff_date = latest_date - timedelta(days=365)
+    ttm_divs: list[float] = []
+    for act in actions:
+        if str(act.get("kind") or "") != "dividend":
+            continue
+        adate_raw = str(act.get("action_date") or "").strip()
+        if not adate_raw:
+            continue
+        try:
+            adate = date.fromisoformat(adate_raw)
+        except ValueError:
+            continue
+        if not (cutoff_date < adate <= latest_date):
+            continue
+        val = float(act.get("value") or 0.0)
+        if math.isfinite(val) and val > 0:
+            ttm_divs.append(val)
+    ttm_dividend: float | None = round(sum(ttm_divs), 4) if ttm_divs else None
+    close_val = metrics["close"]
+    ttm_yield_pct: float | None = (
+        round((ttm_dividend / close_val) * 100.0, 2)
+        if (ttm_dividend is not None and close_val is not None and close_val > 0)
+        else None
+    )
+
     return {
         "status": status,
         "market_symbol": (instrument or {}).get("market_symbol") or None,
@@ -387,6 +416,8 @@ def build_market_summary(
         "high_52w": metrics["high_52w"],
         "low_52w": metrics["low_52w"],
         "range_52w_pct": metrics["range_52w_pct"],
+        "ttm_dividend": ttm_dividend,
+        "ttm_yield_pct": ttm_yield_pct,
         "market_cap": (instrument or {}).get("market_cap"),
         "provider": provider or None,
     }

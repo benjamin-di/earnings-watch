@@ -6,10 +6,12 @@ import asyncio
 import json
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
+from datetime import date
 from typing import Any, Literal, Protocol, TypeVar
 
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
 from filings_library.adapters.sec_edgar import query_facts, search_concepts
+from filings_library.capital_returns import derive_active_buybacks
 from filings_library.cas import ContentAddressedStore
 from filings_library.financials import (
     PeriodicityKind,
@@ -882,5 +884,81 @@ class FilingsService:
                 "coverage_summary": coverage_summary,
                 "companies": issuer_reports,
             }
+
+        return await self._run_db(_query)
+
+    async def get_company_capital_returns(
+        self,
+        subject: str,
+        source_key: str,
+    ) -> dict[str, Any]:
+        """Return dividend declarations, buyback events, and active buybacks for one authorized issuer."""
+        allowed = await self._allowed_keys(subject)
+
+        def _query() -> dict[str, Any]:
+            resolved = self._resolve_identifier_sync(allowed, source_key)
+            if resolved is None:
+                raise DocumentNotFoundError(f"Company not found: {source_key}")
+            dividends = self._store.list_dividend_declarations([resolved])
+            buybacks = self._store.list_buyback_events([resolved])
+            active_buybacks = derive_active_buybacks(buybacks)
+            return {
+                "source_key": resolved,
+                "dividends": dividends,
+                "buybacks": buybacks,
+                "active_buybacks": active_buybacks,
+            }
+
+        return await self._run_db(_query)
+
+    async def list_capital_returns_summary(
+        self,
+        subject: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Return per-source active buybacks and next upcoming dividend for `subject`'s scope."""
+        allowed = await self._allowed_keys(subject)
+
+        def _query() -> dict[str, dict[str, Any]]:
+            if not allowed:
+                return {}
+            keys = sorted(allowed)
+            today_iso = date.today().isoformat()
+            dividends = self._store.list_dividend_declarations(keys, limit=1000)
+            buybacks = self._store.list_buyback_events(keys, limit=1000)
+            active_buybacks = derive_active_buybacks(buybacks)
+
+            active_by_source: dict[str, list[dict[str, Any]]] = {}
+            for bb in active_buybacks:
+                sk = str(bb.get("source_key") or "")
+                if sk:
+                    active_by_source.setdefault(sk, []).append(bb)
+
+            next_div_by_source: dict[str, dict[str, Any]] = {}
+            upcoming_divs = [
+                d
+                for d in dividends
+                if str(
+                    d.get("ex_date")
+                    or d.get("record_date")
+                    or d.get("pay_date")
+                    or d.get("dedupe_date")
+                    or ""
+                )
+                >= today_iso
+                or (d.get("pay_date") and str(d["pay_date"]) >= today_iso)
+            ]
+            upcoming_divs.sort(key=lambda d: str(d.get("dedupe_date") or "9999-12-31"))
+            for d in upcoming_divs:
+                sk = str(d.get("source_key") or "")
+                if sk and sk not in next_div_by_source:
+                    next_div_by_source[sk] = d
+
+            summary: dict[str, dict[str, Any]] = {}
+            for sk in sorted(set(active_by_source) | set(next_div_by_source)):
+                summary[sk] = {
+                    "active_buybacks": active_by_source.get(sk, []),
+                    "next_dividend": next_div_by_source.get(sk),
+                }
+            return summary
 
         return await self._run_db(_query)

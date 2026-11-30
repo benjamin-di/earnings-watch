@@ -29,8 +29,10 @@ def desired(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         exact = (
             event.get("release_time") and event.get("release_tz") and not event.get("timing_issue")
         )
-        title = f"{event['ticker']} {event['period']} {event['type']}"
-        if event["status"] == "expected":
+        title = str(event.get("calendar_title") or "").strip() or (
+            f"{event['ticker']} {event['period']} {event['type']}"
+        )
+        if event["status"] == "expected" and not title.startswith("[Est.]"):
             title = f"[Est.] {title}"
         body_lines = [event["evidence"], event["source_url"]]
         precision = event.get("date_precision")

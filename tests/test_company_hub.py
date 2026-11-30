@@ -104,6 +104,7 @@ def test_preferences_zero_migration_validation_and_news_mute(seeded):
         "weekly_brief": False,
         "urgent": False,
         "hour": 8,
+        "dividend_calendar_mode": "ex_and_pay",
         "news_digest": False,
         "news_cadence": "twice_daily",
         "news_weekdays_only": False,

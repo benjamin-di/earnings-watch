@@ -630,6 +630,36 @@ def create(settings: Settings) -> FastMCP:
                     "avg_abs_earnings_move_pct": mkt_payload["avg_abs_earnings_move_pct"],
                     "recent_reactions": mkt_payload["reactions"][:4],
                 }
+        if settings.filings_data_dir is not None or settings.market_db.is_file():
+            cap_divs: list[dict[str, Any]] = []
+            cap_buybacks: list[dict[str, Any]] = []
+            cap_active: list[dict[str, Any]] = []
+            if settings.filings_data_dir is not None:
+                filings_db = settings.filings_data_dir / "filings.sqlite3"
+                if filings_db.is_file():
+                    try:
+                        from filings_library.capital_returns import derive_active_buybacks
+                        from filings_library.store import FilingsStore
+
+                        cap_divs = FilingsStore.read_dividend_declarations_readonly(
+                            filings_db, source_keys=[source_key], limit=20
+                        )
+                        cap_buybacks = FilingsStore.read_buyback_events_readonly(
+                            filings_db, source_keys=[source_key], limit=20
+                        )
+                        cap_active = derive_active_buybacks(cap_buybacks)
+                    except Exception:
+                        pass
+            from .store.market import read_upcoming_dividend
+
+            mkt_up_div = read_upcoming_dividend(settings.market_db, source_key)
+            if cap_divs or cap_buybacks or mkt_up_div:
+                brief["capital_returns"] = {
+                    "dividends": cap_divs[:12],
+                    "buybacks": cap_buybacks[:12],
+                    "active_buybacks": cap_active,
+                    "upcoming_market_dividend": mkt_up_div,
+                }
         return brief
 
     @server.tool(
