@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.32.0] - 2026-11-30
+
+### Added
+- `filings_library`: add deterministic native-text PDF primary financial statement extractor (`printed_numbers.py`, `pdf_statements.py`) supporting `-layout` with `-raw` fallback, explicit IFRS selection, multi-page continuations, unlabeled section subtotals, stack-reduction sums/differences, canonical subtotal-family keys, and strict tie-out gating.
+- `filings_library`: add deterministic Excel databook Balance Sheet extractor (`databook_statements.py`) emitting Contract A `statement_tree.json` with indent hierarchy and disambiguated duplicate labels.
+- `filings_library`: add guarded `filings-library repair-asx-html` CLI command and ASX `displayAnnouncement.do` `pdfURL` resolution with terms-gate HTML rejection.
+- `filings_library`: add half-year/YTD `interim` periodicity, tree-level `form_family` gating, `source_precision` tie-out tolerance, and row-level `locator` click-through in `statement_stitcher.py` and the Financials UI.
+
+### Fixed
+- `filings_library/databook_extract`: isolate consolidated `Group` sheet from divisional segment sheets to prevent standardized metric collisions.
+- `filings_library/cli`: extend `backfill-statements` to scan all issuers (including non-CIK/LEI HKEX, ASX, and databook issuers) with version-aware re-sync.
+
+### Upgrade
+- Action required: none (run `filings-library repair-asx-html` + `sync` for ASX gate-page cleanup, and `filings-library backfill-statements` to populate PDF/databook statement trees immediately; worker also syncs incrementally).
+- Rollback: compatible with 0.31.0 (zero schema changes).
+
 ## [0.31.0] - 2026-11-30
 
 ### Added
