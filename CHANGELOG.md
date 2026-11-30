@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.29.2] - 2026-11-30
+
+### Fixed
+- `filings_library/capital_returns`: exclude daily share-cancellation notices past Form 6-K cover boilerplate, require concrete program attributes before emitting buyback events, require dividend/per-share context on extracted dividend amounts, and reject implausibly far-future (>400d) deal/debt dates.
+- `filings_library/cli`: add `--rebuild` flag to `filings-library backfill-capital-returns` to clear stale extracted rows before re-running.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.29.1.
+
 ## [0.29.1] - 2026-11-30
 
 ### Fixed
