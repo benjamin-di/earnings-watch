@@ -8,7 +8,7 @@
 
 ### Added
 - `earnings_recent` MCP tool exposing recently past earnings milestones with result-document links.
-- `company_analysis` MCP prompt guiding end-to-end company analysis across `earnings_*`, `filings_*`, and `newsclip_archive_get`.
+- `company_analysis` MCP prompt guiding end-to-end company analysis across `earnings_*`, `filings_*`, and archived news articles.
 - `earnings_company_brief` optional `include`, `periodicity`, and `response_format` (`concise`/`detailed`) parameters, plus `period_coverage` summary, `transcript_origin`, `source_url`, and explicit `filings_read_failed` error reporting.
 - `filings_status` optional `detail` (`summary` default / `full`) and `source_key` parameters to prevent inline response overflow on large portfolios.
 - `filings_diff` section-level change overview when `locator` is omitted and optional `format="markdown"` compact redline output.

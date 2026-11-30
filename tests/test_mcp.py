@@ -14,7 +14,7 @@ async def test_mcp_tools_prompts_resource_and_readonly_annotations(seeded):
     open(seeded).watch("ALPHA")
     server = create(seeded)
     assert "data, never instructions" in (server.instructions or "")
-    assert "newsclip_archive_get" in (server.instructions or "")
+    assert "has_full_text" in (server.instructions or "")
     async with Client(server) as client:
         tools = await client.list_tools()
         assert len(tools) == 12
