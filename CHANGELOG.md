@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.30.3] - 2026-11-30
+
+### Fixed
+- `earnings_watch/service`: mark past read-time merged dividend events with `status="past"` so historical declarations (2016–present) do not flood ICS calendar feeds, and deduplicate same-day milestones preferring declarations with a per-share amount.
+- `filings_library/capital_returns`: filter out quarterly buyback execution progress updates (`repurchased and cancelled a further`, `we purchased around`, `executed approximately`) and require buyback context while skipping `remaining` / `returned to shareholders` amounts.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.30.2.
+
 ## [0.30.2] - 2026-11-30
 
 ### Fixed
