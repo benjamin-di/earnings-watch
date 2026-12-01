@@ -206,6 +206,8 @@ def infer_verified_calculations(
 
     stack: list[int] = []
     for i, row in enumerate(data_rows):
+        if row.get("_memo"):
+            continue
         target = row["_nums"]
         matched_terms: list[tuple[int, float]] | None = None
 

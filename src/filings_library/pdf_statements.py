@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-2"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-3"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _MONTH_MAP: dict[str, int] = {
@@ -109,13 +109,14 @@ _STMT_HEADING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _OTHER_STMT_HEADING_RE = re.compile(
     r"(?:consolidated\s+(?:condensed\s+)?statement[s]?\s+of\s+(?:changes\s+in\s+equity|comprehensive\s+income)\b"
+    r"|statement[s]?\s+of\s+consolidated\s+(?:changes\s+in\s+equity|comprehensive\s+income)\b"
     r"|notes\s+to\s+the\s+(?:condensed\s+)?(?:consolidated\s+)?(?:interim\s+)?financial\s+(?:statements|information|report))",
     re.IGNORECASE,
 )
 
 _STOP_SECTION_RE = re.compile(
     r"^(?:other\s+comprehensive\s+(?:income|loss)|earnings\s*/?\s*\(?loss\)?\s*per\s+share"
-    r"|loss\s*/?\s*\(?earnings\)?\s*per\s+share|basic\s+and\s+diluted\b"
+    r"|loss\s*/?\s*\(?earnings\)?\s*per\s+share|basic\s+and\s+diluted\b|basic\s+eps\b"
     r"|the\s+(?:accompanying\s+)?notes\s+(?:on\s+page|form\s+an\s+integral))",
     re.IGNORECASE,
 )
@@ -453,21 +454,28 @@ def _detect_period_columns(
 
     total_cols = len(year_tokens)
 
-    # For Balance Sheet, each column can have its own month/day ("30 June 2026" vs "31 December 2025")
+    # For Balance Sheet, each column can have its own month/day ("30 June 2026", "31.12.2025")
     col_dates: list[str] = []
     if stmt_kind == "bs":
         # Collect explicit month/day mentions from the 2 lines above or on year_line_idx
         date_zone = " ".join(header_lines[max(0, year_line_idx - 2) : year_line_idx + 1])
         day_months: list[tuple[int, int]] = []
-        for m in re.finditer(
-            r"(?:(\d{1,2})\s+([a-z]+)|([a-z]+)\s+(\d{1,2}))", date_zone, re.IGNORECASE
-        ):
-            if m.group(1) and m.group(2).lower() in _MONTH_MAP:
-                mo = _MONTH_MAP[m.group(2).lower()]
-                day_months.append((mo, min(int(m.group(1)), _MONTH_DAYS[mo])))
-            elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
-                mo = _MONTH_MAP[m.group(3).lower()]
-                day_months.append((mo, min(int(m.group(4)), _MONTH_DAYS[mo])))
+        dotted_dates = list(re.finditer(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b", date_zone))
+        if len(dotted_dates) >= 2:
+            for dm in dotted_dates:
+                dy_i, mo_i = int(dm.group(1)), int(dm.group(2))
+                if 1 <= mo_i <= 12:
+                    day_months.append((mo_i, min(dy_i, _MONTH_DAYS[mo_i])))
+        else:
+            for m in re.finditer(
+                r"(?:(\d{1,2})\s+([a-z]+)|([a-z]+)\s+(\d{1,2}))", date_zone, re.IGNORECASE
+            ):
+                if m.group(1) and m.group(2).lower() in _MONTH_MAP:
+                    mo = _MONTH_MAP[m.group(2).lower()]
+                    day_months.append((mo, min(int(m.group(1)), _MONTH_DAYS[mo])))
+                elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
+                    mo = _MONTH_MAP[m.group(3).lower()]
+                    day_months.append((mo, min(int(m.group(4)), _MONTH_DAYS[mo])))
         for i, yr in enumerate(year_tokens):
             if i < len(day_months):
                 mo, dy = day_months[i]
@@ -535,6 +543,24 @@ def _split_label_and_values(
     return raw_label, [(tok, val) for _, tok, val in found_right]
 
 
+def _strip_trailing_variance_columns(lines: list[str]) -> list[str]:
+    """Truncate trailing `Changes / amount / %` variance columns when detected in the page header."""
+    cut_col: int | None = None
+    for ln in lines[:16]:
+        yrs = list(re.finditer(r"\b20\d{2}\b", ln))
+        if len(yrs) < 2:
+            continue
+        last_yr_end = yrs[-1].end()
+        m_chg = re.search(r"\bChanges?\b", ln[last_yr_end:], re.IGNORECASE)
+        if m_chg:
+            col_start = last_yr_end + m_chg.start()
+            cut_col = max(last_yr_end + 1, col_start - 4)
+            break
+    if cut_col is None:
+        return lines
+    return [ln[:cut_col].rstrip() for ln in lines]
+
+
 def _parse_statement_pages(
     pages: Sequence[tuple[str, str]],
     *,
@@ -548,13 +574,16 @@ def _parse_statement_pages(
         return None
 
     first_text = pages[0][1]
-    first_lines = first_text.splitlines()
+    raw_first_lines = first_text.splitlines()
+    raw_header_text = "\n".join(
+        ln for ln in raw_first_lines[:22] if ln.strip() and not ln.strip().startswith("<!--")
+    )
+    first_lines = _strip_trailing_variance_columns(raw_first_lines)
 
     # Collect header block from top 22 lines of page 1
     header_lines = [
         ln for ln in first_lines[:22] if ln.strip() and not ln.strip().startswith("<!--")
     ]
-    header_text = "\n".join(header_lines)
     title = ""
     for ln in header_lines[:4]:
         if any(pat.search(ln) for _, pat in _STMT_HEADING_PATTERNS):
@@ -567,7 +596,7 @@ def _parse_statement_pages(
             "cf": "Consolidated Statement of Cash Flows",
         }[stmt_kind]
 
-    currency, scale = detect_currency_and_scale(header_text, default_currency=default_currency)
+    currency, scale = detect_currency_and_scale(raw_header_text, default_currency=default_currency)
     selected_periods, total_cols, sel_idx = _detect_period_columns(
         header_lines,
         stmt_kind=stmt_kind,
@@ -588,7 +617,7 @@ def _parse_statement_pages(
     for page_idx, (locator, text) in enumerate(pages):
         if stop_hit:
             break
-        lines = text.splitlines()
+        lines = _strip_trailing_variance_columns(text.splitlines())
         in_body = False
         for ln_idx, line in enumerate(lines):
             stripped = line.strip()
@@ -648,11 +677,17 @@ def _parse_statement_pages(
                     for k in range(len(selected_periods))
                 ]
 
+                is_memo = (not is_unlabeled_subtotal) and bool(
+                    re.match(r"^(?:[a-z]\)|of\s+which:|-\s+)", full_label, re.IGNORECASE)
+                )
+
                 parsed_rows.append(
                     {
                         "concept": concept,
                         "label": full_label,
-                        "depth": 0 if is_total else (1 if active_section else 0),
+                        "depth": 2
+                        if is_memo
+                        else (0 if is_total else (1 if active_section else 0)),
                         "is_abstract": False,
                         "is_total": is_total,
                         "parent_concept": f"pdf:{stmt_kind}:{active_section}:header"
@@ -661,6 +696,7 @@ def _parse_statement_pages(
                         "values": values_payload,
                         "_section": active_section,
                         "_unlabeled": is_unlabeled_subtotal,
+                        "_memo": is_memo,
                         "_nums": scaled_vals,
                     }
                 )

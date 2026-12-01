@@ -60,6 +60,10 @@ _PNL_KEYWORDS = (
     "statement of operations",
     "statements of income",
     "statement of income",
+    "statements of (loss) income",
+    "statement of (loss) income",
+    "statements of income (loss)",
+    "statement of income (loss)",
     "income statement",
     "statements of earnings",
     "statement of earnings",
@@ -138,7 +142,7 @@ def discover_primary_statement_roles(filing_summary_xml: bytes) -> dict[str, dic
     found: dict[str, tuple[int, dict[str, str]]] = {}
     for idx, rep in enumerate(root.findall(".//Report")):
         menu_cat = (rep.findtext("MenuCategory") or "").strip()
-        if menu_cat != "Statements":
+        if menu_cat not in ("Statements", "Uncategorized"):
             continue
         short_name = (rep.findtext("ShortName") or "").strip()
         role = (rep.findtext("Role") or "").strip()
@@ -147,9 +151,13 @@ def discover_primary_statement_roles(filing_summary_xml: bytes) -> dict[str, dic
         kind = _classify_statement_short_name(short_name)
         if kind is None:
             continue
-        # Prefer explicit "consolidated" statements, pure P&L over combined P&L+OCI, then earliest
+        # Prefer explicit MenuCategory="Statements" over "Uncategorized", then "consolidated",
+        # pure P&L over combined P&L+OCI, then earliest report position.
         low = short_name.lower()
-        priority = (0 if "consolidated" in low else 2) + (1 if "comprehensive" in low else 0)
+        cat_prio = 0 if menu_cat == "Statements" else 10
+        priority = (
+            cat_prio + (0 if "consolidated" in low else 2) + (1 if "comprehensive" in low else 0)
+        )
         rank = priority * 10_000 + idx
         prev = found.get(kind)
         if prev is None or rank < prev[0]:
