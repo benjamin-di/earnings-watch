@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-1"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-2"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _MONTH_MAP: dict[str, int] = {
@@ -312,8 +312,16 @@ def _classify_page_heading(text: str) -> str | None:
     head = " ".join(head_lines[:6])
     if not head:
         return None
-    # Skip table of contents pages
-    if "...." in text[:1500] or "contents" in head.lower():
+    # Skip table of contents, footnote schedules, management reclassified tables, and reconciliations
+    head_low = head.lower()
+    if (
+        "...." in text[:1500]
+        or "contents" in head_low
+        or "notes to the" in head_low
+        or "information on the consolidated" in head_low
+        or "reclassified" in head_low
+        or "reconciliation between" in head_low
+    ):
         return None
     # Skip standalone "Statement of Comprehensive Income" without Profit or Loss
     if re.search(r"statement\s+of\s+comprehensive\s+income", head, re.I) and not re.search(
@@ -724,6 +732,23 @@ def _parse_statement_pages(
     }
 
 
+def _resolve_fiscal_period_end(raw_period: str, fy_end_month: int = 12) -> str:
+    """Resolve ISO date or fiscal-year label (`FY2025`, `2025FY`) to ISO `YYYY-MM-DD`."""
+    iso = sanitize_filed_date(raw_period)
+    if iso:
+        return iso
+    s = (raw_period or "").strip().upper()
+    m = re.match(r"^(?:FY\s*(\d{4})|(\d{4})\s*FY)$", s)
+    if not m:
+        return ""
+    yr = int(m.group(1) or m.group(2))
+    mo = max(1, min(12, int(fy_end_month or 12)))
+    day = _MONTH_DAYS.get(mo, 31)
+    if mo == 2 and (yr % 4 == 0 and (yr % 100 != 0 or yr % 400 == 0)):
+        day = 29
+    return f"{yr:04d}-{mo:02d}-{day:02d}"
+
+
 def _exceeds_filing_date(period_end: str, filing_date: str, *, grace_days: int = 7) -> bool:
     """Return True if `period_end` is more than `grace_days` after `filing_date`."""
     if not period_end or not filing_date:
@@ -959,22 +984,35 @@ def sync_pdf_statement_trees_for_company(
     for doc in rows:
         doc_id = str(doc["document_id"])
         doc_family = str(doc["form_family"] or "")
-        doc_period_end = sanitize_filed_date(str(doc["period_end"] or ""))
-        if doc_family == "annual_report" and doc_period_end and doc_period_end in covered_xbrl_ends:
-            continue
+        doc_period_end = _resolve_fiscal_period_end(
+            str(doc["period_end"] or ""), company.fy_end_month
+        )
         existing = store.get_filing_statement_tree(doc_id)
+        ex_method: str | None = None
+        ex_version: str | None = None
         if existing is not None:
             ex_sha = str(existing.get("tree_sha256") or "")
             if ex_sha and cas.has(ex_sha):
                 try:
                     ex_tree = json.loads(cas.get_bytes(ex_sha).decode("utf-8"))
                     ex_method = ex_tree.get("source_method")
-                    if ex_method is None or ex_method in _HIGHER_PRIORITY_METHODS:
-                        continue
-                    if ex_tree.get("extractor_version") == PDF_TREE_EXTRACTOR_VERSION:
-                        continue
+                    ex_version = ex_tree.get("extractor_version")
                 except Exception:
                     pass
+
+        if doc_family == "annual_report" and doc_period_end and doc_period_end in covered_xbrl_ends:
+            if existing is not None and ex_method == "pdf_layout":
+                with store.transaction():
+                    store.conn.execute(
+                        "DELETE FROM filing_statement_trees WHERE document_id = ?", (doc_id,)
+                    )
+            continue
+
+        if existing is not None:
+            if ex_method is None or ex_method in _HIGHER_PRIORITY_METHODS:
+                continue
+            if ex_version == PDF_TREE_EXTRACTOR_VERSION:
+                continue
 
         doc_filing_date = sanitize_filed_date(str(doc["filing_date"] or ""))
         if not doc_filing_date or (
@@ -1007,6 +1045,15 @@ def sync_pdf_statement_trees_for_company(
         )
         if tree is None:
             store.append_document_warning(doc_id, "pdf_statements:quarantined_no_verified_tables")
+            continue
+
+        inferred_pe = sanitize_filed_date(str(tree.get("period_end") or ""))
+        if doc_family == "annual_report" and inferred_pe and inferred_pe in covered_xbrl_ends:
+            if existing is not None and ex_method == "pdf_layout":
+                with store.transaction():
+                    store.conn.execute(
+                        "DELETE FROM filing_statement_trees WHERE document_id = ?", (doc_id,)
+                    )
             continue
 
         tree_bytes = json.dumps(tree, ensure_ascii=False, sort_keys=True).encode("utf-8")

@@ -296,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("FILINGS_SEC_USER_AGENT"),
         help="SEC EDGAR User-Agent with contact email (env: FILINGS_SEC_USER_AGENT)",
     )
+    p_stmts.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-extraction of existing SEC/ESEF statement trees (recommended with --source-key)",
+    )
     p_stmts.add_argument("--json", action="store_true", dest="as_json")
 
     # prune-statement-trees
@@ -667,6 +672,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                             cas,
                             user_agent=args.sec_user_agent,
                             max_filings=args.max_filings_per_company,
+                            force=bool(args.force),
                         )
                     except Exception as exc:
                         errors.append(f"{comp.source_key}/sec: {exc}")
@@ -677,6 +683,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                             store,
                             cas,
                             max_filings=args.max_filings_per_company,
+                            force=bool(args.force),
                         )
                     except Exception as exc:
                         errors.append(f"{comp.source_key}/esef: {exc}")

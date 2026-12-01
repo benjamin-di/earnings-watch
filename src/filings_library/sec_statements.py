@@ -372,7 +372,7 @@ def extract_statement_facts_from_instance_xml(
         local_to_targets[c.split(":", 1)[-1]].add(c)
 
     ns_to_prefix: dict[str, str] = {}
-    contexts: dict[str, dict[str, str]] = {}
+    contexts: dict[str, dict[str, Any]] = {}
     units: dict[str, str] = {}
     facts_by_concept: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
@@ -393,19 +393,46 @@ def extract_statement_facts_from_instance_xml(
             if tag == ctx_tag:
                 ctx_id = elem.attrib.get("id", "")
                 if ctx_id:
-                    # Exclude any context with dimensional segment or scenario members
-                    has_dim = False
+                    # Prefer non-dimensional contexts, with a single-member consolidated
+                    # dei:LegalEntityAxis fallback (case-insensitive, e.g. db:ConsolidatedBankEntityMember
+                    # / db:consolidatedBankEntityMember) when issuers tag primary statements there.
+                    explicit_members: list[tuple[str, str]] = []
+                    has_typed_dim = False
                     for sub in elem.iter():
                         local_sub = sub.tag.rsplit("}", 1)[-1].lower()
-                        if local_sub in ("explicitmember", "typedmember", "segment"):
-                            if local_sub == "segment":
-                                if len(sub) > 0:
-                                    has_dim = True
-                                    break
-                            else:
-                                has_dim = True
-                                break
-                    if not has_dim:
+                        if local_sub == "typedmember":
+                            has_typed_dim = True
+                            break
+                        if local_sub == "explicitmember":
+                            explicit_members.append(
+                                (
+                                    str(sub.attrib.get("dimension") or "").strip(),
+                                    (sub.text or "").strip(),
+                                )
+                            )
+                    is_nondim = (not has_typed_dim) and (len(explicit_members) == 0)
+                    is_consolidated_legal_entity = False
+                    if (not has_typed_dim) and len(explicit_members) == 1:
+                        dim_s, mem_s = explicit_members[0]
+                        dim_local = dim_s.rsplit(":", 1)[-1].lower()
+                        mem_local = mem_s.rsplit(":", 1)[-1].lower()
+                        if (
+                            dim_local == "legalentityaxis"
+                            and "consolidated" in mem_local
+                            and not any(
+                                ex in mem_local
+                                for ex in (
+                                    "parent",
+                                    "standalone",
+                                    "eliminat",
+                                    "guarantor",
+                                    "subsidiar",
+                                )
+                            )
+                        ):
+                            is_consolidated_legal_entity = True
+
+                    if is_nondim or is_consolidated_legal_entity:
                         period = elem.find(f"{{{_XBRLI_NS}}}period")
                         if period is not None:
                             instant = period.findtext(f"{{{_XBRLI_NS}}}instant")
@@ -417,6 +444,7 @@ def extract_statement_facts_from_instance_xml(
                                     "start": "",
                                     "end": end_iso,
                                     "duration": "instant",
+                                    "is_nondim": is_nondim,
                                 }
                             elif start and end:
                                 s_iso = start.strip()[:10]
@@ -427,6 +455,7 @@ def extract_statement_facts_from_instance_xml(
                                         "start": s_iso,
                                         "end": e_iso,
                                         "duration": dur,
+                                        "is_nondim": is_nondim,
                                     }
                 elem.clear()
                 continue
@@ -513,6 +542,7 @@ def extract_statement_facts_from_instance_xml(
                     "val": val,
                     "unit": unit_name,
                     "decimals": decimals,
+                    "_is_nondim": bool(ctx.get("is_nondim", True)),
                 }
             )
             elem.clear()
@@ -520,6 +550,7 @@ def extract_statement_facts_from_instance_xml(
         return dict(facts_by_concept)
 
     # Deduplicate identical (start, end, duration, unit) keeping highest precision (largest decimals)
+    # first, then preferring non-dimensional contexts over consolidated LegalEntityAxis fallback.
     deduped: dict[str, list[dict[str, Any]]] = {}
     for concept, items in facts_by_concept.items():
         by_slot: dict[tuple[str, str, str, str], dict[str, Any]] = {}
@@ -532,13 +563,21 @@ def extract_statement_facts_from_instance_xml(
             )
             prev = by_slot.get(slot)
             cur_dec = fact_item["decimals"] if fact_item["decimals"] is not None else -999
-            prev_dec = (
-                prev["decimals"] if (prev is not None and prev["decimals"] is not None) else -999
+            cur_rank = (cur_dec, 1 if fact_item.get("_is_nondim", True) else 0)
+            prev_rank = (
+                (
+                    prev["decimals"] if prev["decimals"] is not None else -999,
+                    1 if prev.get("_is_nondim", True) else 0,
+                )
+                if prev is not None
+                else (-1000, -1)
             )
-            if prev is None or cur_dec > prev_dec:
+            if prev is None or cur_rank > prev_rank:
                 by_slot[slot] = fact_item
         deduped[concept] = sorted(
-            by_slot.values(), key=lambda x: (x["end"], x["duration"]), reverse=True
+            ({k: v for k, v in f.items() if k != "_is_nondim"} for f in by_slot.values()),
+            key=lambda x: (x["end"], x["duration"]),
+            reverse=True,
         )
 
     return deduped
@@ -674,7 +713,7 @@ def build_filing_statement_tree(
     }
 
 
-SEC_TREE_EXTRACTOR_VERSION = "1.1.0"
+SEC_TREE_EXTRACTOR_VERSION = "1.2.0"
 
 
 def _find_linkbase_files(index_items: Sequence[Mapping[str, Any]]) -> dict[str, str]:
@@ -846,6 +885,42 @@ async def sync_sec_statement_trees_for_company(
             stmt_kinds = sorted((tree.get("statements") or {}).keys())
             if not stmt_kinds:
                 continue
+
+            # Same-form-type row-coverage regression guard (excludes amendments)
+            ft_upper = str(r["form_type"] or "").strip().upper()
+            if ft_upper and not ft_upper.endswith("/A"):
+                prior_rows = store.list_filing_statement_trees(company.source_key, limit=20)
+                for pmr in prior_rows:
+                    if str(pmr.get("document_id") or "") == doc_id:
+                        continue
+                    if str(pmr.get("form_type") or "").strip().upper() != ft_upper:
+                        continue
+                    psha = str(pmr.get("tree_sha256") or "")
+                    if not psha or not cas.has(psha):
+                        continue
+                    try:
+                        ptree = json.loads(cas.get_bytes(psha).decode("utf-8"))
+                    except Exception:
+                        continue
+                    for k, pblock in (ptree.get("statements") or {}).items():
+                        p_cnt = sum(
+                            1
+                            for row in (pblock.get("rows") or ())
+                            if not row.get("is_abstract") and row.get("values")
+                        )
+                        if p_cnt < 10:
+                            continue
+                        cblock = (tree.get("statements") or {}).get(k) or {}
+                        c_cnt = sum(
+                            1
+                            for row in (cblock.get("rows") or ())
+                            if not row.get("is_abstract") and row.get("values")
+                        )
+                        if c_cnt < p_cnt * 0.5:
+                            store.append_document_warning(
+                                doc_id, f"sec_statements:coverage_drop_{k}"
+                            )
+                    break
 
             tree_bytes = json.dumps(tree, separators=(",", ":")).encode("utf-8")
             tree_sha = cas.put_bytes(tree_bytes)

@@ -533,11 +533,11 @@ def test_per_period_xbrl_gate_and_prune_cli_dry_run_then_apply(tmp_path: Path) -
     assert sync_pdf_statement_trees_for_company(company, store, cas) == 0
     store.close()
 
-    # Dry-run prune leaves all 3 trees intact
+    # Dry-run prune leaves the remaining 2 trees intact (sync_pdf already auto-deleted doc-pdf-dup24)
     rc_dry = cli_main(["prune-statement-trees", "--data-dir", str(tmp_path), "--json"])
     assert rc_dry == 0
     store2 = FilingsStore(tmp_path / "filings.sqlite3")
-    assert len(store2.list_filing_statement_trees("eu-bank", limit=10)) == 3
+    assert len(store2.list_filing_statement_trees("eu-bank", limit=10)) == 2
     store2.close()
 
     # Apply prune removes the 2 bad/duplicate PDF trees and keeps the ESEF tree
