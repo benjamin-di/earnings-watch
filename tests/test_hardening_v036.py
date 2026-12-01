@@ -25,21 +25,21 @@ def test_sec_consolidated_legal_entity_axis_case_insensitive_and_decimals_preced
         xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
         xmlns:ifrs-full="https://xbrl.ifrs.org/taxonomy/2025-03-27/ifrs-full"
         xmlns:dei="http://xbrl.sec.gov/dei/2025"
-        xmlns:db="http://www.db.com/20251231">
+        xmlns:ext="http://example.com/20251231">
       <xbrli:unit id="eur"><xbrli:measure>iso4217:EUR</xbrli:measure></xbrli:unit>
 
       <!-- Non-dimensional rounded Assets (-9) -->
       <xbrli:context id="c_nondim_25">
-        <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001159508</xbrli:identifier></xbrli:entity>
+        <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0000000001</xbrli:identifier></xbrli:entity>
         <xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>
       </xbrli:context>
 
       <!-- FY25 uppercase ConsolidatedBankEntityMember (-6 precise Assets + CashFlow) -->
       <xbrli:context id="c_cons_25">
         <xbrli:entity>
-          <xbrli:identifier scheme="http://www.sec.gov/CIK">0001159508</xbrli:identifier>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0000000001</xbrli:identifier>
           <xbrli:segment>
-            <xbrldi:explicitMember dimension="dei:LegalEntityAxis">db:ConsolidatedBankEntityMember</xbrldi:explicitMember>
+            <xbrldi:explicitMember dimension="dei:LegalEntityAxis">ext:ConsolidatedBankEntityMember</xbrldi:explicitMember>
           </xbrli:segment>
         </xbrli:entity>
         <xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>
@@ -48,9 +48,9 @@ def test_sec_consolidated_legal_entity_axis_case_insensitive_and_decimals_preced
       <!-- FY24 lowercase consolidatedBankEntityMember -->
       <xbrli:context id="c_cons_24">
         <xbrli:entity>
-          <xbrli:identifier scheme="http://www.sec.gov/CIK">0001159508</xbrli:identifier>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0000000001</xbrli:identifier>
           <xbrli:segment>
-            <xbrldi:explicitMember dimension="dei:LegalEntityAxis">db:consolidatedBankEntityMember</xbrldi:explicitMember>
+            <xbrldi:explicitMember dimension="dei:LegalEntityAxis">ext:consolidatedBankEntityMember</xbrldi:explicitMember>
           </xbrli:segment>
         </xbrli:entity>
         <xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate><xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period>
@@ -59,9 +59,9 @@ def test_sec_consolidated_legal_entity_axis_case_insensitive_and_decimals_preced
       <!-- Parent-only member must be rejected -->
       <xbrli:context id="c_parent_25">
         <xbrli:entity>
-          <xbrli:identifier scheme="http://www.sec.gov/CIK">0001159508</xbrli:identifier>
+          <xbrli:identifier scheme="http://www.sec.gov/CIK">0000000001</xbrli:identifier>
           <xbrli:segment>
-            <xbrldi:explicitMember dimension="dei:LegalEntityAxis">db:ConsolidatedParentEntityMember</xbrldi:explicitMember>
+            <xbrldi:explicitMember dimension="dei:LegalEntityAxis">ext:ConsolidatedParentEntityMember</xbrldi:explicitMember>
           </xbrli:segment>
         </xbrli:entity>
         <xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period>
