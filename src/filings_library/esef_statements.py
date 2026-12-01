@@ -241,9 +241,8 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
                     or "incomestatement" in lower
                 )
                 if (
-                    ("comprehensive" in lower or "gesamtergebnis" in lower or "oci" in lower)
-                    and not is_profit_or_loss_uri
-                ):
+                    "comprehensive" in lower or "gesamtergebnis" in lower or "oci" in lower
+                ) and not is_profit_or_loss_uri:
                     score -= 5
                 if score >= 2:
                     pnl_candidates.append((score, len(concepts), role))
