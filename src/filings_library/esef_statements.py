@@ -104,7 +104,7 @@ IFRS_STANDARD_LABELS: dict[str, str] = {
     "ifrs-full:IncreaseDecreaseInCashAndCashEquivalents": "Net change in cash and cash equivalents",
 }
 
-ESEF_TREE_EXTRACTOR_VERSION = "2.0.0"
+ESEF_TREE_EXTRACTOR_VERSION = "2.0.1"
 
 _ESEF_TITLES: dict[str, str] = {
     "pnl": "Consolidated Income Statement",
@@ -225,13 +225,25 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
                     score += 3
                 if (
                     "ifrs-full:Revenue" in concepts
+                    or "ifrs-full:RevenueFromInterest" in concepts
+                    or "ifrs-full:InterestRevenueExpense" in concepts
                     or "ifrs-full:InterestRevenueCalculatedUsingEffectiveInterestMethod" in concepts
                     or "ifrs-full:NetInterestIncome" in concepts
                 ):
                     score += 3
+                if "ifrs-full:IncomeStatementAbstract" in concepts:
+                    score += 2
                 if "ifrs-full:ProfitLoss" in concepts:
                     score += 2
-                if "comprehensive" in lower or "gesamtergebnis" in lower:
+                is_profit_or_loss_uri = (
+                    "profitorloss" in lower
+                    or "profit_or_loss" in lower
+                    or "incomestatement" in lower
+                )
+                if (
+                    ("comprehensive" in lower or "gesamtergebnis" in lower or "oci" in lower)
+                    and not is_profit_or_loss_uri
+                ):
                     score -= 5
                 if score >= 2:
                     pnl_candidates.append((score, len(concepts), role))

@@ -87,6 +87,34 @@ def test_esef_pnl_excludes_statement_of_changes_in_equity() -> None:
     assert roles["pnl"]["role"] == "http://example.com/role/ConsolidatedIncomeStatement"
 
 
+def test_esef_pnl_accepts_comprehensive_income_profit_or_loss_role() -> None:
+    """IFRS 'Statementofcomprehensiveincomeprofitorloss...' role must beat pure OCI and equity roles."""
+    pre_xml = _make_pre_xml(
+        {
+            "http://example.com/role/Statementofcomprehensiveincomeprofitorlossbyfunctionofexpense": [
+                "ifrs-full:IncomeStatementAbstract",
+                "ifrs-full:RevenueFromInterest",
+                "ifrs-full:ProfitLossBeforeTax",
+                "ifrs-full:ProfitLoss",
+            ],
+            "http://example.com/role/StatementofcomprehensiveincomeOCIcomponentspresentednetoftax": [
+                "ifrs-full:StatementOfComprehensiveIncomeAbstract",
+                "ifrs-full:ProfitLoss",
+                "ifrs-full:ComponentsOfEquityAxis",
+            ],
+            "http://example.com/role/StatementofchangesinequityStatement": [
+                "ifrs-full:StatementOfChangesInEquityAbstract",
+                "ifrs-full:ProfitLoss",
+            ],
+        }
+    )
+    roles = discover_esef_primary_statement_roles(pre_xml)
+    assert (
+        roles["pnl"]["role"]
+        == "http://example.com/role/Statementofcomprehensiveincomeprofitorlossbyfunctionofexpense"
+    )
+
+
 def test_esef_split_balance_sheet_merges_assets_and_equity_liabilities() -> None:
     """Split Assets-only (Aktiva) + EquityAndLiabilities-only (Passiva) roles merge into bs."""
     pre_xml = _make_pre_xml(

@@ -670,7 +670,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         )
                     except Exception as exc:
                         errors.append(f"{comp.source_key}/sec: {exc}")
-                if comp.lei and not comp.sec_cik:
+                if comp.lei:
                     try:
                         n_comp += await sync_esef_statement_trees_for_company(
                             comp,
