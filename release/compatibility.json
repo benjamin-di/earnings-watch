@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.36.0",
+  "version": "0.37.0",
   "state": {
     "change": "none",
     "from": "earnings-v3+filings-v1-financials",

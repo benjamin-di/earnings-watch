@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.37.0] - 2026-12-01
+
+### Fixed
+- `filings_library/sec_statements`: admit `MenuCategory="Uncategorized"` behind `"Statements"` in `discover_primary_statement_roles` and recognize `"Statements of (Loss) Income"` / `"Statements of Income (Loss)"` titles (Fixes #26).
+- `filings_library/pdf_statements` & `statement_tieout`: support Italian bank PDF primary statements with European `DD.MM.YYYY` dotted dates, trailing `Changes / amount / %` variance-column truncation (while preserving right-aligned currency/scale headers), `a)/b)/of which:` memo exclusion from subtotal sums, and `"Statement of consolidated comprehensive income"` continuation stops (`pdf-layout-3`, Fixes #25).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.36.0 (zero schema changes).
+
 ## [0.36.0] - 2026-12-01
 
 ### Added
