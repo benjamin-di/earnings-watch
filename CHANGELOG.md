@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.35.0] - 2026-12-01
+
+### Added
+- `filings_library/esef_statements` & `sec_statements`: stamp `source_method` (`esef_xbrl` / `sec_xbrl`) and explicit extractor versions (`2.0.0` / `1.1.0`) on emitted statement trees, with automatic ESEF rebuilds on version mismatch and a `force` option.
+- `filings_library/cli`: add `filings-library prune-statement-trees [--apply]` (default dry-run) to list or remove superseded duplicate PDF/HTML annual trees and mis-dated PDF trees.
+
+### Fixed
+- `filings_library/esef_statements`: exclude Statement of Changes in Equity roles from P&L discovery (scoring P&L candidates on `ProfitLossBeforeTax`, `IncomeTaxExpenseContinuingOperations`, and `Revenue`) and merge split Assets-only + Equity&Liabilities-only roles into a unified Balance Sheet.
+- `filings_library/statement_stitcher`: enforce coverage-based single-filing period ownership (highest-ranked filing achieving >= 80% of widest cell coverage owns each period column exclusively) and prune sparse `< 25%` ghost columns.
+- `filings_library/pdf_statements`, `html_statements`, `worker`, & `cli`: protect legacy `source_method=None` XBRL trees from PDF/HTML overwrites, align worker and CLI on full-tree per-period XBRL gating, and quarantine undated or future-dated PDF statements (`period_end > filing_date + 7d`).
+
+### Upgrade
+- Action required: run `filings-library backfill-statements` to automatically rebuild ESEF trees to version `2.0.0`, and review `filings-library prune-statement-trees` (dry-run) before applying cleanup of legacy duplicate/mis-dated trees.
+- Rollback: compatible with 0.34.0 (zero schema changes).
+
 ## [0.34.0] - 2026-12-01
 
 ### Added
