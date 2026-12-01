@@ -104,11 +104,34 @@ IFRS_STANDARD_LABELS: dict[str, str] = {
     "ifrs-full:IncreaseDecreaseInCashAndCashEquivalents": "Net change in cash and cash equivalents",
 }
 
+ESEF_TREE_EXTRACTOR_VERSION = "2.0.0"
+
 _ESEF_TITLES: dict[str, str] = {
     "pnl": "Consolidated Income Statement",
     "bs": "Consolidated Balance Sheet",
     "cf": "Consolidated Statement of Cash Flows",
 }
+
+_EQUITY_CHANGES_ROLE_TOKENS = (
+    "changesinequity",
+    "changes_in_equity",
+    "changes-in-equity",
+    "statementofchangesinequity",
+    "eigenkapitalveraender",
+    "eigenkapitalverander",
+    "variationsdescapitaux",
+    "variazionidelpatrimonio",
+)
+
+_EQUITY_CHANGES_CONCEPTS = frozenset(
+    {
+        "ifrs-full:StatementOfChangesInEquityAbstract",
+        "ifrs-full:ComponentsOfEquityAxis",
+        "ifrs-full:StatementOfChangesInEquityTable",
+        "ifrs-full:IssueOfEquity",
+        "ifrs-full:IncreaseDecreaseThroughTransfersAndOtherChangesEquity",
+    }
+)
 
 _EXCLUDED_ROLE_CODES = (
     "000000",
@@ -128,7 +151,7 @@ _EXCLUDED_ROLE_CODES = (
 )
 
 
-def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str, str]]:
+def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str, Any]]:
     """Discover primary `pnl`, `bs`, `cf` role URIs from an ESEF `*_pre.xml` linkbase."""
     try:
         root = ET.fromstring(pre_xml)
@@ -147,7 +170,7 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
                 concept = frag.replace("_", ":", 1) if "_" in frag else frag
                 concepts_by_role[role].add(concept)
 
-    roles_out: dict[str, dict[str, str]] = {}
+    roles_out: dict[str, dict[str, Any]] = {}
 
     # Pass 1: standard IFRS numeric role codes (language-independent)
     for role, concepts in concepts_by_role.items():
@@ -162,32 +185,69 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
             roles_out["cf"] = {"role": role, "title": _ESEF_TITLES["cf"]}
 
     # Pass 2: anchor-concept fallback for issuers with custom role URIs
+    pnl_candidates: list[tuple[int, int, str]] = []
+    assets_only_candidates: list[tuple[int, str]] = []
+    liab_eq_only_candidates: list[tuple[int, str]] = []
+
     for role, concepts in sorted(concepts_by_role.items(), key=lambda kv: len(kv[1]), reverse=True):
         lower = role.lower()
         if any(code in lower for code in _EXCLUDED_ROLE_CODES) or "anchoring" in lower:
             continue
-        if (
-            "bs" not in roles_out
-            and "ifrs-full:Assets" in concepts
-            and (
-                "ifrs-full:Equity" in concepts
-                or "ifrs-full:Liabilities" in concepts
-                or "ifrs-full:EquityAndLiabilities" in concepts
-            )
-        ):
+        is_equity_changes = any(tok in lower for tok in _EQUITY_CHANGES_ROLE_TOKENS) or bool(
+            concepts & _EQUITY_CHANGES_CONCEPTS
+        )
+        has_assets = "ifrs-full:Assets" in concepts or (
+            "ifrs-full:AssetsAbstract" in concepts and len(concepts) >= 5
+        )
+        has_eq_liab = (
+            "ifrs-full:Equity" in concepts
+            or "ifrs-full:Liabilities" in concepts
+            or "ifrs-full:EquityAndLiabilities" in concepts
+        )
+        if "bs" not in roles_out and has_assets and has_eq_liab and not is_equity_changes:
             roles_out["bs"] = {"role": role, "title": _ESEF_TITLES["bs"]}
         elif "cf" not in roles_out and (
             "ifrs-full:CashFlowsFromUsedInOperatingActivities" in concepts
             or "ifrs-full:CashFlowsFromUsedInInvestingActivities" in concepts
         ):
             roles_out["cf"] = {"role": role, "title": _ESEF_TITLES["cf"]}
-        elif "pnl" not in roles_out and (
-            "ifrs-full:ProfitLoss" in concepts
-            or "ifrs-full:ProfitLossBeforeTax" in concepts
-            or "ifrs-full:Revenue" in concepts
-            or "ifrs-full:InterestRevenueCalculatedUsingEffectiveInterestMethod" in concepts
-        ):
-            roles_out["pnl"] = {"role": role, "title": _ESEF_TITLES["pnl"]}
+        elif not is_equity_changes:
+            if "bs" not in roles_out:
+                if has_assets and not has_eq_liab:
+                    assets_only_candidates.append((len(concepts), role))
+                elif "ifrs-full:EquityAndLiabilities" in concepts and not has_assets:
+                    liab_eq_only_candidates.append((len(concepts), role))
+            if "pnl" not in roles_out:
+                score = 0
+                if "ifrs-full:ProfitLossBeforeTax" in concepts:
+                    score += 4
+                if "ifrs-full:IncomeTaxExpenseContinuingOperations" in concepts:
+                    score += 3
+                if (
+                    "ifrs-full:Revenue" in concepts
+                    or "ifrs-full:InterestRevenueCalculatedUsingEffectiveInterestMethod" in concepts
+                    or "ifrs-full:NetInterestIncome" in concepts
+                ):
+                    score += 3
+                if "ifrs-full:ProfitLoss" in concepts:
+                    score += 2
+                if "comprehensive" in lower or "gesamtergebnis" in lower:
+                    score -= 5
+                if score >= 2:
+                    pnl_candidates.append((score, len(concepts), role))
+
+    if "pnl" not in roles_out and pnl_candidates:
+        pnl_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        roles_out["pnl"] = {"role": pnl_candidates[0][2], "title": _ESEF_TITLES["pnl"]}
+
+    if "bs" not in roles_out and assets_only_candidates and liab_eq_only_candidates:
+        assets_only_candidates.sort(reverse=True)
+        liab_eq_only_candidates.sort(reverse=True)
+        roles_out["bs"] = {
+            "role": assets_only_candidates[0][1],
+            "extra_roles": [liab_eq_only_candidates[0][1]],
+            "title": _ESEF_TITLES["bs"],
+        }
 
     return roles_out
 
@@ -270,6 +330,8 @@ def build_esef_statement_tree(
     if not roles_by_kind:
         return {
             "schema": 1,
+            "source_method": "esef_xbrl",
+            "extractor_version": ESEF_TREE_EXTRACTOR_VERSION,
             "accession": fxo_id,
             "document_id": document_id,
             "form_type": "ESEF",
@@ -278,7 +340,11 @@ def build_esef_statement_tree(
             "statements": {},
         }
 
-    role_uris = {info["role"] for info in roles_by_kind.values()}
+    role_uris: set[str] = set()
+    for role_info in roles_by_kind.values():
+        role_uris.add(str(role_info["role"]))
+        for extra in role_info.get("extra_roles") or ():
+            role_uris.add(str(extra))
     pre_by_role = parse_presentation_linkbase(pre_xml, role_uris)
     cal_by_role = parse_calculation_linkbase(cal_xml, role_uris)
     labels_map = parse_label_linkbase(lab_xml) if lab_xml else {}
@@ -296,9 +362,13 @@ def build_esef_statement_tree(
         info = roles_by_kind.get(kind)
         if not info:
             continue
-        role = info["role"]
-        pre_rows = pre_by_role.get(role) or []
-        calcs = cal_by_role.get(role) or []
+        role = str(info["role"])
+        kind_roles = [role, *(str(r) for r in (info.get("extra_roles") or ()))]
+        pre_rows: list[dict[str, Any]] = []
+        calcs: list[dict[str, Any]] = []
+        for kr in kind_roles:
+            pre_rows.extend(pre_by_role.get(kr) or [])
+            calcs.extend(cal_by_role.get(kr) or [])
         calc_parents = {str(c["parent"]) for c in calcs}
 
         assembled_rows: list[dict[str, Any]] = []
@@ -344,6 +414,8 @@ def build_esef_statement_tree(
 
     return {
         "schema": 1,
+        "source_method": "esef_xbrl",
+        "extractor_version": ESEF_TREE_EXTRACTOR_VERSION,
         "accession": fxo_id,
         "document_id": document_id,
         "form_type": "ESEF",
@@ -381,6 +453,7 @@ async def sync_esef_statement_trees_for_company(
     max_filings: int = 6,
     min_interval_seconds: float = DEFAULT_MIN_INTERVAL_SECONDS,
     timeout: float = 45.0,
+    force: bool = False,
 ) -> int:
     """Fetch ESEF linkbases via HTTP Range and store Contract A statement trees for one LEI issuer."""
     lei = (company.lei or "").strip()
@@ -423,8 +496,19 @@ async def sync_esef_statement_trees_for_company(
         if doc_row is None:
             continue
         doc_id = str(doc_row["document_id"])
-        if store.get_filing_statement_tree(doc_id) is not None:
-            continue
+        existing = store.get_filing_statement_tree(doc_id)
+        if existing is not None and not force:
+            ex_sha = str(existing.get("tree_sha256") or "")
+            if ex_sha and cas.has(ex_sha):
+                try:
+                    ex_tree = json.loads(cas.get_bytes(ex_sha).decode("utf-8"))
+                    if (
+                        ex_tree.get("source_method") == "esef_xbrl"
+                        and ex_tree.get("extractor_version") == ESEF_TREE_EXTRACTOR_VERSION
+                    ):
+                        continue
+                except Exception:
+                    pass
         filed = sanitize_filed_date(str(doc_row["filing_date"] or ""))
         pending.append((fxo_id, period_end, facts_sha, doc_id, filed))
 
@@ -522,7 +606,7 @@ async def sync_esef_statement_trees_for_company(
                 source_sha256=tree_sha,
                 kind=ArtifactKind.STATEMENT_TREE,
                 converter_id="esef-linkbase-statements",
-                converter_version="1.0.0",
+                converter_version=ESEF_TREE_EXTRACTOR_VERSION,
                 artifact_sha256=tree_sha,
                 byte_size=len(tree_bytes),
             )

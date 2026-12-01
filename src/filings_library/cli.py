@@ -298,6 +298,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stmts.add_argument("--json", action="store_true", dest="as_json")
 
+    # prune-statement-trees
+    p_prune = sub.add_parser(
+        "prune-statement-trees",
+        help="List (default dry-run) or remove superseded duplicate and mis-dated statement trees",
+    )
+    _add_common_data_args(p_prune)
+    p_prune.add_argument(
+        "--source-key",
+        default=None,
+        help="Optional source_key to restrict pruning to one company",
+    )
+    p_prune.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually delete matching rows from filing_statement_trees (default: dry-run)",
+    )
+    p_prune.add_argument("--json", action="store_true", dest="as_json")
+
     # repair-asx-html
     p_asx = sub.add_parser(
         "repair-asx-html",
@@ -706,20 +724,8 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     errors.append(f"{comp.source_key}/databook: {exc}")
 
-                # Deterministic PDF statements for issuers without SEC/ESEF XBRL trees
-                existing_trees = store.list_filing_statement_trees(comp.source_key, limit=1)
-                has_xbrl = False
-                if existing_trees:
-                    ex_sha = str(existing_trees[0].get("tree_sha256") or "")
-                    if ex_sha and cas.has(ex_sha):
-                        try:
-                            ex_method = json.loads(cas.get_bytes(ex_sha).decode("utf-8")).get(
-                                "source_method"
-                            )
-                            has_xbrl = ex_method in {"sec_xbrl", "esef_xbrl"} or ex_method is None
-                        except Exception:
-                            pass
-                if not has_xbrl and not comp.sec_cik:
+                # Deterministic PDF statements (per-period XBRL gate inside sync_pdf_statement_trees_for_company)
+                if not comp.sec_cik:
                     try:
                         n_comp += sync_pdf_statement_trees_for_company(
                             comp,
@@ -731,7 +737,9 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         errors.append(f"{comp.source_key}/pdf: {exc}")
 
                 # Deterministic HTML pipe-table statements (424B4/S-1/F-1/6-K) when XBRL trees are absent
-                if not has_xbrl:
+                from filings_library.pdf_statements import has_any_xbrl_statement_tree
+
+                if not has_any_xbrl_statement_tree(store, cas, comp.source_key):
                     try:
                         n_comp += sync_html_statement_trees_for_company(
                             comp,
@@ -915,6 +923,110 @@ def _cmd_extractor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prune_statement_trees(args: argparse.Namespace) -> int:
+    """List (default dry-run) or delete superseded duplicate and mis-dated statement trees."""
+    from filings_library.financials import sanitize_filed_date
+    from filings_library.pdf_statements import _exceeds_filing_date, xbrl_covered_period_ends
+
+    data_dir = Path(args.data_dir)
+    store = FilingsStore(data_dir / "filings.sqlite3")
+    cas = ContentAddressedStore(data_dir)
+    try:
+        if args.source_key:
+            source_keys = [str(args.source_key)]
+        else:
+            source_keys = sorted(
+                {
+                    str(r["source_key"])
+                    for r in store.conn.execute(
+                        "SELECT DISTINCT source_key FROM filing_statement_trees"
+                    ).fetchall()
+                }
+            )
+
+        candidates: list[dict[str, Any]] = []
+        for sk in source_keys:
+            covered_xbrl = xbrl_covered_period_ends(store, cas, sk)
+            rows = store.conn.execute(
+                """
+                SELECT t.document_id, t.form_type, t.filing_date, t.period_end, t.tree_sha256,
+                       d.form_family, d.filing_date AS doc_filing_date, d.period_end AS doc_period_end,
+                       d.title
+                FROM filing_statement_trees t
+                LEFT JOIN documents d ON d.document_id = t.document_id
+                WHERE t.source_key = ?
+                ORDER BY t.period_end DESC, t.filing_date DESC
+                """,
+                (sk,),
+            ).fetchall()
+            for r in rows:
+                sha = str(r["tree_sha256"] or "")
+                method: str | None = None
+                if sha and cas.has(sha):
+                    try:
+                        method = json.loads(cas.get_bytes(sha).decode("utf-8")).get("source_method")
+                    except Exception:
+                        method = None
+                if method is None or method in {"sec_xbrl", "esef_xbrl"}:
+                    continue
+
+                doc_id = str(r["document_id"])
+                form_family = str(r["form_family"] or "")
+                doc_fd = sanitize_filed_date(str(r["doc_filing_date"] or r["filing_date"] or ""))
+                eff_pe = sanitize_filed_date(str(r["period_end"] or r["doc_period_end"] or ""))
+
+                reason: str | None = None
+                if method == "pdf_layout" and (
+                    not doc_fd or (eff_pe and _exceeds_filing_date(eff_pe, doc_fd))
+                ):
+                    reason = "invalid_or_future_period_date"
+                elif (
+                    method in {"pdf_layout", "sec_html_table"}
+                    and form_family == "annual_report"
+                    and eff_pe
+                    and eff_pe in covered_xbrl
+                ):
+                    reason = "superseded_by_xbrl_annual"
+
+                if reason:
+                    candidates.append(
+                        {
+                            "source_key": sk,
+                            "document_id": doc_id,
+                            "form_type": str(r["form_type"] or ""),
+                            "form_family": form_family,
+                            "source_method": method,
+                            "filing_date": doc_fd or "undated",
+                            "period_end": eff_pe or "",
+                            "title": str(r["title"] or "")[:80],
+                            "reason": reason,
+                        }
+                    )
+
+        deleted = 0
+        if args.apply and candidates:
+            with store.transaction():
+                for c in candidates:
+                    cur = store.conn.execute(
+                        "DELETE FROM filing_statement_trees WHERE document_id = ?",
+                        (c["document_id"],),
+                    )
+                    deleted += int(cur.rowcount or 0)
+
+        _print_output(
+            {
+                "dry_run": not bool(args.apply),
+                "candidate_count": len(candidates),
+                "deleted": deleted,
+                "candidates": candidates,
+            },
+            as_json=args.as_json,
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -928,6 +1040,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "rebuild-fts": _cmd_rebuild_fts,
         "backfill-capital-returns": _cmd_backfill_capital_returns,
         "backfill-statements": _cmd_backfill_statements,
+        "prune-statement-trees": _cmd_prune_statement_trees,
         "repair-asx-html": _cmd_repair_asx_html,
         "backup": _cmd_backup,
         "serve": _cmd_serve,

@@ -484,9 +484,10 @@ def stitch_as_reported_statement(
         if lp not in idx_by_label_parent:
             idx_by_label_parent[lp] = row_idx
 
-    # Collect observations per (row_idx, period_key) preferring authoritative form family then latest filing_date
-    # For quarterly CF standalone mode, also accumulate raw (fy, fp, dur) per row_idx
-    cell_rank: dict[tuple[int, str], tuple[int, str, str]] = {}
+    # Collect candidate cells per (period_key, doc_id) so each period column is owned by a
+    # single coherent filing (highest-ranked filing achieving >= 80% of best cell coverage).
+    # For quarterly CF standalone mode, also accumulate raw (fy, fp, dur) per row_idx.
+    period_doc_candidates: dict[str, dict[str, dict[str, Any]]] = {}
     cf_ytd_slots: dict[tuple[int, int, str, str], tuple[tuple[int, str, str], dict[str, Any]]] = {}
     period_meta_map: dict[str, dict[str, Any]] = {}
     calcs_by_period: dict[str, list[dict[str, Any]]] = {}
@@ -603,10 +604,33 @@ def stitch_as_reported_statement(
                             )
                     continue
 
-                prev_rank = cell_rank.get((matched_idx, pkey))
-                if prev_rank is None or rank > prev_rank:
-                    cell_rank[(matched_idx, pkey)] = rank
-                    rows_out[matched_idx]["values"][pkey] = {
+                cand_key = doc_id or f"__anon_{form_type}_{filing_date}"
+                docs_for_p = period_doc_candidates.setdefault(pkey, {})
+                cand = docs_for_p.get(cand_key)
+                pm_rank = (fam_prio, filing_date)
+                if cand is None:
+                    cand = {
+                        "rank": pm_rank,
+                        "cells": {},
+                        "cell_end": {},
+                        "meta": {
+                            "label": pkey,
+                            "period_end": end,
+                            "duration": eff_dur,
+                            "form_type": form_type,
+                            "document_id": doc_id or None,
+                            "tie_out": None,
+                            "_filed": filing_date,
+                            "_prio": fam_prio,
+                        },
+                        "calcs": list(tree_calcs) if tree_calcs else [],
+                        "precision": stmt_precision,
+                    }
+                    docs_for_p[cand_key] = cand
+                prev_end = cand["cell_end"].get(matched_idx, "")
+                if matched_idx not in cand["cells"] or end >= prev_end:
+                    cand["cell_end"][matched_idx] = end
+                    cand["cells"][matched_idx] = {
                         "val": float(v["val"]),
                         "unit": unit,
                         "document_id": doc_id or None,
@@ -618,26 +642,25 @@ def stitch_as_reported_statement(
                         "yoy_pct": None,
                         "tie_out": None,
                     }
-                    prev_pm = period_meta_map.get(pkey)
-                    pm_rank = (fam_prio, filing_date)
-                    if prev_pm is None or pm_rank > (
-                        int(prev_pm.get("_prio") or 0),
-                        str(prev_pm.get("_filed") or ""),
-                    ):
-                        period_meta_map[pkey] = {
-                            "label": pkey,
-                            "period_end": end,
-                            "duration": eff_dur,
-                            "form_type": form_type,
-                            "document_id": doc_id or None,
-                            "tie_out": None,
-                            "_filed": filing_date,
-                            "_prio": fam_prio,
-                        }
-                    if tree_calcs and pm_rank >= calcs_rank_by_period.get(pkey, (-1, "")):
-                        calcs_rank_by_period[pkey] = pm_rank
-                        calcs_by_period[pkey] = list(tree_calcs)
-                        precision_by_period[pkey] = stmt_precision
+                    if end > str(cand["meta"].get("period_end") or ""):
+                        cand["meta"]["period_end"] = end
+
+    # Resolve single-filing coverage-based owner (V2) per period column:
+    # highest-ranked filing with >= 80% of the widest cell coverage for that period.
+    for pkey, docs_for_p in period_doc_candidates.items():
+        if not docs_for_p:
+            continue
+        max_cells = max(len(c["cells"]) for c in docs_for_p.values())
+        min_required = max(1, math.ceil(0.80 * max_cells))
+        eligible = [c for c in docs_for_p.values() if len(c["cells"]) >= min_required]
+        winner = max(eligible, key=lambda c: (c["rank"], len(c["cells"])))
+        for row_idx, cell_obj in winner["cells"].items():
+            rows_out[row_idx]["values"][pkey] = cell_obj
+        period_meta_map[pkey] = winner["meta"]
+        if winner["calcs"]:
+            calcs_rank_by_period[pkey] = winner["rank"]
+            calcs_by_period[pkey] = winner["calcs"]
+            precision_by_period[pkey] = winner["precision"]
 
     # Derive standalone Q1/Q2/Q3 Cash Flow when cf_mode == "standalone"
     if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
@@ -692,8 +715,20 @@ def stitch_as_reported_statement(
                     derived=True,
                 )
 
+    # Prune sparse "ghost" columns (< 25% of widest column's populated cells when widest >= 4)
+    col_counts = {
+        p: sum(1 for r in rows_out if not r["is_abstract"] and p in r["values"])
+        for p in period_meta_map
+    }
+    widest_col = max(col_counts.values()) if col_counts else 0
+    if widest_col >= 4:
+        min_col_cells = max(2, int(widest_col * 0.25))
+        kept_period_keys = [p for p, cnt in col_counts.items() if cnt >= min_col_cells]
+    else:
+        kept_period_keys = list(period_meta_map.keys())
+
     # Select top max_periods newest first
-    all_periods = sorted(period_meta_map.keys(), key=_period_sort_key, reverse=True)
+    all_periods = sorted(kept_period_keys, key=_period_sort_key, reverse=True)
     selected_periods = all_periods[: max(1, int(max_periods))]
 
     # Filter row values to selected periods, infer per-share/shares flags, and drop empty non-abstract rows

@@ -656,7 +656,8 @@ def sync_html_statement_trees_for_company(
             if ex_sha and cas.has(ex_sha):
                 try:
                     ex_tree = json.loads(cas.get_bytes(ex_sha).decode("utf-8"))
-                    if ex_tree.get("source_method") in _HIGHER_PRIORITY_METHODS:
+                    ex_method = ex_tree.get("source_method")
+                    if ex_method is None or ex_method in _HIGHER_PRIORITY_METHODS:
                         continue
                     if ex_tree.get("extractor_version") == HTML_TREE_EXTRACTOR_VERSION:
                         continue

@@ -1405,20 +1405,9 @@ async def sync_once(
         # Deterministic HTML pipe-table statements (424B4/S-1/F-1/6-K) when XBRL trees are absent
         try:
             from filings_library.html_statements import sync_html_statement_trees_for_company
+            from filings_library.pdf_statements import has_any_xbrl_statement_tree
 
-            existing_trees = store.list_filing_statement_trees(company.source_key, limit=1)
-            has_xbrl_tree = False
-            if existing_trees:
-                ex_sha = str(existing_trees[0].get("tree_sha256") or "")
-                if ex_sha and cas.has(ex_sha):
-                    try:
-                        ex_method = json.loads(cas.get_bytes(ex_sha).decode("utf-8")).get(
-                            "source_method"
-                        )
-                        has_xbrl_tree = ex_method in {"sec_xbrl", "esef_xbrl"} or ex_method is None
-                    except Exception:
-                        pass
-            if not has_xbrl_tree:
+            if not has_any_xbrl_statement_tree(store, cas, company.source_key):
                 sync_html_statement_trees_for_company(company, store, cas, max_filings=6)
         except Exception as exc:
             result.errors.append(f"{company.source_key}/html_statements: {exc}")

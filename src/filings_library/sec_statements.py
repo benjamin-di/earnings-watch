@@ -588,6 +588,8 @@ def build_filing_statement_tree(
     if not roles_by_kind:
         return {
             "schema": 1,
+            "source_method": "sec_xbrl",
+            "extractor_version": SEC_TREE_EXTRACTOR_VERSION,
             "accession": accession,
             "document_id": document_id,
             "form_type": form_type,
@@ -661,6 +663,8 @@ def build_filing_statement_tree(
 
     return {
         "schema": 1,
+        "source_method": "sec_xbrl",
+        "extractor_version": SEC_TREE_EXTRACTOR_VERSION,
         "accession": accession,
         "document_id": document_id,
         "form_type": form_type,
@@ -668,6 +672,9 @@ def build_filing_statement_tree(
         "period_end": period_end,
         "statements": statements_out,
     }
+
+
+SEC_TREE_EXTRACTOR_VERSION = "1.1.0"
 
 
 def _find_linkbase_files(index_items: Sequence[Mapping[str, Any]]) -> dict[str, str]:
@@ -702,27 +709,47 @@ async def sync_sec_statement_trees_for_company(
     max_filings: int = 8,
     min_interval_seconds: float = DEFAULT_SEC_MIN_INTERVAL_SECONDS,
     timeout: float = 45.0,
+    force: bool = False,
 ) -> int:
     """Fetch & cache compact `statement_tree.json` artifacts for SEC 10-K/10-Q/20-F filings."""
     if not company.sec_cik:
         return 0
 
     cik = int(company.sec_cik)
-    rows = store.conn.execute(
+    candidate_rows = store.conn.execute(
         """
-        SELECT d.document_id, d.external_id, d.form_type, d.filing_date, d.period_end
+        SELECT d.document_id, d.external_id, d.form_type, d.filing_date, d.period_end,
+               t.tree_sha256
         FROM documents d
         LEFT JOIN filing_statement_trees t ON t.document_id = d.document_id
         WHERE d.source_key = ?
           AND d.adapter = 'sec_edgar'
           AND d.form_type IN ('10-K', '10-K/A', '10-Q', '10-Q/A', '20-F', '20-F/A', '40-F')
-          AND t.document_id IS NULL
         ORDER BY CASE WHEN d.period_end IS NULL OR d.period_end = '' THEN '' ELSE d.period_end END DESC,
                  CASE WHEN d.filing_date = 'undated' THEN '' ELSE d.filing_date END DESC
         LIMIT ?
         """,
-        (company.source_key, max(1, int(max_filings))),
+        (company.source_key, max(1, int(max_filings)) * 4),
     ).fetchall()
+
+    rows = []
+    for r in candidate_rows:
+        ex_sha = str(r["tree_sha256"] or "")
+        if ex_sha and not force:
+            if cas.has(ex_sha):
+                try:
+                    ex_tree = json.loads(cas.get_bytes(ex_sha).decode("utf-8"))
+                    ex_method = ex_tree.get("source_method")
+                    # Preserve existing SEC XBRL trees unless force=True; rebuild if overwritten by non-XBRL
+                    if ex_method in {"sec_xbrl", None}:
+                        continue
+                except Exception:
+                    pass
+            else:
+                continue
+        rows.append(r)
+        if len(rows) >= max(1, int(max_filings)):
+            break
     if not rows:
         return 0
 
@@ -826,7 +853,7 @@ async def sync_sec_statement_trees_for_company(
                 source_sha256=tree_sha,
                 kind=ArtifactKind.STATEMENT_TREE,
                 converter_id="sec-linkbase-statements",
-                converter_version="1.0.0",
+                converter_version=SEC_TREE_EXTRACTOR_VERSION,
                 artifact_sha256=tree_sha,
                 byte_size=len(tree_bytes),
             )

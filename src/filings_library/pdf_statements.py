@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 from collections.abc import Sequence
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from filings_library.financials import sanitize_filed_date
@@ -723,6 +724,60 @@ def _parse_statement_pages(
     }
 
 
+def _exceeds_filing_date(period_end: str, filing_date: str, *, grace_days: int = 7) -> bool:
+    """Return True if `period_end` is more than `grace_days` after `filing_date`."""
+    if not period_end or not filing_date:
+        return False
+    try:
+        pe = date.fromisoformat(period_end[:10])
+        fd = date.fromisoformat(filing_date[:10])
+    except ValueError:
+        return False
+    return (pe - fd).days > grace_days
+
+
+def xbrl_covered_period_ends(
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    source_key: str,
+) -> set[str]:
+    """Return ISO `period_end` dates already backed by an SEC or ESEF XBRL statement tree."""
+    covered: set[str] = set()
+    for mr in store.list_filing_statement_trees(source_key, limit=200):
+        sha = str(mr.get("tree_sha256") or "")
+        if not sha or not cas.has(sha):
+            continue
+        try:
+            tree = json.loads(cas.get_bytes(sha).decode("utf-8"))
+        except Exception:
+            continue
+        method = tree.get("source_method")
+        if method is None or method in _HIGHER_PRIORITY_METHODS:
+            pe = sanitize_filed_date(str(mr.get("period_end") or tree.get("period_end") or ""))
+            if pe:
+                covered.add(pe)
+    return covered
+
+
+def has_any_xbrl_statement_tree(
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    source_key: str,
+) -> bool:
+    """Return True if ANY stored statement tree for `source_key` is SEC or ESEF XBRL."""
+    for mr in store.list_filing_statement_trees(source_key, limit=200):
+        sha = str(mr.get("tree_sha256") or "")
+        if not sha or not cas.has(sha):
+            continue
+        try:
+            method = json.loads(cas.get_bytes(sha).decode("utf-8")).get("source_method")
+        except Exception:
+            continue
+        if method is None or method in _HIGHER_PRIORITY_METHODS:
+            return True
+    return False
+
+
 def extract_pdf_statement_tree(
     sections: Sequence[tuple[str, str]],
     *,
@@ -742,6 +797,9 @@ def extract_pdf_statement_tree(
     when `pdf_bytes` is supplied and `-layout` fails tie-out gating.
     """
     if not sections:
+        return None
+    clean_filing = sanitize_filed_date(filing_date)
+    if not clean_filing:
         return None
 
     # Discover candidate statement page groups (explicitly preferring IFRS over PRC GAAP)
@@ -816,17 +874,44 @@ def extract_pdf_statement_tree(
     if not statements:
         return None
 
+    # Drop any individual value cells whose inferred end date exceeds filing_date by > 7 days
+    for kind in list(statements.keys()):
+        kept_rows: list[dict[str, Any]] = []
+        for r in statements[kind].get("rows") or ():
+            if r.get("is_abstract"):
+                kept_rows.append(r)
+                continue
+            valid_vals = [
+                v
+                for v in (r.get("values") or ())
+                if not _exceeds_filing_date(str(v.get("end") or ""), clean_filing)
+            ]
+            if valid_vals:
+                kept_rows.append({**r, "values": valid_vals})
+        if any(not r.get("is_abstract") for r in kept_rows):
+            statements[kind]["rows"] = kept_rows
+        else:
+            del statements[kind]
+
+    if not statements:
+        return None
+
     # Derive period_end from extracted values if document metadata omitted it
     eff_period_end = sanitize_filed_date(period_end)
+    if eff_period_end and _exceeds_filing_date(eff_period_end, clean_filing):
+        eff_period_end = ""
     if not eff_period_end:
         ends = [
             str(v.get("end") or "")
             for st in statements.values()
             for r in st.get("rows") or ()
             for v in r.get("values") or ()
-            if v.get("end")
+            if v.get("end") and not _exceeds_filing_date(str(v.get("end") or ""), clean_filing)
         ]
-        eff_period_end = max(ends) if ends else sanitize_filed_date(filing_date)
+        eff_period_end = max(ends) if ends else clean_filing
+
+    if _exceeds_filing_date(eff_period_end, clean_filing):
+        return None
 
     return {
         "schema_version": 1,
@@ -837,7 +922,7 @@ def extract_pdf_statement_tree(
         "accession": f"pdf:{document_id[:16]}",
         "form_type": form_type,
         "form_family": form_family,
-        "filing_date": sanitize_filed_date(filing_date) or eff_period_end,
+        "filing_date": clean_filing,
         "period_end": eff_period_end,
         "statements": statements,
     }
@@ -868,21 +953,35 @@ def sync_pdf_statement_trees_for_company(
     if company.exchange.upper() in {"XASX", "ASX"} or company.ticker.upper().endswith(".AX"):
         default_ccy = "AUD"
 
+    covered_xbrl_ends = xbrl_covered_period_ends(store, cas, company.source_key)
+
     written = 0
     for doc in rows:
         doc_id = str(doc["document_id"])
+        doc_family = str(doc["form_family"] or "")
+        doc_period_end = sanitize_filed_date(str(doc["period_end"] or ""))
+        if doc_family == "annual_report" and doc_period_end and doc_period_end in covered_xbrl_ends:
+            continue
         existing = store.get_filing_statement_tree(doc_id)
         if existing is not None:
             ex_sha = str(existing.get("tree_sha256") or "")
             if ex_sha and cas.has(ex_sha):
                 try:
                     ex_tree = json.loads(cas.get_bytes(ex_sha).decode("utf-8"))
-                    if ex_tree.get("source_method") in _HIGHER_PRIORITY_METHODS:
+                    ex_method = ex_tree.get("source_method")
+                    if ex_method is None or ex_method in _HIGHER_PRIORITY_METHODS:
                         continue
                     if ex_tree.get("extractor_version") == PDF_TREE_EXTRACTOR_VERSION:
                         continue
                 except Exception:
                     pass
+
+        doc_filing_date = sanitize_filed_date(str(doc["filing_date"] or ""))
+        if not doc_filing_date or (
+            doc_period_end and _exceeds_filing_date(doc_period_end, doc_filing_date)
+        ):
+            store.append_document_warning(doc_id, "pdf_statements:quarantined_invalid_period_date")
+            continue
 
         sec_rows = store.conn.execute(
             "SELECT locator, markdown FROM sections WHERE document_id = ? ORDER BY ordinal",

@@ -293,8 +293,8 @@ def test_stitcher_tie_out_restatement_retired_line_and_ratios() -> None:
     # Latest 10-K (2026-02-06) FY2024 value ($638B) beats older 10-K ($637B)
     assert by_c["us-gaap:Revenues"]["values"]["FY2024"]["val"] == 638_000_000_000.0
     assert by_c["us-gaap:Revenues"]["values"]["FY2024"]["document_id"] == "doc-10k-2025"
-    # Retired line preserved
-    assert by_c["ext:LegacyRestructuringCharge"]["values"]["FY2024"]["val"] == 1_200_000_000.0
+    # Single-filing period coherence: retired line from older 10-K is NOT mixed into newer 10-K's FY2024 column
+    assert "ext:LegacyRestructuringCharge" not in by_c
     # % of Revenue and YoY % computed
     assert by_c["us-gaap:OperatingIncomeLoss"]["values"]["FY2025"]["pct_of_rev"] == 11.4
     assert by_c["us-gaap:Revenues"]["values"]["FY2025"]["yoy_pct"] == 9.7
