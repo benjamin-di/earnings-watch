@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.36.0] - 2026-12-01
+
+### Added
+- `filings_library/cli`: add `--force` flag to `filings-library backfill-statements` for targeted SEC/ESEF tree rebuilds (recommended with `--source-key`).
+- `filings_library/sec_statements`: add same-form-type row-coverage regression warning (`sec_statements:coverage_drop_<stmt>`) when a newly extracted SEC filing drops below 50% of the prior filing's populated rows.
+
+### Fixed
+- `filings_library/sec_statements`: add case-insensitive single-member consolidated `dei:LegalEntityAxis` context fallback with highest-`decimals`-first deduplication (fixes Deutsche Bank FY2024–FY2025 `20-F` statement extraction collapse, #24).
+- `filings_library/pdf_statements`: quarantine `Notes to the`, `Information on the consolidated`, `Reclassified`, and `Reconciliation between` headings (`pdf-layout-2`), resolve `FY2025`/`2025FY` fiscal labels to ISO year-end dates before extraction, and auto-delete superseded `pdf_layout` annual trees when XBRL covers the same period.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.35.1 (zero schema changes).
+
 ## [0.35.1] - 2026-12-01
 
 ### Fixed
