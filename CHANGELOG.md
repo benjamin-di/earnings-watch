@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.35.1] - 2026-12-01
+
+### Fixed
+- `filings_library/esef_statements`: recognize IFRS `Statementofcomprehensiveincomeprofitorloss` role URIs (scoring `RevenueFromInterest`, `InterestRevenueExpense`, and `IncomeStatementAbstract` while reserving the OCI penalty for pure OCI roles) and bump `ESEF_TREE_EXTRACTOR_VERSION` to `2.0.1`.
+- `filings_library/cli`: run `sync_esef_statement_trees_for_company` for all LEI issuers (including dual-listed SEC + ESEF issuers) during `backfill-statements`, matching `worker.py`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.35.0 (zero schema changes).
+
 ## [0.35.0] - 2026-12-01
 
 ### Added
