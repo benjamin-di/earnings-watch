@@ -117,6 +117,9 @@ def compute_adjusted_series(
     tr_factors = [1.0] * n
 
     # Walk backwards from most recent bar so the latest bar has factor == 1.0.
+    # Only apply split ratios when bars are unadjusted (split_adjusted bars from
+    # ReadStore/yfinance are already expressed in post-split share units).
+    already_split_adjusted = all(b.get("basis") == "split_adjusted" for b in ordered)
     cum_split = 1.0
     cum_tr = 1.0
     for i in range(n - 1, -1, -1):
@@ -125,7 +128,7 @@ def compute_adjusted_series(
         d = str(ordered[i]["trade_date"])
         # Actions effective on date `d` apply to all dates strictly BEFORE `d`.
         split_ratio = splits_by_date.get(d)
-        if split_ratio and split_ratio > 0:
+        if not already_split_adjusted and split_ratio and split_ratio > 0:
             cum_split *= split_ratio
             cum_tr *= split_ratio
         div_amt = divs_by_date.get(d)

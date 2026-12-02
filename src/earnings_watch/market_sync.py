@@ -114,8 +114,10 @@ def _sync_single_source(
     backfill_years: int = 5,
     force: bool = False,
 ) -> dict[str, Any]:
+    from eod_market_data import ReadStore
     from eod_market_data.providers import twelvedata as td_provider
-    from eod_market_data.providers import yfinance as yf_provider
+    from eod_market_data.sources.base import FetchTarget, FetchTask
+    from eod_market_data.sources.yfinance import YFinanceSource
 
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     symbol, mic = resolve_market_identity(source)
@@ -160,51 +162,57 @@ def _sync_single_source(
         }
 
     if latest_existing and not force:
-        # Overlap by 7 calendar days to capture late adjustments/splits cleanly.
         start = date.fromisoformat(latest_existing) - timedelta(days=7)
     else:
         start = expected - timedelta(days=365 * backfill_years)
 
-    df = yf_provider.fetch_prices(symbol, start, expected)
     raw_ccy, raw_mcap, shares = _fetch_fast_snapshot(symbol)
     norm_ccy, _, norm_mcap = normalize_currency_scale(raw_ccy, None, raw_mcap)
+    quote_divisor = 100.0 if (raw_ccy or "").strip() in {"GBp", "GBX", "GBx"} else 1.0
 
-    bars_to_write: list[dict[str, Any]] = []
-    actions_to_write: list[dict[str, Any]] = []
+    # Propagate earliest stored bar date so YFinanceSource replaces full history on split detection.
+    cfg: dict[str, Any] = {"quote_divisor": quote_divisor}
+    if settings.market_db.is_file():
+        try:
+            cov = ReadStore.open(settings.market_db).coverage(source.key, provider="yfinance")
+            if cov.get("min_date"):
+                cfg["history_start"] = cov["min_date"]
+        except Exception:
+            pass
+
+    yf_src = YFinanceSource()
+    tgt = FetchTarget(source.key, symbol, mic=mic, currency=norm_ccy, config=cfg)
+    batch = yf_src.fetch(FetchTask("yfinance", (tgt,), start, expected))
+
     provider_label = f"yfinance ({symbol})"
-
-    if df is not None and len(df) > 0:
-        for trade_dt, row in df.iterrows():
-            raw_close = float(row["Close"])
-            if not math.isfinite(raw_close) or raw_close <= 0:
-                continue
-            _, norm_close, _ = normalize_currency_scale(raw_ccy, raw_close, None)
-            if norm_close is None or norm_close <= 0:
-                continue
-            vol_raw = row.get("Volume", 0.0)
-            vol = float(vol_raw) if vol_raw is not None and math.isfinite(float(vol_raw)) else 0.0
-            bars_to_write.append(
-                {
-                    "trade_date": trade_dt.isoformat(),
-                    "close_raw": norm_close,
-                    "adj_close": norm_close,
-                    "volume": vol,
-                    "currency": norm_ccy,
-                    "provider": provider_label,
-                }
-            )
-            if "Stock Splits" in row and row["Stock Splits"]:
-                split_val = float(row["Stock Splits"])
-                if math.isfinite(split_val) and split_val > 0:
-                    actions_to_write.append(
-                        {
-                            "action_date": trade_dt.isoformat(),
-                            "kind": "split",
-                            "value": split_val,
-                            "currency": norm_ccy,
-                            "provider": provider_label,
-                        }
-                    )
+    bars_to_write: list[dict[str, Any]] = [
+        {
+            "trade_date": b.trade_date.isoformat(),
+            "open": b.open,
+            "high": b.high,
+            "low": b.low,
+            "close_raw": b.close,
+            "adj_close": b.close,
+            "volume": b.volume if b.volume is not None else 0.0,
+            "currency": norm_ccy,
+            "provider": provider_label,
+            "basis": b.basis,
+        }
+        for b in batch.bars
+    ]
+    actions_to_write: list[dict[str, Any]] = [
+        {
+            "action_date": a.action_date.isoformat(),
+            "kind": a.kind,
+            "value": (a.ratio_num / a.ratio_den)
+            if (a.kind == "split" and a.ratio_num and a.ratio_den)
+            else (a.amount or 0.0),
+            "currency": a.currency or norm_ccy,
+            "provider": provider_label,
+            "unit_basis": a.unit_basis,
+        }
+        for a in batch.actions
+    ]
 
     # Optional US gap-fill via Twelve Data when key is configured and latest session is missing.
     have_dates = {b["trade_date"] for b in bars_to_write}
@@ -231,30 +239,14 @@ def _sync_single_source(
                         "volume": float(row.get("Volume") or 0.0),
                         "currency": norm_ccy or "USD",
                         "provider": f"twelvedata ({symbol})",
+                        "basis": "split_adjusted",
                     }
                 )
                 have_dates.add(ds)
 
-    # Fetch dividends in the same window.
-    div_df = yf_provider.fetch_dividends(symbol, start, expected)
-    if div_df is not None and len(div_df) > 0:
-        for ex_dt, row in div_df.iterrows():
-            raw_div = float(row["Amount"])
-            if not math.isfinite(raw_div) or raw_div <= 0:
-                continue
-            _, norm_div, _ = normalize_currency_scale(raw_ccy, raw_div, None)
-            if norm_div is not None and norm_div > 0:
-                actions_to_write.append(
-                    {
-                        "action_date": ex_dt.isoformat(),
-                        "kind": "dividend",
-                        "value": norm_div,
-                        "currency": norm_ccy,
-                        "provider": provider_label,
-                    }
-                )
-
-    upserted_bars = upsert_bars(settings.market_db, source.key, bars_to_write)
+    upserted_bars = upsert_bars(
+        settings.market_db, source.key, bars_to_write, replace_windows=batch.replace_windows
+    )
     upserted_actions = upsert_corporate_actions(settings.market_db, source.key, actions_to_write)
     if norm_ccy == "USD" and "." not in symbol:
         ex_date, pay_date = _fetch_upcoming_us_dividend(symbol)

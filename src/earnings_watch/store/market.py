@@ -1,100 +1,85 @@
-"""Public-only EOD market-data SQLite store (`/data/market.sqlite3`).
+"""Public-only EOD market-data SQLite store (`/data/market.sqlite3`) backed by `eod-market-data` MarketDB.
 
 Strictly separated from personal holdings/portfolio state. Serving code reads
-this database in read-only mode (and gracefully degrades when absent); worker
-sync owns all writes under WAL mode.
+this database in read-only mode (zero pandas/yfinance deps; degrades cleanly
+when absent or during legacy cache rotation); worker sync owns all writes.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
+from datetime import UTC, date, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-MARKET_SCHEMA_VERSION = 1
+from eod_market_data import (
+    Bar,
+    Batch,
+    CorporateAction,
+    Instrument,
+    MarketDataError,
+    MarketDB,
+    Point,
+    ReadStore,
+    ReplaceWindow,
+    SnapshotError,
+)
+from eod_market_data.schema import APPLICATION_ID
 
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS market_instruments (
-    source_key TEXT PRIMARY KEY,
-    market_symbol TEXT NOT NULL DEFAULT '',
-    market_exchange TEXT NOT NULL DEFAULT '',
-    currency TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'unmapped',
-    market_cap REAL,
-    shares_outstanding REAL,
-    provider TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS market_bars (
-    source_key TEXT NOT NULL,
-    trade_date TEXT NOT NULL,
-    close_raw REAL NOT NULL,
-    adj_close REAL NOT NULL,
-    volume REAL NOT NULL DEFAULT 0.0,
-    currency TEXT NOT NULL DEFAULT '',
-    provider TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (source_key, trade_date)
-);
-
-CREATE INDEX IF NOT EXISTS idx_market_bars_source_date
-    ON market_bars(source_key, trade_date DESC);
-
-CREATE TABLE IF NOT EXISTS market_corporate_actions (
-    source_key TEXT NOT NULL,
-    action_date TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('split', 'dividend')),
-    value REAL NOT NULL,
-    currency TEXT NOT NULL DEFAULT '',
-    provider TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (source_key, action_date, kind)
-);
-
-CREATE INDEX IF NOT EXISTS idx_market_actions_source_date
-    ON market_corporate_actions(source_key, action_date DESC);
-
-CREATE TABLE IF NOT EXISTS market_upcoming_dividends (
-    source_key TEXT NOT NULL,
-    ex_date TEXT,
-    pay_date TEXT,
-    provider TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (source_key)
-);
-"""
+DEFAULT_BAR_POLICY = ["manual", "lse", "euronext", "hkex", "nasdaq", "twelvedata", "yfinance"]
 
 
-def _connect_rw(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    return conn
+def _is_legacy_db(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
+            app_id = int(conn.execute("PRAGMA application_id").fetchone()[0])
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            return app_id != APPLICATION_ID or version == 0
+    except sqlite3.Error:
+        return True
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection | None:
+def _open_read(path: Path) -> ReadStore | None:
     if not path.is_file():
         return None
     try:
-        uri = f"file:{path.as_posix()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        return conn
-    except sqlite3.Error:
+        return ReadStore.open(path)
+    except (SnapshotError, MarketDataError, sqlite3.Error):
         return None
 
 
-def init_market_db(path: Path) -> None:
-    conn = _connect_rw(path)
-    try:
-        conn.executescript(_SCHEMA_SQL)
-        conn.commit()
-    finally:
-        conn.close()
+def _normalize_provider_slug(raw: str) -> tuple[str, str]:
+    low = (raw or "").strip().lower()
+    if low.startswith("yfinance"):
+        return ("yfinance", "split_adjusted")
+    if low.startswith("twelvedata") or low.startswith("twelve data"):
+        return ("twelvedata", "split_adjusted")
+    if low.startswith("lse"):
+        return ("lse", "unadjusted")
+    if low.startswith("euronext"):
+        return ("euronext", "unadjusted")
+    if low.startswith("hkex"):
+        return ("hkex", "unadjusted")
+    if low.startswith("nasdaq"):
+        return ("nasdaq", "split_adjusted")
+    return (low or "yfinance", "split_adjusted")
+
+
+def init_market_db(path: Path) -> MarketDB:
+    """Initialize `MarketDB` at `path`, rotating any legacy pre-0.2 bespoke cache DB cleanly."""
+    if _is_legacy_db(path):
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{path}{suffix}")
+            candidate.unlink(missing_ok=True)
+    db = MarketDB(path)
+    db.set_source_policy("bars", DEFAULT_BAR_POLICY)
+    db.set_source_policy("default", DEFAULT_BAR_POLICY)
+    return db
 
 
 def upsert_instrument(
@@ -110,274 +95,268 @@ def upsert_instrument(
     provider: str,
     updated_at: str,
 ) -> None:
-    init_market_db(path)
-    conn = _connect_rw(path)
-    try:
-        conn.execute(
-            """
-            INSERT INTO market_instruments (
-                source_key, market_symbol, market_exchange, currency, status,
-                market_cap, shares_outstanding, provider, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(source_key) DO UPDATE SET
-                market_symbol = excluded.market_symbol,
-                market_exchange = excluded.market_exchange,
-                currency = excluded.currency,
-                status = excluded.status,
-                market_cap = excluded.market_cap,
-                shares_outstanding = excluded.shares_outstanding,
-                provider = excluded.provider,
-                updated_at = excluded.updated_at
-            """,
-            (
-                source_key,
-                market_symbol,
-                market_exchange,
-                currency,
-                status,
-                market_cap,
-                shares_outstanding,
-                provider,
-                updated_at,
-            ),
+    db = init_market_db(path)
+    existing_meta: dict[str, Any] = {}
+    ro = _open_read(path)
+    if ro is not None:
+        try:
+            existing_meta = dict(ro.get_instrument(source_key).meta)
+        except MarketDataError:
+            existing_meta = {}
+
+    ccy = (currency or "").strip().upper()
+    if len(ccy) != 3 or not ccy.isalpha() or ccy in {"GBX", "ZAC", "ILA"}:
+        ccy = ""
+    meta: dict[str, Any] = {
+        **existing_meta,
+        "market_symbol": market_symbol,
+        "market_exchange": market_exchange,
+        "status": status,
+        "provider": provider,
+        "updated_at": updated_at,
+    }
+    if market_cap is not None:
+        meta["market_cap"] = market_cap
+    if shares_outstanding is not None:
+        meta["shares_outstanding"] = shares_outstanding
+
+    obs_date = (
+        date.fromisoformat(updated_at[:10]) if len(updated_at) >= 10 else datetime.now(UTC).date()
+    )
+    prov_slug, _ = _normalize_provider_slug(provider)
+    points: list[Point] = []
+    if market_cap is not None and market_cap > 0:
+        points.append(Point(source_key, obs_date, prov_slug, "market_cap", float(market_cap)))
+    if shares_outstanding is not None and shares_outstanding > 0:
+        points.append(
+            Point(source_key, obs_date, prov_slug, "shares_outstanding", float(shares_outstanding))
         )
-        conn.commit()
-    finally:
-        conn.close()
+
+    inst = Instrument(
+        instrument_id=source_key,
+        kind="equity",
+        price_unit="currency",
+        currency=ccy,
+        mic=market_exchange.strip().upper() or None,
+        name=source_key,
+        meta=meta,
+    )
+    db.ingest(Batch(source="earnings-watch", instruments=(inst,), points=tuple(points)))
 
 
-def upsert_bars(path: Path, source_key: str, bars: Iterable[dict[str, Any]]) -> int:
-    rows = [
-        (
-            source_key,
-            str(b["trade_date"]),
-            float(b["close_raw"]),
-            float(b.get("adj_close", b["close_raw"])),
-            float(b.get("volume", 0.0)),
-            str(b.get("currency", "")),
-            str(b.get("provider", "")),
+def upsert_bars(
+    path: Path,
+    source_key: str,
+    bars: Iterable[dict[str, Any]],
+    *,
+    replace_windows: tuple[ReplaceWindow, ...] = (),
+) -> int:
+    bar_objs: list[Bar] = []
+    for b in bars:
+        prov_slug, default_basis = _normalize_provider_slug(str(b.get("provider", "")))
+        basis = str(b.get("basis") or default_basis)
+        vol_raw = b.get("volume")
+        vol = float(vol_raw) if vol_raw is not None else None
+        bar_objs.append(
+            Bar(
+                instrument_id=source_key,
+                trade_date=date.fromisoformat(str(b["trade_date"])[:10]),
+                provider=prov_slug,
+                open=float(b["open"]) if b.get("open") is not None else None,
+                high=float(b["high"]) if b.get("high") is not None else None,
+                low=float(b["low"]) if b.get("low") is not None else None,
+                close=float(b["close_raw"]),
+                volume=vol,
+                basis=basis,
+            )
         )
-        for b in bars
-    ]
-    if not rows:
+    if not bar_objs:
         return 0
-    init_market_db(path)
-    conn = _connect_rw(path)
-    try:
-        conn.executemany(
-            """
-            INSERT INTO market_bars (
-                source_key, trade_date, close_raw, adj_close, volume, currency, provider
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(source_key, trade_date) DO UPDATE SET
-                close_raw = excluded.close_raw,
-                adj_close = excluded.adj_close,
-                volume = excluded.volume,
-                currency = excluded.currency,
-                provider = excluded.provider
-            """,
-            rows,
-        )
-        conn.commit()
-        return len(rows)
-    finally:
-        conn.close()
+    db = init_market_db(path)
+    res = db.ingest(
+        Batch(source="earnings-watch", bars=tuple(bar_objs), replace_windows=replace_windows)
+    )
+    return res.bars_upserted
 
 
 def upsert_corporate_actions(path: Path, source_key: str, actions: Iterable[dict[str, Any]]) -> int:
-    rows = [
-        (
-            source_key,
-            str(a["action_date"]),
-            str(a["kind"]),
-            float(a["value"]),
-            str(a.get("currency", "")),
-            str(a.get("provider", "")),
-        )
-        for a in actions
-    ]
-    if not rows:
+    act_objs: list[CorporateAction] = []
+    for a in actions:
+        kind = str(a["kind"])
+        prov_slug, _ = _normalize_provider_slug(str(a.get("provider", "")))
+        d = date.fromisoformat(str(a["action_date"])[:10])
+        val = float(a["value"])
+        if kind == "split":
+            frac = Fraction(val).limit_denominator(1000)
+            act_objs.append(
+                CorporateAction(
+                    instrument_id=source_key,
+                    action_date=d,
+                    kind="split",
+                    provider=prov_slug,
+                    ratio_num=frac.numerator,
+                    ratio_den=frac.denominator,
+                    unit_basis=str(a.get("unit_basis") or "split_adjusted"),
+                )
+            )
+        elif kind == "dividend":
+            ccy = str(a.get("currency") or "").strip().upper()
+            if len(ccy) != 3:
+                continue
+            act_objs.append(
+                CorporateAction(
+                    instrument_id=source_key,
+                    action_date=d,
+                    kind="dividend",
+                    provider=prov_slug,
+                    amount=val,
+                    currency=ccy,
+                    unit_basis=str(a.get("unit_basis") or "split_adjusted"),
+                )
+            )
+    if not act_objs:
         return 0
-    init_market_db(path)
-    conn = _connect_rw(path)
-    try:
-        conn.executemany(
-            """
-            INSERT INTO market_corporate_actions (
-                source_key, action_date, kind, value, currency, provider
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(source_key, action_date, kind) DO UPDATE SET
-                value = excluded.value,
-                currency = excluded.currency,
-                provider = excluded.provider
-            """,
-            rows,
-        )
-        conn.commit()
-        return len(rows)
-    finally:
-        conn.close()
+    db = init_market_db(path)
+    res = db.ingest(Batch(source="earnings-watch", actions=tuple(act_objs)))
+    return res.actions_upserted
+
+
+def _instrument_dict(inst: Instrument) -> dict[str, Any]:
+    meta = inst.meta
+    return {
+        "source_key": inst.instrument_id,
+        "market_symbol": str(meta.get("market_symbol") or ""),
+        "market_exchange": str(meta.get("market_exchange") or inst.mic or ""),
+        "currency": inst.currency,
+        "status": str(meta.get("status") or "unmapped"),
+        "market_cap": meta.get("market_cap"),
+        "shares_outstanding": meta.get("shares_outstanding"),
+        "provider": str(meta.get("provider") or ""),
+        "updated_at": str(meta.get("updated_at") or ""),
+    }
 
 
 def read_instrument(path: Path, source_key: str) -> dict[str, Any] | None:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return None
     try:
-        row = conn.execute(
-            "SELECT * FROM market_instruments WHERE source_key = ?", (source_key,)
-        ).fetchone()
-        return dict(row) if row is not None else None
-    except sqlite3.Error:
+        return _instrument_dict(ro.get_instrument(source_key))
+    except (MarketDataError, sqlite3.Error):
         return None
-    finally:
-        conn.close()
 
 
 def read_all_instruments(path: Path) -> dict[str, dict[str, Any]]:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return {}
     try:
-        rows = conn.execute("SELECT * FROM market_instruments").fetchall()
-        return {str(r["source_key"]): dict(r) for r in rows}
-    except sqlite3.Error:
+        return {inst.instrument_id: _instrument_dict(inst) for inst in ro.list_instruments()}
+    except (MarketDataError, sqlite3.Error):
         return {}
-    finally:
-        conn.close()
 
 
 def read_bars(
     path: Path, source_key: str, *, since_date: str | None = None
 ) -> list[dict[str, Any]]:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return []
+    start = date.fromisoformat(since_date[:10]) if since_date else None
     try:
-        if since_date:
-            rows = conn.execute(
-                """
-                SELECT trade_date, close_raw, adj_close, volume, currency, provider
-                FROM market_bars
-                WHERE source_key = ? AND trade_date >= ?
-                ORDER BY trade_date ASC
-                """,
-                (source_key, since_date),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT trade_date, close_raw, adj_close, volume, currency, provider
-                FROM market_bars
-                WHERE source_key = ?
-                ORDER BY trade_date ASC
-                """,
-                (source_key,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+        bars = ro.series(source_key, start=start, adjustment="split")
+    except MarketDataError:
+        try:
+            bars = ro.raw_bars(source_key, start=start)
+        except (MarketDataError, sqlite3.Error):
+            return []
     except sqlite3.Error:
         return []
-    finally:
-        conn.close()
+    return [
+        {
+            "trade_date": b.trade_date.isoformat(),
+            "close_raw": b.close,
+            "adj_close": b.close,
+            "volume": b.volume if b.volume is not None else 0.0,
+            "currency": b.currency,
+            "provider": b.provider,
+            "basis": "split_adjusted",
+        }
+        for b in bars
+    ]
 
 
 def read_latest_bar_date(path: Path, source_key: str) -> str | None:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return None
     try:
-        row = conn.execute(
-            "SELECT MAX(trade_date) AS latest FROM market_bars WHERE source_key = ?",
-            (source_key,),
-        ).fetchone()
-        return str(row["latest"]) if row is not None and row["latest"] else None
-    except sqlite3.Error:
+        latest = ro.latest(source_key)
+        return latest.trade_date.isoformat() if latest is not None else None
+    except (MarketDataError, sqlite3.Error):
         return None
-    finally:
-        conn.close()
 
 
 def read_corporate_actions(
     path: Path, source_key: str, *, since_date: str | None = None
 ) -> list[dict[str, Any]]:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return []
     try:
-        if since_date:
-            rows = conn.execute(
-                """
-                SELECT action_date, kind, value, currency, provider
-                FROM market_corporate_actions
-                WHERE source_key = ? AND action_date >= ?
-                ORDER BY action_date ASC, kind ASC
-                """,
-                (source_key, since_date),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT action_date, kind, value, currency, provider
-                FROM market_corporate_actions
-                WHERE source_key = ?
-                ORDER BY action_date ASC, kind ASC
-                """,
-                (source_key,),
-            ).fetchall()
-        return [dict(r) for r in rows]
-    except sqlite3.Error:
+        acts = ro.actions(source_key)
+    except (MarketDataError, sqlite3.Error):
         return []
-    finally:
-        conn.close()
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for a in acts:
+        ad = a.action_date.isoformat()
+        if since_date and ad < since_date:
+            continue
+        key = (ad, a.kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        val = (
+            (a.ratio_num / a.ratio_den)
+            if (a.kind == "split" and a.ratio_num and a.ratio_den)
+            else (a.amount or 0.0)
+        )
+        out.append(
+            {
+                "action_date": ad,
+                "kind": a.kind,
+                "value": float(val),
+                "currency": a.currency,
+                "provider": a.provider,
+            }
+        )
+    return out
 
 
 def read_all_bars_for_summary(path: Path, *, since_date: str) -> dict[str, list[dict[str, Any]]]:
     """Batch-read recent bars across all issuers for compact `/api/companies` summaries."""
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return {}
-    try:
-        rows = conn.execute(
-            """
-            SELECT source_key, trade_date, close_raw, adj_close, volume, currency, provider
-            FROM market_bars
-            WHERE trade_date >= ?
-            ORDER BY source_key ASC, trade_date ASC
-            """,
-            (since_date,),
-        ).fetchall()
-        out: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            out.setdefault(str(r["source_key"]), []).append(dict(r))
-        return out
-    except sqlite3.Error:
-        return {}
-    finally:
-        conn.close()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for inst in ro.list_instruments():
+        bars = read_bars(path, inst.instrument_id, since_date=since_date)
+        if bars:
+            out[inst.instrument_id] = bars
+    return out
 
 
 def read_all_actions_for_summary(path: Path, *, since_date: str) -> dict[str, list[dict[str, Any]]]:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return {}
-    try:
-        rows = conn.execute(
-            """
-            SELECT source_key, action_date, kind, value, currency, provider
-            FROM market_corporate_actions
-            WHERE action_date >= ?
-            ORDER BY source_key ASC, action_date ASC
-            """,
-            (since_date,),
-        ).fetchall()
-        out: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            out.setdefault(str(r["source_key"]), []).append(dict(r))
-        return out
-    except sqlite3.Error:
-        return {}
-    finally:
-        conn.close()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for inst in ro.list_instruments():
+        acts = read_corporate_actions(path, inst.instrument_id, since_date=since_date)
+        if acts:
+            out[inst.instrument_id] = acts
+    return out
 
 
 def upsert_upcoming_dividend(
@@ -389,51 +368,55 @@ def upsert_upcoming_dividend(
     provider: str,
     updated_at: str,
 ) -> None:
-    init_market_db(path)
-    conn = _connect_rw(path)
-    try:
-        conn.execute(
-            """
-            INSERT INTO market_upcoming_dividends (
-                source_key, ex_date, pay_date, provider, updated_at
-            ) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(source_key) DO UPDATE SET
-                ex_date = excluded.ex_date,
-                pay_date = excluded.pay_date,
-                provider = excluded.provider,
-                updated_at = excluded.updated_at
-            """,
-            (source_key, ex_date, pay_date, provider, updated_at),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    db = init_market_db(path)
+    ro = _open_read(path)
+    existing: Instrument | None = None
+    if ro is not None:
+        try:
+            existing = ro.get_instrument(source_key)
+        except MarketDataError:
+            existing = None
+    meta = dict(existing.meta) if existing is not None else {}
+    meta["upcoming_dividend"] = {
+        "source_key": source_key,
+        "ex_date": ex_date,
+        "pay_date": pay_date,
+        "provider": provider,
+        "updated_at": updated_at,
+    }
+    inst = Instrument(
+        instrument_id=source_key,
+        kind=existing.kind if existing else "equity",
+        price_unit=existing.price_unit if existing else "currency",
+        currency=existing.currency if existing else "",
+        mic=existing.mic if existing else None,
+        name=existing.name if existing else source_key,
+        meta=meta,
+    )
+    db.ingest(Batch(source="earnings-watch", instruments=(inst,)))
 
 
 def read_upcoming_dividend(path: Path, source_key: str) -> dict[str, Any] | None:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return None
     try:
-        row = conn.execute(
-            "SELECT * FROM market_upcoming_dividends WHERE source_key = ?",
-            (source_key,),
-        ).fetchone()
-        return dict(row) if row is not None else None
-    except sqlite3.Error:
+        up = ro.get_instrument(source_key).meta.get("upcoming_dividend")
+        return dict(up) if isinstance(up, dict) else None
+    except (MarketDataError, sqlite3.Error):
         return None
-    finally:
-        conn.close()
 
 
 def read_all_upcoming_dividends(path: Path) -> dict[str, dict[str, Any]]:
-    conn = _connect_ro(path)
-    if conn is None:
+    ro = _open_read(path)
+    if ro is None:
         return {}
+    out: dict[str, dict[str, Any]] = {}
     try:
-        rows = conn.execute("SELECT * FROM market_upcoming_dividends").fetchall()
-        return {str(r["source_key"]): dict(r) for r in rows}
-    except sqlite3.Error:
+        for inst in ro.list_instruments():
+            up = inst.meta.get("upcoming_dividend")
+            if isinstance(up, dict):
+                out[inst.instrument_id] = dict(up)
+    except (MarketDataError, sqlite3.Error):
         return {}
-    finally:
-        conn.close()
+    return out
