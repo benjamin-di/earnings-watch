@@ -676,7 +676,7 @@ filings = [
     { name = "uvicorn" },
 ]
 market = [
-    { name = "eod-market-data" },
+    { name = "eod-market-data", extra = ["calendars", "yfinance"] },
 ]
 
 [package.dev-dependencies]
@@ -694,7 +694,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", marker = "extra == 'filings'", specifier = ">=4.12,<5" },
-    { name = "eod-market-data", marker = "extra == 'market'", specifier = ">=0.1.0,<1" },
+    { name = "eod-market-data", extras = ["calendars", "yfinance"], marker = "extra == 'market'", specifier = ">=0.2.1,<1" },
     { name = "fastmcp", specifier = "==4.1.3" },
     { name = "html2text", specifier = ">=2024.2" },
     { name = "httpx", specifier = ">=0.28,<1" },
@@ -741,18 +741,21 @@ wheels = [
 
 [[package]]
 name = "eod-market-data"
-version = "0.1.0"
+version = "0.2.1"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
+sdist = { url = "https://files.pythonhosted.org/packages/e9/65/5736d2a4ea3abb4a4a8086bba337f87b2b321ef476dd7700292efd694e65/eod_market_data-0.2.1.tar.gz", hash = "sha256:614e8bf73e857621c7a6968a067a1281b6da324229cda89a223a79d5f29db296", size = 202882, upload-time = "2026-12-02T00:06:16.803Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/44/db/394ffbfeb82d3e80bd528762e513d1bc6dbd97fd2b62d06a83d901d9c803/eod_market_data-0.2.1-py3-none-any.whl", hash = "sha256:2621af486f5ecc514b4a46138e709ee30003216c76b8e4a39230bea885315bbe", size = 79098, upload-time = "2026-12-02T00:06:15.815Z" },
+]
+
+[package.optional-dependencies]
+calendars = [
     { name = "exchange-calendars" },
     { name = "pandas" },
-    { name = "pyyaml" },
-    { name = "requests" },
-    { name = "yfinance" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/67/eb/2779d8efdbc42d4d584a55a2d456c99da59089800fbaf5aa65fd4a9d2a9d/eod_market_data-0.1.0.tar.gz", hash = "sha256:126806b749f880b343375f85c499ea388fda6804b021ef3ec8dc31a7dfa25e61", size = 120298, upload-time = "2026-11-29T07:53:40.495Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/80/fe/a1c4c5d12e07594872f5084bc717648e621d8c035b471f98f661ef4d7b68/eod_market_data-0.1.0-py3-none-any.whl", hash = "sha256:d8fdd42ac594297e61704ade8742a59c1b5a2a2509d1a9e2799500a400b555e6", size = 29789, upload-time = "2026-11-29T07:53:39.405Z" },
+yfinance = [
+    { name = "pandas" },
+    { name = "yfinance" },
 ]
 
 [[package]]
