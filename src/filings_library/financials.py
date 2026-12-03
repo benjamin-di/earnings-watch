@@ -808,6 +808,24 @@ def build_financial_statements(
         ):
             collapsed[slot] = obs
 
+    # Canonicalize H1 vs Q2 when both exist in the same fiscal year: Q2 represents the same
+    # June 30 balance-sheet date as H1, so suppress redundant H1 display columns while merging
+    # any H1-only point-in-time (bs / non-flow capital) observations onto Q2. True semi-annual
+    # reporters (no Q2 in that year) keep H1 untouched, and `winners` still retains H1 6M flows
+    # for LTM computation.
+    q2_years = {fy for (_stmt, _mkey, fy, fp) in collapsed if fp == "Q2"}
+    if q2_years:
+        h1_slots = [slot for slot in collapsed if slot[3] == "H1" and slot[2] in q2_years]
+        for slot in h1_slots:
+            stmt, mkey, fy, _fp = slot
+            h1_obs = collapsed.pop(slot)
+            spec = BANK_SPEC_BY_KEY.get(mkey) or CORPORATE_SPEC_BY_KEY.get(mkey)
+            is_point_in_time = stmt == "bs" or (
+                stmt == "capital" and (spec is None or not spec.is_flow)
+            )
+            if is_point_in_time and (stmt, mkey, fy, "Q2") not in collapsed:
+                collapsed[(stmt, mkey, fy, "Q2")] = h1_obs
+
     # Collect available periods + metadata
     period_meta: dict[str, dict[str, str]] = {}
     annual_keys: set[str] = set()
@@ -1177,6 +1195,37 @@ def compute_ltm_snapshot(
                 "formula": format_period_key(int(cand["fiscal_year"]), str(cand["fiscal_period"])),
             }
 
+    # For point-in-time Capital & Asset Quality metrics (is_flow=False, e.g. CET1 Capital,
+    # NPL/NPE ratio, NPL coverage, Stage 2 loans, ECL allowances), carry the exact as_of_period
+    # snapshot into LTM (with Q2<->H1 equivalence). Never copy flow ratios like cost_of_risk
+    # or RoTE from an interim period into LTM.
+    cap_keys = {mkey for (stmt, mkey, _fy, _fp, _dur) in by_slot if stmt == "capital"}
+    as_of_fps = (
+        (chosen_fp, "H1")
+        if chosen_fp == "Q2"
+        else ((chosen_fp, "Q2") if chosen_fp == "H1" else (chosen_fp,))
+    )
+    for mkey in cap_keys:
+        spec = BANK_SPEC_BY_KEY.get(mkey) or CORPORATE_SPEC_BY_KEY.get(mkey)
+        if spec is not None and spec.is_flow:
+            continue
+        cand = None
+        for cand_fp in as_of_fps:
+            for cand_dur in ("instant", chosen_dur, "3M", "6M", "9M", "12M"):
+                cand = by_slot.get(("capital", mkey, next_fy, cand_fp, cand_dur))
+                if cand is not None:
+                    break
+            if cand is not None:
+                break
+        if cand is not None:
+            ltm_metrics[mkey] = {
+                "val": float(cand["value"]),
+                "unit": str(cand.get("currency") or ""),
+                "end": sanitize_filed_date(str(cand.get("period_end") or "")),
+                "basis": str(cand.get("basis") or "reported"),
+                "formula": format_period_key(int(cand["fiscal_year"]), str(cand["fiscal_period"])),
+            }
+
     if not ltm_metrics:
         return {}, None
 
@@ -1310,7 +1359,13 @@ def build_ratios_and_valuation_inputs(
         if bridge_map and not ratios_periods:
             ratios_periods = sorted(bridge_map.keys(), key=_period_sort_key, reverse=True)
         elif bridge_map:
+            existing_fy_years = {p[2:] for p in ratios_periods if p.startswith("FY")}
+            existing_q2_years = {p[:-3] for p in ratios_periods if p.endswith("-Q2")}
             for bp in sorted(bridge_map.keys(), key=_period_sort_key, reverse=True):
+                if bp.endswith("-Q4") and bp[:-3] in existing_fy_years:
+                    continue
+                if bp.endswith("-H1") and bp[:-3] in existing_q2_years:
+                    continue
                 if bp not in ratios_periods and len(ratios_periods) < 8:
                     ratios_periods.append(bp)
             ratios_periods = sorted(
@@ -1347,6 +1402,13 @@ def build_ratios_and_valuation_inputs(
                     )
             else:
                 b = bridge_map.get(p) or {}
+                if not b:
+                    if p.endswith("-Q2"):
+                        b = bridge_map.get(f"{p[:-3]}-H1") or {}
+                    elif p.endswith("-H1"):
+                        b = bridge_map.get(f"{p[:-3]}-Q2") or {}
+                    elif p.startswith("FY"):
+                        b = bridge_map.get(f"{p[2:]}-Q4") or {}
             b_ccy = str(
                 b.get("currency") or _unit("stockholders_equity", p) or _unit("net_income", p) or ""
             )
@@ -1370,6 +1432,13 @@ def build_ratios_and_valuation_inputs(
             if tbv is not None:
                 tbv_vals[p] = {"val": float(tbv), "unit": b_ccy, "end": b_end}
             cet1 = _val("cet1_capital", p)
+            if cet1 is None:
+                cet1_rat_p = _val("cet1_ratio", p)
+                rwa_p = _val("rwa", p)
+                if cet1_rat_p is not None and rwa_p is not None and rwa_p > 0:
+                    cet1 = round(
+                        (cet1_rat_p / 100.0 if cet1_rat_p > 1.0 else cet1_rat_p) * rwa_p, 2
+                    )
             if cet1 is not None:
                 cet1_vals[p] = {"val": float(cet1), "unit": b_ccy, "end": b_end}
 

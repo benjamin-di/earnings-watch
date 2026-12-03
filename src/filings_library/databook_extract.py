@@ -11,7 +11,7 @@ from typing import Any
 
 import openpyxl
 
-from filings_library.financials import sanitize_filed_date
+from filings_library.financials import BANK_SPEC_BY_KEY, sanitize_filed_date
 from filings_library.periods import iso_date_to_fiscal_period
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -255,6 +255,18 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     "total risk weighted assets": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
     "total rwa": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
     "total risk exposure amount": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "rwa (end of period)": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "rwa - eop": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "npe ratio": ("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", True),
+    "npe ratio (%)": ("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", True),
+    "npl ratio": ("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", True),
+    "npl ratio (%)": ("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", True),
+    "gross npl ratio": ("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", True),
+    "gross npe ratio": ("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", True),
+    "npl coverage ratio": ("npl_coverage_ratio", "NPL / NPE Coverage Ratio", "capital", True),
+    "npe coverage ratio": ("npl_coverage_ratio", "NPL / NPE Coverage Ratio", "capital", True),
+    "cost of risk": ("cost_of_risk", "Cost of Risk (CoR)", "capital", True),
+    "cost of risk (%)": ("cost_of_risk", "Cost of Risk (CoR)", "capital", True),
 }
 
 _CONSOLIDATED_SHEET_NAMES = frozenset(
@@ -331,6 +343,25 @@ def _clean_row_label(text: object) -> str:
         if base == prev:
             break
     return base
+
+
+def _normalize_alias_key(label: str) -> str:
+    """Collapse separator punctuation (commas, hyphens, colons) for tolerant alias lookup."""
+    s = re.sub(r"[,:;]+", " ", label)
+    s = re.sub(r"(?<=\s)-(?=\s)|(?<=\s)-$|^-(?=\s)", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_NORMALIZED_DEFAULT_ALIASES: dict[str, tuple[str, str, str, bool]] = {
+    _normalize_alias_key(k): v for k, v in DEFAULT_DATABOOK_ROW_ALIASES.items()
+}
+
+
+def _lookup_default_alias(lbl: str) -> tuple[str, str, str, bool] | None:
+    hit = DEFAULT_DATABOOK_ROW_ALIASES.get(lbl)
+    if hit is not None:
+        return hit
+    return _NORMALIZED_DEFAULT_ALIASES.get(_normalize_alias_key(lbl))
 
 
 def _extract_row_label(row: list[object] | tuple[object, ...]) -> str:
@@ -651,8 +682,9 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
                 if not row:
                     continue
                 lbl = _extract_row_label(row)
-                if lbl in DEFAULT_DATABOOK_ROW_ALIASES:
-                    mkey, mlabel, stmt, is_ratio = DEFAULT_DATABOOK_ROW_ALIASES[lbl]
+                alias_hit = _lookup_default_alias(lbl)
+                if alias_hit is not None:
+                    mkey, mlabel, stmt, is_ratio = alias_hit
                     row_map[lbl] = {
                         "metric_key": mkey,
                         "label": mlabel,
@@ -861,6 +893,7 @@ def extract_databook_observations(
             norm_rows_cfg = {
                 _clean_row_label(k): v for k, v in rows_cfg.items() if isinstance(v, dict)
             }
+            tolerant_rows_cfg = {_normalize_alias_key(k): v for k, v in norm_rows_cfg.items()}
             has_total_equity = "total equity" in norm_rows_cfg and any(
                 _extract_row_label(r) == "total equity" for r in grid
             )
@@ -870,7 +903,9 @@ def extract_databook_observations(
                 if not row:
                     continue
                 row_lbl = _extract_row_label(row)
-                spec = norm_rows_cfg.get(row_lbl)
+                spec = norm_rows_cfg.get(row_lbl) or tolerant_rows_cfg.get(
+                    _normalize_alias_key(row_lbl)
+                )
                 if spec is None:
                     # Vertical section re-headers (e.g. BAWAG BG T02 lower table with different columns)
                     if r_idx > best_r_idx:
@@ -912,9 +947,13 @@ def extract_databook_observations(
                         final_val = num / 100.0 if 1.0 < abs(num) <= 100.0 else num
                     else:
                         final_val = num * scale
+                    mspec = BANK_SPEC_BY_KEY.get(mkey)
                     if is_flow:
                         obs_dur = dur
-                    elif stmt in ("bs", "capital") and not is_ratio:
+                    elif stmt == "bs" or (
+                        stmt == "capital"
+                        and (not is_ratio or (mspec is not None and not mspec.is_flow))
+                    ):
                         obs_dur = "instant"
                     else:
                         obs_dur = "instant" if is_bs else dur
