@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.43.3] - 2026-12-03
+
+### Fixed
+- `filings_library/web_static`: format `unit="ratio"` and `"%"` cleanly as percentages in the Standardized table and chart axis (fixes `ratio 0.00` rounding on Cost of Risk and CET1 ratios).
+- `filings_library/service`: never let a stale cached `databook_xlsx` `corporate` mapping override detected bank observations (`statement="capital"` or bank signal metrics), restoring bank valuation and Capital & Asset Quality panels for issuers with historical corporate mappings.
+- `filings_library/financials`: bridge Q4 instant capital snapshots to same-year FY balance sheets, and surface a dated CET1 ratio tile and memo without fabricating cross-date regulatory adjustments when BS and CET1 dates differ.
+- `filings_library/databook_extract` & `financials`: inherit workbook/dominant reporting currency for blank-currency monetary capital observations.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.43.2 (zero schema changes).
+
 ## [0.43.2] - 2026-12-03
 
 ### Fixed
