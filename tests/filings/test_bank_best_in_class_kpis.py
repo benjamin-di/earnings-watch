@@ -9,9 +9,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from filings_library.esef_facts import ESEF_IFRS_CONCEPT_MAP
 from filings_library.financials import (
     build_financial_statements,
     compute_bank_valuation,
+    extract_bank_equity_bridge_from_bs_tree,
     extract_bank_pnl_from_tree,
 )
 
@@ -467,3 +469,139 @@ def test_extract_bank_pnl_from_tree_covers_db_boc_nbg_and_italian_prefixes() -> 
     boc_obs = {o["metric_key"]: o for o in extract_bank_pnl_from_tree(boc_tree, source_key="boc")}
     assert boc_obs["operating_income"]["value"] == 1_039e6
     assert boc_obs["operating_expenses"]["value"] == 428e6
+
+
+def test_bank_italian_curly_apostrophe_pnl_credit_card_book_and_partial_opex() -> None:
+    """Verify v0.47.2 fixes:
+    1. Italian Bank-of-Italy P&L rows with curly apostrophe prefer parent net income over group.
+    2. Digital banks splitting CreditCardReceivables + LoansAndAdvancesToCustomers sum both for CoR & LDR.
+    3. Partial G&A concepts are not mapped to total operating_expenses in ESEF_IFRS_CONCEPT_MAP.
+    """
+    # 1. Bank-of-Italy PDF P&L labels (curly apostrophe \u2019)
+    ita_tree = {
+        "has_as_reported": True,
+        "unit": "EUR",
+        "periods": ["FY2025"],
+        "period_meta": {"FY2025": {"period_end": "2025-12-31"}},
+        "rows": [
+            {
+                "label": "290.   Income (Loss) before tax from continuing operations",
+                "concept": "pdf:pnl:main:290_income_loss_before_tax_from_continuing_operations",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 12_645e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "300.   Taxes on income from continuing operations",
+                "concept": "pdf:pnl:main:300_taxes_on_income_from_continuing_operations",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": -3_304e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "330.   Net income (loss)",
+                "concept": "pdf:pnl:main:330_net_income_loss",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 9_341e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "350.   Parent Company\u2019s net income (loss)",
+                "concept": "pdf:pnl:main:350_parent_company_s_net_income_loss",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 9_321e6, "unit": "EUR", "duration": "12M"}},
+            },
+        ],
+    }
+    ita_obs = {o["metric_key"]: o for o in extract_bank_pnl_from_tree(ita_tree, source_key="ita")}
+    assert ita_obs["pretax_income"]["value"] == 12_645e6
+    assert ita_obs["income_tax"]["value"] == -3_304e6
+    # Parent-attributable (priority 10) must win over group-level Net income (loss) (priority 8)
+    assert ita_obs["net_income"]["value"] == 9_321e6
+
+    # 2. Credit card receivables + loans combined for CoR and LDR
+    cc_bs_tree = {
+        "has_as_reported": True,
+        "unit": "USD",
+        "periods": ["FY2024", "FY2025"],
+        "period_meta": {
+            "FY2024": {"period_end": "2024-12-31"},
+            "FY2025": {"period_end": "2025-12-31"},
+        },
+        "rows": [
+            {
+                "label": "Credit card receivables",
+                "concept": "nu:CreditCardReceivables1",
+                "is_abstract": False,
+                "values": {
+                    "FY2024": {"val": 12_260e6, "unit": "USD"},
+                    "FY2025": {"val": 18_270e6, "unit": "USD"},
+                },
+            },
+            {
+                "label": "Loans to customers",
+                "concept": "ifrs-full:LoansAndAdvancesToCustomers",
+                "is_abstract": False,
+                "values": {
+                    "FY2024": {"val": 5_320e6, "unit": "USD"},
+                    "FY2025": {"val": 9_420e6, "unit": "USD"},
+                },
+            },
+            {
+                "label": "Total equity",
+                "concept": "ifrs-full:Equity",
+                "is_abstract": False,
+                "values": {
+                    "FY2024": {"val": 7_600e6, "unit": "USD"},
+                    "FY2025": {"val": 11_100e6, "unit": "USD"},
+                },
+            },
+        ],
+    }
+    bridge = extract_bank_equity_bridge_from_bs_tree(cc_bs_tree)
+    assert bridge["FY2024"]["total_customer_credit"] == 17_580e6
+    assert bridge["FY2025"]["total_customer_credit"] == 27_690e6
+
+    obs = [
+        _obs(
+            "loans_and_advances",
+            2024,
+            "FY",
+            "instant",
+            5_320e6,
+            "2024-12-31",
+            statement="bs",
+            currency="USD",
+        ),
+        _obs(
+            "loans_and_advances",
+            2025,
+            "FY",
+            "instant",
+            9_420e6,
+            "2025-12-31",
+            statement="bs",
+            currency="USD",
+        ),
+        _obs(
+            "customer_deposits",
+            2025,
+            "FY",
+            "instant",
+            41_900e6,
+            "2025-12-31",
+            statement="bs",
+            currency="USD",
+        ),
+        _obs("loan_loss_provisions", 2025, "FY", "12M", -4_200e6, "2025-12-31", currency="USD"),
+        _obs("net_income", 2025, "FY", "12M", 2_870e6, "2025-12-31", currency="USD"),
+    ]
+    built = build_financial_statements(
+        obs, periodicity="annual", template="bank", bank_bs_bridge=bridge
+    )
+    ratios = {r["key"]: r for r in built["ratios"]}
+    # CoR = 4,200 / avg(17,580, 27,690) = 4,200 / 22,635 = 1855.5 bps (~1856 bps, not ~5700 bps)
+    assert 1850 <= ratios["cost_of_risk_bps"]["values"]["FY2025"]["val"] <= 1860
+    # LDR = 27,690 / 41,900 = 66.1% (not 22.5%)
+    assert 65.5 <= ratios["ldr_pct"]["values"]["FY2025"]["val"] <= 66.5
+
+    # 3. Partial G&A concepts must not map to total operating_expenses
+    assert "GeneralAndAdministrativeExpense" not in ESEF_IFRS_CONCEPT_MAP
+    assert "AdministrativeExpense" not in ESEF_IFRS_CONCEPT_MAP

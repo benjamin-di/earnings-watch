@@ -667,6 +667,10 @@ class FilingsService:
                         ":operating result",
                         "groupe - en:operating income",
                     )
+                    _partial_bank_opex_tokens = (
+                        "generalandadministrativeexpense",
+                        "administrativeexpense",
+                    )
                     all_obs = [
                         o
                         for o in all_obs
@@ -675,6 +679,13 @@ class FilingsService:
                             and any(
                                 tok in str(o.get("concept") or "").lower()
                                 for tok in _bogus_bank_opinc_tokens
+                            )
+                        )
+                        and not (
+                            str(o.get("metric_key") or "") == "operating_expenses"
+                            and any(
+                                str(o.get("concept") or "").split(":")[-1].lower() == tok
+                                for tok in _partial_bank_opex_tokens
                             )
                         )
                     ]

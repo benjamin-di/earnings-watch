@@ -1485,9 +1485,11 @@ def build_ratios_and_valuation_inputs(
             rwa_v_p = _any_val("rwa", pk)
             if rwa_v_p is not None and rwa_v_p > 0:
                 rwa_stock[pk] = rwa_v_p
-            ln_v = _any_val("loans_and_advances", pk)
-            if ln_v is not None and ln_v > 0:
-                loans_stock[pk] = ln_v
+            ln_v = b.get("total_customer_credit")
+            if ln_v is None:
+                ln_v = _any_val("loans_and_advances", pk)
+            if isinstance(ln_v, (int, float)) and math.isfinite(ln_v) and ln_v > 0:
+                loans_stock[pk] = float(ln_v)
 
         def _avg_stock(stock: Mapping[str, float], p: str) -> tuple[float | None, str]:
             closing = stock.get(p)
@@ -1602,7 +1604,7 @@ def build_ratios_and_valuation_inputs(
             lev_p = _val("leverage_ratio", p)
             if lev_p is not None:
                 lev_rat_vals[p] = {"val": round(_norm_pct(lev_p), 2), "unit": "%", "end": b_end}
-            loans_p = _val("loans_and_advances", p)
+            loans_p = loans_stock.get(p) or _val("loans_and_advances", p)
             deps_p = _val("customer_deposits", p)
             if loans_p is not None and deps_p is not None and deps_p > 0:
                 ldr_vals[p] = {
@@ -2877,6 +2879,8 @@ def extract_bank_equity_bridge_from_bs_tree(
         intang_combined: float | None = None
         goodwill_only: float | None = None
         other_intang: float | None = None
+        bs_loans: float | None = None
+        bs_cc_recv: float | None = None
         # Component sum fallback for Italian ESEF/PDF balance sheets without a top-level Total Equity line
         ord_components: list[float] = []
         ccy = default_ccy
@@ -2914,6 +2918,17 @@ def extract_bank_equity_bridge_from_bs_tree(
                 )
             ) or local in ("equityandliabilities", "investmentaccountedforusingequitymethod"):
                 continue
+
+            # 0. Customer loans + credit card receivables (for card-heavy issuers like Nu)
+            if local == "loansandadvancestocustomers" or lbl in (
+                "loans to customers",
+                "loans and advances to customers",
+            ):
+                if bs_loans is None and val > 0:
+                    bs_loans = val
+            if "creditcardreceivables" in local or lbl == "credit card receivables":
+                if bs_cc_recv is None and val > 0:
+                    bs_cc_recv = val
 
             # 1. Total Equity
             if (
@@ -3094,6 +3109,9 @@ def extract_bank_equity_bridge_from_bs_tree(
             intang_val = (goodwill_only or 0.0) + (other_intang or 0.0)
 
         tbv_val = round(book_val - intang_val, 2) if intang_val is not None else round(book_val, 2)
+        total_cust_credit: float | None = None
+        if bs_cc_recv is not None and bs_loans is not None:
+            total_cust_credit = round(bs_loans + bs_cc_recv, 2)
         out[p] = {
             "currency": ccy,
             "period_end": str((period_meta.get(p) or {}).get("period_end") or ""),
@@ -3104,6 +3122,11 @@ def extract_bank_equity_bridge_from_bs_tree(
             "book_value": round(book_val, 2),
             "intangibles": round(intang_val, 2) if intang_val is not None else None,
             "tangible_book_value": tbv_val,
+            **(
+                {"total_customer_credit": total_cust_credit}
+                if total_cust_credit is not None
+                else {}
+            ),
         }
     return out
 
@@ -3304,6 +3327,7 @@ def extract_bank_pnl_from_tree(
                 "profit (loss) before income taxes",
                 "income before income taxes",
                 "profit before income tax",
+                "income (loss) before tax from continuing operations",
             ),
         ),
         (
@@ -3316,6 +3340,7 @@ def extract_bank_pnl_from_tree(
                 "income tax expense",
                 "income tax expense (benefit)",
                 "tax expense (income)",
+                "taxes on income from continuing operations",
                 "taxation",
                 "taxes",
                 "tax",
@@ -3324,7 +3349,7 @@ def extract_bank_pnl_from_tree(
         (
             "net_income",
             "Net Profit",
-            9,
+            10,
             (
                 "profit attributable to owners of the parent",
                 "profit (loss), attributable to owners of parent",
@@ -3334,9 +3359,18 @@ def extract_bank_pnl_from_tree(
                 "net profit attributable to shareholders",
                 "net income attributable to shareholders",
                 "consolidated result attributable to commerzbank shareholders",
+                "parent company's net income (loss)",
                 "group net income",
+            ),
+        ),
+        (
+            "net_income",
+            "Net Profit",
+            8,
+            (
                 "net profit",
                 "net income",
+                "net income (loss)",
                 "net income for the year",
                 "profit for the period",
                 "profit for the year",
@@ -3380,7 +3414,9 @@ def extract_bank_pnl_from_tree(
             # Never map EBIT / Operating Profit to bank operating_income
             if local in ("profitlossfromoperatingactivities", "operating_profit_loss"):
                 continue
-            lbl_raw = re.sub(r"\s+", " ", str(r.get("label") or "").strip().lower())
+            lbl_raw = re.sub(r"\s+", " ", str(r.get("label") or "").strip().lower()).replace(
+                "\u2019", "'"
+            )
             lbl = re.sub(r"^\d+\.\s+", "", lbl_raw)
             dur = str(cell.get("duration") or ("12M" if fp == "FY" else "3M"))
             ccy = str(cell.get("unit") or default_ccy).upper()
