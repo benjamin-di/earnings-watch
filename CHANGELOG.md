@@ -4,6 +4,8 @@
 
 ### Fixed
 - `filings_library/databook_statements`: extract consolidated Income Statement (`pnl`) trees alongside Balance Sheet (`bs`) from `.xlsx` investor databooks (`databook-stmts-3`), supporting Col-B labels, horizontal `Group` block scoping, standalone `3M` quarter filtering, and running-subtotal calculation checks. Unlocks `Income Statement -> Quarterly` for EU banks while keeping `Annual` anchored on statutory ESEF XBRL via taxonomy coherence.
+- `filings_library/web_static`: deduplicate the Financials/Filings header yield chip (suppress the generic `Yield` chip when valuation already renders a yield chip), standardize the fallback chip label to `Div Yield`, and label buyback-only shareholder yield as `Buyback Yield` instead of `Total Yield`.
+- `earnings_watch/connections`: read the actual `get_company_capital_returns()` keys (`dividends`, `amount`, `declaration_date`) in the bank dividend-yield fallback so issuers without market-provider dividends (e.g. UK `.L` banks) populate cash dividend yield and Total Yield.
 
 ### Upgrade
 - Action required: none.
