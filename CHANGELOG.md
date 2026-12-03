@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.40.1] - 2026-12-03
+
+### Fixed
+- `filings_library/databook_extract` & `financials`: parse two-row `Q1-3`/`9M`/`Q1-2`/`6M` and `Mar`/`Jun`/`Sep`/`Dec` databook headers cleanly without falling through to bare-year `FY20xx`; skip segment-only databook sheets (`*segment*` without `group`/`consolidated`) during default mapping so divisional figures never overwrite Group totals; drop future-dated `databook_xlsx`/`pdf_layout` observations (`period_end > min(today, filed_date) + 15d`) at both extraction and read time.
+- `filings_library/web_static`: trigger cached market/valuation fetch when entering the Financials tab on any sub-tab so bank (`P/TBV`, `P/BV`, `TBV`, `Div Yield`) and corporate (`EV`, `Net Debt`, `LTM EBITDA`, `EV/EBITDA`) header chips render immediately on initial load.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.40.0 (zero schema changes).
+
 ## [0.40.0] - 2026-12-03
 
 ### Added
