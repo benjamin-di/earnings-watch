@@ -92,7 +92,7 @@ def test_observation_rank_prefers_annual_report_over_later_quarterly_comparative
 
 def test_store_list_financial_observations_joins_form_family(tmp_path: Path) -> None:
     store = FilingsStore(tmp_path / "filings.sqlite3")
-    store.upsert_company(CompanyTarget(source_key="acme-hk", name="Acme HK", ticker="1234.HK"))
+    store.upsert_company(CompanyTarget(source_key="acme-hk", name="Acme HK", ticker="ACME"))
     for doc_id, fam, filed, loc in (
         ("doc_ar_2025", FormFamily.ANNUAL_REPORT, "2026-04-01", "page:121"),
         ("doc_q3_2026", FormFamily.RESULTS_RELEASE, "2026-10-26", "page:10"),
@@ -224,7 +224,7 @@ def test_locate_pdf_bbox_disambiguates_duplicate_tokens_by_label_and_year() -> N
 def test_web_api_serves_webp_page_image_and_bbox_on_allowlisted_paths(tmp_path: Path) -> None:
     store = FilingsStore(tmp_path / "filings.sqlite3")
     cas = ContentAddressedStore(tmp_path)
-    store.upsert_company(CompanyTarget(source_key="acme-hk", name="Acme HK", ticker="1234.HK"))
+    store.upsert_company(CompanyTarget(source_key="acme-hk", name="Acme HK", ticker="ACME"))
 
     raw_pdf_sha = cas.put_bytes(b"%PDF-1.4\n%fake\n")
     webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
