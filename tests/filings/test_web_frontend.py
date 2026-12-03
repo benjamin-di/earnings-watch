@@ -744,6 +744,28 @@ def test_render_valuation_chips_chart_and_ratios_pane() -> None:
         assert.ok(bankChips.includes("<em>Total Yield</em>"));
         assert.ok(!bankChips.includes("<em>EV</em>"));
 
+        // Buyback-only bank (no cash dividend) must label "Buyback Yield", never "Total Yield"
+        const bbOnlyChips = app.renderValuationChipsHtml({
+          template: "bank",
+          currency: "USD",
+          buyback_yield_pct: 1.81,
+          dividend_yield_pct: null,
+          total_shareholder_yield_pct: 1.81,
+        });
+        assert.ok(bbOnlyChips.includes("<em>Buyback Yield</em>"));
+        assert.ok(!bbOnlyChips.includes("<em>Total Yield</em>"));
+
+        // Dividend-only bank labels "Div Yield"
+        const divOnlyChips = app.renderValuationChipsHtml({
+          template: "bank",
+          currency: "EUR",
+          dividend_yield_pct: 4.01,
+          buyback_yield_pct: null,
+          total_shareholder_yield_pct: 4.01,
+        });
+        assert.ok(divOnlyChips.includes("<em>Div Yield</em>"));
+        assert.ok(!divOnlyChips.includes("<em>Total Yield</em>"));
+
         const bankPane = app.renderRatiosValuationPaneHtml(
           { template: "bank", ratios_periods: ["FY2025"], ratios: [] },
           bankVal

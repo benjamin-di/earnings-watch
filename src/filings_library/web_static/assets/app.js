@@ -1376,7 +1376,9 @@ export function renderValuationChipsHtml(valuation) {
       );
     }
     if (valuation.total_shareholder_yield_pct != null) {
-      const lbl = valuation.buyback_yield_pct != null ? "Total Yield" : "Div Yield";
+      const hasDiv = valuation.dividend_yield_pct != null && Number(valuation.dividend_yield_pct) > 0;
+      const hasBb = valuation.buyback_yield_pct != null && Number(valuation.buyback_yield_pct) > 0;
+      const lbl = hasDiv && hasBb ? "Total Yield" : hasBb ? "Buyback Yield" : "Div Yield";
       const parts = [
         valuation.dividend_yield_pct != null ? `Div ${Number(valuation.dividend_yield_pct).toFixed(2)}% (${valuation.dividend_yield_source || "market"})` : null,
         valuation.buyback_yield_pct != null ? `Buyback ${Number(valuation.buyback_yield_pct).toFixed(2)}% (${valuation.buyback_label || "auth."})` : null,
@@ -2257,9 +2259,10 @@ function renderMarketHeaderStrip(marketData) {
     return `<span class="mkt-chip"><em>${esc(label)}</em> <strong class="mkt-delta ${cls}">${esc(formatSignedPct(val))}</strong></span>`;
   };
   const mcap = formatMarketCap(s.market_cap, ccy);
+  const hasValYield = marketData?.valuation?.total_shareholder_yield_pct != null;
   const yieldChip =
-    s.ttm_yield_pct != null
-      ? `<span class="mkt-chip" title="${esc(s.ttm_dividend != null ? `TTM dividend: ${ccy ? ccy + " " : ""}${s.ttm_dividend}` : "TTM dividend yield")}"><em>Yield</em> <strong>${esc(Number(s.ttm_yield_pct).toFixed(2))}%</strong></span>`
+    !hasValYield && s.ttm_yield_pct != null
+      ? `<span class="mkt-chip" title="${esc(s.ttm_dividend != null ? `TTM dividend: ${ccy ? ccy + " " : ""}${s.ttm_dividend}` : "TTM dividend yield")}"><em>Div Yield</em> <strong>${esc(Number(s.ttm_yield_pct).toFixed(2))}%</strong></span>`
       : "";
   const activeBuybacks = Array.isArray(state.companyCapitalReturns?.active_buybacks)
     ? state.companyCapitalReturns.active_buybacks

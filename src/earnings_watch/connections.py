@@ -2588,6 +2588,7 @@ def create_app(
                                 )
                                 cutoff = ref_day - timedelta(days=365)
                                 decs = [
+                                    *(cap.get("dividends") or []),
                                     *(cap.get("upcoming_dividends") or []),
                                     *(cap.get("past_dividends") or []),
                                 ]
@@ -2599,6 +2600,7 @@ def create_app(
                                     d_date_s = str(
                                         d.get("ex_date")
                                         or d.get("pay_date")
+                                        or d.get("declaration_date")
                                         or d.get("declared_date")
                                         or ""
                                     )[:10]
@@ -2610,7 +2612,11 @@ def create_app(
                                         continue
                                     if not (cutoff < dd <= ref_day):
                                         continue
-                                    amt = d.get("amount_per_share")
+                                    amt = (
+                                        d.get("amount")
+                                        if d.get("amount") is not None
+                                        else d.get("amount_per_share")
+                                    )
                                     d_ccy = str(d.get("currency") or "").upper()
                                     if not isinstance(amt, (int, float)) or amt <= 0:
                                         continue
