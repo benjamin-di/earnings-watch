@@ -1769,7 +1769,7 @@ def compute_corporate_valuation(
 def extract_bank_equity_bridge_from_bs_tree(
     bs_payload: Mapping[str, Any] | None,
 ) -> dict[str, dict[str, Any]]:
-    """Extract canonical `bank-analyst` Equity -> Book Value -> TBV bridge per period from a stitched BS tree.
+    """Extract canonical canonical IFRS Equity -> Book Value -> TBV bridge per period from a stitched BS tree.
 
     Canonical rules:
     - `Book Value = Total Equity - NCI - AT1 (in equity)`.
