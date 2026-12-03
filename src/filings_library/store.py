@@ -1952,19 +1952,21 @@ class FilingsStore:
         basis: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return stored financial observations for `source_key`."""
-        clauses = ["source_key = ?"]
+        clauses = ["o.source_key = ?"]
         params: list[Any] = [source_key]
         if statements:
             placeholders = ", ".join("?" for _ in statements)
-            clauses.append(f"statement IN ({placeholders})")
+            clauses.append(f"o.statement IN ({placeholders})")
             params.extend(str(s) for s in statements)
         if basis:
-            clauses.append("basis = ?")
+            clauses.append("o.basis = ?")
             params.append(basis)
         sql = (
-            "SELECT * FROM financial_observations "
+            "SELECT o.*, COALESCE(d.form_family, '') AS form_family "
+            "FROM financial_observations o "
+            "LEFT JOIN documents d ON d.document_id = o.document_id "
             f"WHERE {' AND '.join(clauses)} "
-            "ORDER BY fiscal_year DESC, fiscal_period DESC, tier ASC, id DESC"
+            "ORDER BY o.fiscal_year DESC, o.fiscal_period DESC, o.tier ASC, o.id DESC"
         )
         return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
 

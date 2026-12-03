@@ -1930,6 +1930,36 @@ mark.proof-hit {
   border-radius: var(--radius-sm);
   background: #fff;
 }
+.pdf-proof-stage {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 12px;
+}
+.pdf-proof-canvas {
+  position: relative;
+  display: inline-block;
+  width: min(100%, 820px);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+}
+.pdf-proof-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+}
+.pdf-proof-bbox {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(245, 158, 11, 0.28);
+  border: 2px solid #d97706;
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+  box-sizing: border-box;
+}
 
 /* ==================== RESPONSIVE ==================== */
 @media (max-width: 1080px) {

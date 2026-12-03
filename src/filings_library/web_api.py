@@ -551,6 +551,7 @@ def build_web_routes(
         printed_value = (request.query_params.get("printed_value") or "").strip()
         raw_val = (request.query_params.get("val") or "").strip()
         raw_scale = (request.query_params.get("source_scale") or "").strip()
+        period_end = (request.query_params.get("period_end") or "").strip()
         target_val: float | None = None
         if raw_val:
             try:
@@ -576,9 +577,78 @@ def build_web_routes(
                 expanded = expand_sections_for_reader(service.store.get_sections(document_id))
                 mime = (doc.source_mime or "").lower()
 
-                # 1. PDF fast path
+                # 1. PDF fast path (with optional pre-rendered WebP + CropBox bbox overlay)
                 if "pdf" in mime:
+                    import json as _json
+
+                    from filings_library.models import ArtifactKind
+                    from filings_library.pdf_proof import (
+                        PDF_PROOF_VERSION,
+                        bbox_converter_id,
+                        locate_pdf_bbox,
+                        parse_page_locator,
+                        webp_converter_id,
+                    )
+
                     clean_loc = locator_hint if locator_hint.startswith("page:") else ""
+                    page_num = parse_page_locator(clean_loc)
+                    page_image_url: str | None = None
+                    bbox_result: dict[str, Any] | None = None
+                    if page_num is not None and doc.source_sha256:
+                        webp_art = service.store.get_artifact(
+                            source_sha256=doc.source_sha256,
+                            kind=ArtifactKind.PDF_PAGE_WEBP,
+                            converter_id=webp_converter_id(page_num),
+                            converter_version=PDF_PROOF_VERSION,
+                        )
+                        if webp_art is not None and service.cas.has(
+                            str(webp_art["artifact_sha256"])
+                        ):
+                            page_image_url = (
+                                f"/api/documents/{quote(document_id, safe='')}/raw"
+                                f"?page={page_num}&format=webp"
+                            )
+                        bbox_art = service.store.get_artifact(
+                            source_sha256=doc.source_sha256,
+                            kind=ArtifactKind.PDF_PAGE_BBOX,
+                            converter_id=bbox_converter_id(page_num),
+                            converter_version=PDF_PROOF_VERSION,
+                        )
+                        if bbox_art is not None and service.cas.has(
+                            str(bbox_art["artifact_sha256"])
+                        ):
+                            try:
+                                bbox_idx = _json.loads(
+                                    service.cas.get_bytes(str(bbox_art["artifact_sha256"])).decode(
+                                        "utf-8"
+                                    )
+                                )
+                                bbox_result = locate_pdf_bbox(
+                                    bbox_idx,
+                                    label=label,
+                                    printed_value=printed_value,
+                                    target_val=target_val,
+                                    source_scale=target_scale,
+                                    period_end=period_end,
+                                )
+                            except Exception:
+                                bbox_result = None
+
+                    if bbox_result is not None:
+                        return {
+                            "document_id": document_id,
+                            "locator": clean_loc,
+                            "table_idx": None,
+                            "row_idx": None,
+                            "col_idx": None,
+                            "printed_text": bbox_result.get("printed_text")
+                            or printed_value
+                            or None,
+                            "bbox": bbox_result.get("bbox"),
+                            "page_image_url": page_image_url,
+                            "match_count": int(bbox_result.get("match_count") or 0),
+                            "confidence": str(bbox_result.get("confidence") or "page-only"),
+                        }
                     return {
                         "document_id": document_id,
                         "locator": clean_loc,
@@ -586,6 +656,8 @@ def build_web_routes(
                         "row_idx": None,
                         "col_idx": None,
                         "printed_text": printed_value or None,
+                        "bbox": None,
+                        "page_image_url": page_image_url,
                         "match_count": 1 if clean_loc else 0,
                         "confidence": "exact"
                         if (clean_loc and printed_value)
@@ -1048,6 +1120,52 @@ def build_web_routes(
         if err is not None or subject is None:
             return err or _json({"error": "unauthorized"}, 401)
         document_id = request.path_params["document_id"]
+        req_format = (request.query_params.get("format") or "").strip().lower()
+        req_page_raw = (request.query_params.get("page") or "").strip()
+        if req_format == "webp":
+            try:
+                req_page = int(req_page_raw)
+            except ValueError:
+                return _json({"error": "invalid_page"}, 400)
+            if req_page < 1 or req_page > 10000:
+                return _json({"error": "invalid_page"}, 400)
+            try:
+                allowed = await service._allowed_keys(subject)
+
+                def _load_webp() -> bytes | None:
+                    from filings_library.models import ArtifactKind
+                    from filings_library.pdf_proof import PDF_PROOF_VERSION, webp_converter_id
+
+                    doc = service.store.get_document(document_id)
+                    if doc is None or doc.source_key not in allowed or not doc.source_sha256:
+                        return None
+                    art = service.store.get_artifact(
+                        source_sha256=doc.source_sha256,
+                        kind=ArtifactKind.PDF_PAGE_WEBP,
+                        converter_id=webp_converter_id(req_page),
+                        converter_version=PDF_PROOF_VERSION,
+                    )
+                    if art is None:
+                        return None
+                    sha = str(art["artifact_sha256"])
+                    if not service.cas.has(sha):
+                        return None
+                    return service.cas.get_bytes(sha)
+
+                webp_bytes = await service._run_db(_load_webp)
+            except HubUnavailableError as exc:
+                return _json({"error": "hub_unavailable", "detail": str(exc)}, 503)
+            if webp_bytes is None:
+                return _json({"error": "not_found"}, 404)
+            return Response(
+                content=webp_bytes,
+                media_type="image/webp",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
         try:
             allowed = await service._allowed_keys(subject)
 

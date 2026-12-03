@@ -301,8 +301,20 @@ def number_occurs_in_text(value: float, text: str, *, scale: int = 1) -> bool:
     return False
 
 
-def _observation_rank(obs: Mapping[str, Any]) -> tuple[int, int, int, str, str, int]:
-    """Ranking key where LOWER tier/verification and HIGHER decimals/filed_date/doc-link win.
+_FORM_FAMILY_RANK: dict[str, int] = {
+    "annual_report": 4,
+    "financial_statements": 4,
+    "interim_report": 3,
+    "quarterly_report": 3,
+    "databook": 2,
+    "results_release": 1,
+    "offering": 0,
+    "current_report": 0,
+}
+
+
+def _observation_rank(obs: Mapping[str, Any]) -> tuple[int, int, int, int, str, str, int]:
+    """Ranking key where LOWER tier/verification and HIGHER decimals/form_family/filed_date/doc-link win.
 
     Returns a tuple compared with `max()` (higher tuple wins).
     """
@@ -311,11 +323,13 @@ def _observation_rank(obs: Mapping[str, Any]) -> tuple[int, int, int, str, str, 
     ver_rank = _VERIFICATION_RANK.get(ver_status, 2)
     raw_dec = obs.get("decimals")
     dec_score = int(raw_dec) if isinstance(raw_dec, (int, float)) else -999
+    form_fam = str(obs.get("form_family") or "").strip().lower()
+    fam_rank = _FORM_FAMILY_RANK.get(form_fam, 0)
     filed = sanitize_filed_date(str(obs.get("filed_date") or ""))
     period_end = sanitize_filed_date(str(obs.get("period_end") or ""))
     has_doc = 1 if str(obs.get("document_id") or "").strip() else 0
     # Higher tuple wins in max(): negate tier and ver_rank so tier=1 > tier=2 > tier=3
-    return (-tier, -ver_rank, dec_score, filed, period_end, has_doc)
+    return (-tier, -ver_rank, dec_score, fam_rank, filed, period_end, has_doc)
 
 
 def select_winning_observations(

@@ -2470,15 +2470,19 @@ export function renderSourceProofDockHtml({
   const locText = effLocator || sectionData?.locator || "";
   const provParts = [effForm, effFiled ? `Filed ${effFiled}` : "", locText].filter(Boolean);
   const pdfRawUrl = isPdf && effDocId ? buildPdfRawUrl(effDocId, locText) : "";
+  const pageImageUrl = isPdf && anchor?.page_image_url ? String(anchor.page_image_url) : "";
+  const pageImageSrc = pageImageUrl ? (pdfImageBlobCache.get(pageImageUrl) || pageImageUrl) : "";
+  const effViewMode = viewMode === "image" && !pageImageUrl ? "extracted" : viewMode;
   const pdfPageMatch = /^page:(\d+)$/i.exec(String(locText || ""));
   const pdfBtnLabel = pdfPageMatch ? `Open PDF p. ${pdfPageMatch[1]} ↗` : "Open PDF ↗";
   const safeExtUrl = isSafeHttpsUrl(doc?.source_url) ? doc.source_url : "";
   const modeToggleHtml =
-    isPdf && hasRaw
+    isPdf && (hasRaw || pageImageUrl)
       ? `
         <div class="segmented" role="group" aria-label="Proof view mode">
-          <button type="button" class="seg-btn ${viewMode === "extracted" ? "active" : ""}" data-proof-mode="extracted">Highlighted Text</button>
-          <button type="button" class="seg-btn ${viewMode === "pdf" ? "active" : ""}" data-proof-mode="pdf">Original PDF</button>
+          ${pageImageUrl ? `<button type="button" class="seg-btn ${effViewMode === "image" ? "active" : ""}" data-proof-mode="image">Page Image</button>` : ""}
+          <button type="button" class="seg-btn ${effViewMode === "extracted" ? "active" : ""}" data-proof-mode="extracted">Highlighted Text</button>
+          ${hasRaw ? `<button type="button" class="seg-btn ${effViewMode === "pdf" ? "active" : ""}" data-proof-mode="pdf">Original PDF</button>` : ""}
         </div>
       `
       : "";
@@ -2505,7 +2509,37 @@ export function renderSourceProofDockHtml({
     bodyHtml = `<div class="empty-state">Loading source proof…</div>`;
   } else if (error) {
     bodyHtml = `<div class="empty-state">Unable to load source filing: ${esc(error)}</div>`;
-  } else if (viewMode === "pdf" && isPdf && hasRaw && pdfRawUrl) {
+  } else if (effViewMode === "image" && isPdf && pageImageSrc) {
+    const bbox = anchor?.bbox;
+    const hasBbox =
+      bbox &&
+      Number.isFinite(Number(bbox.x)) &&
+      Number.isFinite(Number(bbox.y)) &&
+      Number.isFinite(Number(bbox.w)) &&
+      Number.isFinite(Number(bbox.h));
+    const bboxStyle = hasBbox
+      ? `left:${(Number(bbox.x) * 100).toFixed(2)}%;top:${(Number(bbox.y) * 100).toFixed(2)}%;width:${(Number(bbox.w) * 100).toFixed(2)}%;height:${(Number(bbox.h) * 100).toFixed(2)}%;`
+      : "";
+    const imgNoticeParts = [];
+    if (target.derived && !activeOp) {
+      imgNoticeParts.push("Derived figure — verify against underlying components or filing.");
+    }
+    if (!hasBbox) {
+      imgNoticeParts.push("Page-level visual proof (exact cell highlight unavailable on this page).");
+    }
+    const imgNoticeHtml = imgNoticeParts.length
+      ? `<div class="proof-dock-notice">${esc(imgNoticeParts.join(" "))}</div>`
+      : "";
+    bodyHtml = `
+      ${imgNoticeHtml}
+      <div class="pdf-proof-stage">
+        <div class="pdf-proof-canvas">
+          <img class="pdf-proof-img" src="${esc(pageImageSrc)}" alt="${esc(`Source filing ${locText || "page"}`)}" />
+          ${hasBbox ? `<div class="pdf-proof-bbox" style="${bboxStyle}" aria-label="Highlighted source number"></div>` : ""}
+        </div>
+      </div>
+    `;
+  } else if (effViewMode === "pdf" && isPdf && hasRaw && pdfRawUrl) {
     bodyHtml = `<iframe class="proof-dock-frame" data-proof-frame-key="${esc(pdfRawUrl)}" src="${esc(pdfRawUrl)}" title="Source filing PDF"></iframe>`;
   } else if (sectionData?.markdown) {
     const noticeParts = [];
@@ -2571,12 +2605,54 @@ export function renderSourceProofDockHtml({
   `;
 }
 
+const pdfImageBlobCache = new Map();
+
+async function ensureCachedPdfPageImage(url) {
+  if (!url) return;
+  if (pdfImageBlobCache.has(url)) return;
+  if (typeof fetch !== "function" || typeof FileReader !== "function") {
+    return;
+  }
+  try {
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (!resp.ok) return;
+    const blob = await resp.blob();
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(reader.error || new Error("read failed"));
+      reader.readAsDataURL(blob);
+    });
+    if (!dataUrl) return;
+    if (pdfImageBlobCache.size >= 24) {
+      const oldestKey = pdfImageBlobCache.keys().next().value;
+      if (oldestKey) pdfImageBlobCache.delete(oldestKey);
+    }
+    pdfImageBlobCache.set(url, dataUrl);
+  } catch {
+    // Fallback to direct <img> src if fetch fails.
+  }
+}
+
 function scrollProofHitIntoView() {
   const body = document.getElementById("proof-dock-body");
   if (!body) return;
-  const hit = body.querySelector("mark.proof-hit, .pdf-line-hit, .proof-cell-hit");
+  const hit = body.querySelector(".pdf-proof-bbox, mark.proof-hit, .pdf-line-hit, .proof-cell-hit");
   if (hit && typeof hit.scrollIntoView === "function") {
     hit.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
+  }
+  const img = body.querySelector("img.pdf-proof-img");
+  if (img && !img.complete) {
+    img.addEventListener(
+      "load",
+      () => {
+        const bboxEl = body.querySelector(".pdf-proof-bbox");
+        if (bboxEl && typeof bboxEl.scrollIntoView === "function") {
+          bboxEl.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
+        }
+      },
+      { once: true }
+    );
   }
 }
 
@@ -2618,6 +2694,7 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
   const val = activeOp ? activeOp.val : target.val;
   const scale = activeOp ? activeOp.source_scale ?? target.sourceScale : target.sourceScale;
   const factId = activeOp ? activeOp.fact_id || "" : target.factId || "";
+  const periodEnd = activeOp ? activeOp.end || "" : target.periodEnd || "";
 
   try {
     const locQs = new URLSearchParams({ locate: "1" });
@@ -2628,6 +2705,7 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
     if (printedVal) locQs.set("printed_value", printedVal);
     if (typeof val === "number" && Number.isFinite(val)) locQs.set("val", String(val));
     if (typeof scale === "number" && scale > 0) locQs.set("source_scale", String(scale));
+    if (periodEnd) locQs.set("period_end", periodEnd);
 
     const [detail, anchor] = await Promise.all([
       apiGetCached(`/api/documents/${encodeURIComponent(docId)}`),
@@ -2636,6 +2714,11 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
     if (reqId !== state.proofSeq) return;
     state.proofDocDetail = detail;
     state.proofAnchor = anchor;
+    if (anchor?.page_image_url) {
+      state.proofViewMode = "image";
+      await ensureCachedPdfPageImage(anchor.page_image_url);
+      if (reqId !== state.proofSeq) return;
+    }
     const chosenLoc =
       anchor?.locator || locator || chooseInitialSection(detail.outline || [], "");
     const secQs = new URLSearchParams();
@@ -3699,11 +3782,12 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
     });
     proofDockEl.querySelectorAll("[data-proof-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const nextMode = btn.dataset.proofMode === "pdf" ? "pdf" : "extracted";
+        const rawMode = btn.dataset.proofMode;
+        const nextMode = rawMode === "pdf" ? "pdf" : rawMode === "image" ? "image" : "extracted";
         if (nextMode === state.proofViewMode) return;
         state.proofViewMode = nextMode;
         renderCompaniesView();
-        if (nextMode === "extracted") scrollProofHitIntoView();
+        if (nextMode === "extracted" || nextMode === "image") scrollProofHitIntoView();
       });
     });
     proofDockEl.querySelectorAll("[data-proof-operand]").forEach((btn) => {

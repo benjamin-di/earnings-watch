@@ -1407,6 +1407,14 @@ async def sync_once(
             except Exception as exc:
                 result.errors.append(f"{company.source_key}/pdf_statements: {exc}")
 
+        # Pre-render WebP page images + CropBox-normalized bbox indices for PDF statement pages
+        try:
+            from filings_library.pdf_proof import sync_pdf_proof_artifacts_for_company
+
+            sync_pdf_proof_artifacts_for_company(company, store, cas)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/pdf_proof: {exc}")
+
         # Deterministic HTML pipe-table statements (424B4/S-1/F-1/6-K) when XBRL trees are absent
         try:
             from filings_library.html_statements import sync_html_statement_trees_for_company

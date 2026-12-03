@@ -32,6 +32,8 @@ class ArtifactKind(StrEnum):
     FACTS_JSON = "facts_json"
     STATEMENT_TREE = "statement_tree"
     ASR_JSON = "asr_json"
+    PDF_PAGE_WEBP = "pdf_page_webp"
+    PDF_PAGE_BBOX = "pdf_page_bbox"
 
 
 class SourceAdapter(StrEnum):
