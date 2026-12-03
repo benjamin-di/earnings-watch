@@ -2620,7 +2620,7 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
   const factId = activeOp ? activeOp.fact_id || "" : target.factId || "";
 
   try {
-    const locQs = new URLSearchParams();
+    const locQs = new URLSearchParams({ locate: "1" });
     if (locator) locQs.set("locator", locator);
     if (factId) locQs.set("fact_id", factId);
     if (target.concept) locQs.set("concept", target.concept);
@@ -2631,7 +2631,7 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
 
     const [detail, anchor] = await Promise.all([
       apiGetCached(`/api/documents/${encodeURIComponent(docId)}`),
-      apiGetCached(`/api/documents/${encodeURIComponent(docId)}/locate-fact?${locQs}`).catch(() => null),
+      apiGetCached(`/api/documents/${encodeURIComponent(docId)}/section?${locQs}`).catch(() => null),
     ]);
     if (reqId !== state.proofSeq) return;
     state.proofDocDetail = detail;

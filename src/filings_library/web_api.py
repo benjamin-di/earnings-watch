@@ -766,6 +766,8 @@ def build_web_routes(
         return _json(result)
 
     async def _api_document_section(request: Request) -> Response:
+        if request.query_params.get("locate") in ("1", "true", "True"):
+            return await _api_document_locate_fact(request)
         subject, _, err = _require_subject_api(request)
         if err is not None or subject is None:
             return err or _json({"error": "unauthorized"}, 401)

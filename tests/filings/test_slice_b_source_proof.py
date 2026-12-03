@@ -320,9 +320,9 @@ def test_locate_fact_api_resolves_ixbrl_and_databook_float_tolerance(tmp_path: P
     # Auth check
     assert client.get("/api/documents/doc-sec-1/locate-fact").status_code == 401
 
-    # iXBRL resolve by fact_id
+    # iXBRL resolve via /section?locate=1 (edge-allowlisted path) and /locate-fact
     r1 = client.get(
-        "/api/documents/doc-sec-1/locate-fact?fact_id=f-72&concept=us-gaap:Revenues&val=402836000000",
+        "/api/documents/doc-sec-1/section?locate=1&fact_id=f-72&concept=us-gaap:Revenues&val=402836000000",
         headers={"x-test-user": "alice"},
     )
     assert r1.status_code == 200
@@ -336,7 +336,7 @@ def test_locate_fact_api_resolves_ixbrl_and_databook_float_tolerance(tmp_path: P
 
     # Databook resolve with float rounding tolerance (12282.8188 vs 12282.81877362565)
     r2 = client.get(
-        "/api/documents/doc-db-1/locate-fact?locator=section:sheet-group&label=Total%20underlying%20revenues&printed_value=12282.8188&val=12282818773.63&source_scale=1000000",
+        "/api/documents/doc-db-1/section?locate=1&locator=section:sheet-group&label=Total%20underlying%20revenues&printed_value=12282.8188&val=12282818773.63&source_scale=1000000",
         headers={"x-test-user": "alice"},
     )
     assert r2.status_code == 200
