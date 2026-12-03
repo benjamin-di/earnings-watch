@@ -1,12 +1,17 @@
 # Changelog
 
-## [0.45.2] - 2026-12-03
+## [0.46.0] - 2026-12-03
+
+### Added
+- `filings_library/pdf_proof` & `worker`: separate worker pass (`sync_pdf_proof_artifacts_for_company`) pre-rendering 150 DPI WebP statement pages and CropBox-normalized `pdftotext -bbox-layout` word indices into CAS (`ArtifactKind.PDF_PAGE_WEBP`, `ArtifactKind.PDF_PAGE_BBOX`).
+- `filings_library/web_api` & `web_static`: serve pre-rendered PDF page WebP images via `GET /api/documents/{document_id}/raw?page=N&format=webp`, return row-label and period-year disambiguated bounding boxes on `/section?locate=1`, and render a **Page Image** view mode with an amber CSS bounding-box overlay and session cache in the Source Proof dock.
 
 ### Fixed
+- `filings_library/store` & `financials`: join `documents.form_family` in `list_financial_observations()` and rank audited `annual_report` observations ahead of later unaudited quarterly comparative columns in `_observation_rank()` (while preserving newer audited Annual Report restatements).
 - `filings_library/esef_statements`, `esef_facts`, & `sec_statements`: keep ESEF As-Reported statement labels in English for non-English-only filers (e.g. `_lab-de.xml`, `_lab-it.xml`) and dual-package filers by filtering `parse_label_linkbase()` on `xml:lang="en"`, dropping non-English linkbase fallbacks, preferring English packages per period and probing sibling packages for `_lab-en.xml`, expanding `IFRS_STANDARD_LABELS`, sentence-casing/segmenting extension QNames, and bumping `ESEF_TREE_EXTRACTOR_VERSION` to `2.1.0` so cached ESEF statement trees rebuild automatically on sync.
 
 ### Upgrade
-- Action required: none.
+- Action required: none (existing PDF statement pages backfill automatically on the next worker sync cycle).
 - Rollback: compatible with `0.45.1` (zero schema changes).
 
 ## [0.45.1] - 2026-12-03
