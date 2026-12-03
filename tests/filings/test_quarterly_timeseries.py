@@ -160,6 +160,23 @@ def test_stitcher_quarterly_taxonomy_coherence_prevents_checkerboard() -> None:
     )
     assert [r["label"] for r in q_march["rows"]] == ["Cash reserves", "Total assets"]
 
+    # Historical ESEF annuals outside the databook window must NOT append trailing Q4-only
+    # columns or orphaned IFRS rows in quarterly mode.
+    esef_old = _esef_annual_bs_tree(period_end="2022-12-31", filing_date="2023-03-14")
+    esef_old["document_id"] = "esef-annual-2022"
+    for r in esef_old["statements"]["bs"]["rows"]:
+        r["values"] = [
+            {"end": "2022-12-31", "duration": "instant", "val": 520e6, "unit": "EUR"},
+            {"end": "2021-12-31", "duration": "instant", "val": 1_894e6, "unit": "EUR"},
+        ]
+    q_with_old = stitch_as_reported_statement(
+        [esef, esef_old, db], statement="bs", periodicity="quarterly", max_periods=20
+    )
+    assert "2022-Q4" not in q_with_old["periods"]
+    assert "2021-Q4" not in q_with_old["periods"]
+    assert len(q_with_old["periods"]) == 11
+    assert [r["label"] for r in q_with_old["rows"]] == ["Cash reserves", "Total assets"]
+
     # Annual mode still anchors on statutory ESEF XBRL
     ann_res = stitch_as_reported_statement(
         [esef, db], statement="bs", periodicity="annual", max_periods=8

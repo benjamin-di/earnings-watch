@@ -531,6 +531,8 @@ def stitch_as_reported_statement(
     for tree in ordered_trees:
         stmt_block = tree["statements"][statement]
         tree_tax = _tree_taxonomy(tree)
+        if periodicity == "quarterly" and tree_tax != anchor_taxonomy:
+            continue
         form_type = str(tree.get("form_type") or "")
         form_family = _classify_tree_family(tree)
         fam_prio = _form_family_priority(form_family)
