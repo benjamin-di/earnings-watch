@@ -616,12 +616,50 @@ class FilingsService:
                 if saved_map and saved_map.get("template_kind") in ("bank", "corporate"):
                     tmpl_override = saved_map["template_kind"]
 
+            from filings_library.financials import (
+                detect_template_kind,
+                extract_bank_equity_bridge_from_bs_tree,
+            )
+
+            eff_template = (
+                tmpl_override
+                if tmpl_override in ("bank", "corporate")
+                else detect_template_kind(all_obs)
+            )
+            bank_bs_bridge: dict[str, dict[str, Any]] | None = None
+            if eff_template == "bank":
+                try:
+                    from filings_library.statement_stitcher import stitch_as_reported_statement
+
+                    meta_rows = self._store.list_filing_statement_trees(resolved, limit=24)
+                    trees: list[dict[str, Any]] = []
+                    for mr in meta_rows:
+                        sha = str(mr.get("tree_sha256") or "")
+                        if sha and self._cas.has(sha):
+                            try:
+                                trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
+                            except Exception:
+                                continue
+                    if trees:
+                        bs_annual = stitch_as_reported_statement(
+                            trees,
+                            statement="bs",
+                            periodicity="annual",
+                            fy_end_month=company.fy_end_month if company else 12,
+                            period_scheme=company.period_scheme if company else "calendar-q",
+                            max_periods=8,
+                        )
+                        bank_bs_bridge = extract_bank_equity_bridge_from_bs_tree(bs_annual)
+                except Exception:
+                    bank_bs_bridge = None
+
             stmts = build_financial_statements(
                 all_obs,
                 periodicity=norm_periodicity,
                 template=tmpl_override,
                 include_kpis=include_kpis,
                 max_periods=bounded_periods,
+                bank_bs_bridge=bank_bs_bridge,
             )
             return {
                 "source_key": resolved,

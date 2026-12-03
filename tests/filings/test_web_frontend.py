@@ -715,9 +715,42 @@ def test_render_as_reported_table_hierarchy_tieout_and_modes() -> None:
 def test_render_valuation_chips_chart_and_ratios_pane() -> None:
     _run_node(
         """
-        // Bank or null valuation renders nothing
+        // Null valuation renders nothing; bank renders P/TBV, P/BV, TBV, Total Yield
         assert.equal(app.renderValuationChipsHtml(null), "");
-        assert.equal(app.renderValuationChipsHtml({ template: "bank", enterprise_value: 100 }), "");
+        const bankVal = {
+          template: "bank",
+          currency: "GBP",
+          market_cap: 55.2e9,
+          total_equity: 78.24e9,
+          nci: 0.45e9,
+          at1_equity: 12.72e9,
+          book_value: 65.06e9,
+          intangibles: 8.28e9,
+          tangible_book_value: 56.78e9,
+          p_to_bv: 0.85,
+          p_to_tbv: 0.97,
+          rotbv_pct: 11.4,
+          dividend_yield_pct: 2.85,
+          dividend_yield_source: "filings",
+          buyback_yield_pct: 1.81,
+          buyback_label: "Active auth.",
+          total_shareholder_yield_pct: 4.66,
+          bs_period: "FY2025",
+        };
+        const bankChips = app.renderValuationChipsHtml(bankVal);
+        assert.ok(bankChips.includes("<em>P/TBV</em>"));
+        assert.ok(bankChips.includes("0.97x"));
+        assert.ok(bankChips.includes("<em>P/BV</em>"));
+        assert.ok(bankChips.includes("<em>Total Yield</em>"));
+        assert.ok(!bankChips.includes("<em>EV</em>"));
+
+        const bankPane = app.renderRatiosValuationPaneHtml(
+          { template: "bank", ratios_periods: ["FY2025"], ratios: [] },
+          bankVal
+        );
+        assert.ok(bankPane.includes("Bank Valuation &amp; Equity → TBV → CET1 Bridge"));
+        assert.ok(bankPane.includes("Tangible Book Value (TBV)"));
+        assert.ok(bankPane.includes("4.66%"));
 
         const val = {
           template: "corporate",

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from earnings_watch.engine.market import build_market_summary
 from earnings_watch.store.market import read_fx_rate, upsert_fx_rate
 from filings_library.financials import (
     build_financial_statements,
+    compute_bank_valuation,
     compute_corporate_valuation,
+    extract_bank_equity_bridge_from_bs_tree,
 )
 
 
@@ -167,7 +170,8 @@ def test_bank_template_suppresses_ev_net_debt_and_ebitda() -> None:
     ]
     res = build_financial_statements(obs, periodicity="annual", template="auto")
     assert res["template"] == "bank"
-    assert res["valuation_inputs"] is None
+    assert res["valuation_inputs"] is not None
+    assert res["valuation_inputs"]["template"] == "bank"
     ratio_keys = {r["key"] for r in res["ratios"]}
     assert "ebitda" not in ratio_keys
     assert "net_debt" not in ratio_keys
@@ -177,6 +181,190 @@ def test_bank_template_suppresses_ev_net_debt_and_ebitda() -> None:
         compute_corporate_valuation(res["valuation_inputs"], market_cap=50e9, market_currency="GBP")
         is None
     )
+
+
+def test_bank_equity_bridge_at1_placement_tieout_and_socgen_guard() -> None:
+    # 1. Barclays pattern: AT1 (£12.72B) INCLUDED inside EquityAttributableToOwnersOfParent (£77.78B)
+    barc_bs = {
+        "has_as_reported": True,
+        "unit": "GBP",
+        "periods": ["FY2025"],
+        "period_meta": {"FY2025": {"period_end": "2025-12-31"}},
+        "rows": [
+            {
+                "label": "Intangible assets and goodwill",
+                "concept": "ifrs-full:IntangibleAssetsAndGoodwill",
+                "values": {"FY2025": {"val": 8.28e9}},
+            },
+            {
+                "label": "Other Equity Interest",
+                "concept": "ifrs-full:OtherEquityInterest",
+                "values": {"FY2025": {"val": 12.72e9}},
+            },
+            {
+                "label": "Equity attributable to owners of parent",
+                "concept": "ifrs-full:EquityAttributableToOwnersOfParent",
+                "values": {"FY2025": {"val": 77.78e9}},
+            },
+            {
+                "label": "Non-controlling interests",
+                "concept": "ifrs-full:NoncontrollingInterests",
+                "values": {"FY2025": {"val": 0.45e9}},
+            },
+            {
+                "label": "Total equity",
+                "concept": "ifrs-full:Equity",
+                "values": {"FY2025": {"val": 78.24e9}},
+            },
+        ],
+    }
+    b_bridge = extract_bank_equity_bridge_from_bs_tree(barc_bs)["FY2025"]
+    assert b_bridge["at1_in_parent_equity"] is True
+    assert b_bridge["book_value"] == round(77.78e9 - 12.72e9, 2)
+    assert b_bridge["tangible_book_value"] == round(77.78e9 - 12.72e9 - 8.28e9, 2)
+
+    # 2. Deutsche Bank pattern: AT1 (€11.71B) EXCLUDED from EquityAttributableToOwnersOfParent (€69.02B)
+    db_bs = {
+        "has_as_reported": True,
+        "unit": "EUR",
+        "periods": ["FY2025"],
+        "period_meta": {"FY2025": {"period_end": "2025-12-31"}},
+        "rows": [
+            {
+                "label": "Goodwill and other intangible assets",
+                "concept": "ifrs-full:IntangibleAssetsAndGoodwill",
+                "values": {"FY2025": {"val": 7.56e9}},
+            },
+            {
+                "label": "Total shareholders' equity",
+                "concept": "ifrs-full:EquityAttributableToOwnersOfParent",
+                "values": {"FY2025": {"val": 69.02e9}},
+            },
+            {
+                "label": "Additional equity components",
+                "concept": "db:AdditionalEquityComponent",
+                "values": {"FY2025": {"val": 11.71e9}},
+            },
+            {
+                "label": "Noncontrolling interests",
+                "concept": "ifrs-full:NoncontrollingInterests",
+                "values": {"FY2025": {"val": 1.56e9}},
+            },
+            {
+                "label": "Total equity",
+                "concept": "ifrs-full:Equity",
+                "values": {"FY2025": {"val": 82.28e9}},
+            },
+        ],
+    }
+    db_bridge = extract_bank_equity_bridge_from_bs_tree(db_bs)["FY2025"]
+    assert db_bridge["at1_in_parent_equity"] is False
+    assert db_bridge["book_value"] == 69.02e9
+    assert db_bridge["tangible_book_value"] == round(69.02e9 - 7.56e9, 2)
+
+    # 3. Societe Generale guard: must NOT subtract TangibleAndIntangibleFixedAssets (€60.5B)
+    sg_bs = {
+        "has_as_reported": True,
+        "unit": "EUR",
+        "periods": ["FY2025"],
+        "period_meta": {"FY2025": {"period_end": "2025-12-31"}},
+        "rows": [
+            {
+                "label": "Tangible And Intangible Fixed Assets",
+                "concept": "SocGen:TangibleAndIntangibleFixedAssets",
+                "values": {"FY2025": {"val": 60.50e9}},
+            },
+            {
+                "label": "Goodwill",
+                "concept": "ifrs-full:Goodwill",
+                "values": {"FY2025": {"val": 5.08e9}},
+            },
+            {
+                "label": "Equity attributable to owners of parent",
+                "concept": "ifrs-full:EquityAttributableToOwnersOfParent",
+                "values": {"FY2025": {"val": 70.14e9}},
+            },
+            {
+                "label": "Other Equity Instruments Issued",
+                "concept": "SocGen:OtherEquityInstrumentsIssued",
+                "values": {"FY2025": {"val": 9.76e9}},
+            },
+            {
+                "label": "Non-controlling interests",
+                "concept": "ifrs-full:NoncontrollingInterests",
+                "values": {"FY2025": {"val": 9.38e9}},
+            },
+            {
+                "label": "Total equity",
+                "concept": "ifrs-full:Equity",
+                "values": {"FY2025": {"val": 79.53e9}},
+            },
+        ],
+    }
+    sg_bridge = extract_bank_equity_bridge_from_bs_tree(sg_bs)["FY2025"]
+    assert sg_bridge["intangibles"] == 5.08e9
+    assert sg_bridge["tangible_book_value"] > 50e9
+
+    # 4. Bank valuation multiples + CET1 bridge + dividend & buyback yield
+    val = compute_bank_valuation(
+        {
+            "template": "bank",
+            "currency": "GBP",
+            "bs_period": "FY2025",
+            "bs_period_end": "2025-12-31",
+            **b_bridge,
+            "cet1_capital": 50e9,
+            "rwa": 360e9,
+            "cet1_ratio_pct": 13.89,
+            "foreseeable_distributions": 1.5e9,
+            "net_income": 6.5e9,
+            "net_income_period": "FY2025",
+        },
+        market_cap=55.2e9,
+        market_currency="GBP",
+        dividend_yield_pct=2.85,
+        dividend_yield_source="filings",
+        buyback_amount=1.0e9,
+        buyback_currency="GBP",
+        buyback_label="Active auth.",
+    )
+    assert val is not None
+    assert val["p_to_bv"] == round(55.2e9 / b_bridge["book_value"], 2)
+    assert val["p_to_tbv"] == round(55.2e9 / b_bridge["tangible_book_value"], 2)
+    assert val["dividend_yield_pct"] == 2.85
+    assert val["buyback_yield_pct"] == round(1.0e9 / 55.2e9 * 100, 2)
+    assert val["total_shareholder_yield_pct"] == round(2.85 + val["buyback_yield_pct"], 2)
+    assert val["net_regulatory_adjustments"] == round(
+        50e9 - b_bridge["tangible_book_value"] + 1.5e9, 2
+    )
+
+
+def test_ttm_dividend_calendar_shift_dedupes_364_day_duplicate() -> None:
+    bars = [
+        {
+            "trade_date": "2025-11-20",
+            "close_raw": 70.0,
+            "currency": "EUR",
+            "basis": "split_adjusted",
+        },
+        {
+            "trade_date": "2026-11-30",
+            "close_raw": 78.0,
+            "currency": "EUR",
+            "basis": "split_adjusted",
+        },
+    ]
+    # UniCredit pattern: 2025-11-24 interim + 2026-04-20 final + 2026-11-23 interim (364d span)
+    actions = [
+        {"action_date": "2025-11-24", "kind": "dividend", "value": 1.4282, "currency": "EUR"},
+        {"action_date": "2026-04-20", "kind": "dividend", "value": 1.7208, "currency": "EUR"},
+        {"action_date": "2026-11-23", "kind": "dividend", "value": 3.0034, "currency": "EUR"},
+    ]
+    summary = build_market_summary({"currency": "EUR", "status": "ok"}, bars, actions)
+    assert summary is not None
+    # Should drop 2025-11-24 duplicate -> 1.7208 + 3.0034 = 4.7242 (6.06%), NOT 6.1524 (7.89%)
+    assert summary["ttm_dividend"] == round(1.7208 + 3.0034, 4)
+    assert summary["ttm_yield_pct"] == round((1.7208 + 3.0034) / 78.0 * 100, 2)
 
 
 def test_fx_rate_store_direct_inverse_and_cross(tmp_path: Path) -> None:

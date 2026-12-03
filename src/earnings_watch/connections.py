@@ -2521,7 +2521,12 @@ def create_app(
             payload, instrument = await asyncio.to_thread(_load_market)
             valuation = None
             try:
-                from filings_library.financials import compute_corporate_valuation
+                from datetime import date, timedelta
+
+                from filings_library.financials import (
+                    compute_bank_valuation,
+                    compute_corporate_valuation,
+                )
 
                 stmts = await filings_svc.statements(
                     subject,
@@ -2530,7 +2535,7 @@ def create_app(
                     max_periods=8,
                 )
                 val_inputs = stmts.get("valuation_inputs")
-                if val_inputs and val_inputs.get("template") == "corporate":
+                if val_inputs and val_inputs.get("template") in ("corporate", "bank"):
                     mcap = instrument.get("market_cap") if isinstance(instrument, dict) else None
                     mkt_ccy = (
                         str(instrument.get("currency") or "")
@@ -2546,13 +2551,126 @@ def create_app(
                         )
                         if fx_hit is not None:
                             fx_rate, fx_date = fx_hit
-                    valuation = compute_corporate_valuation(
-                        val_inputs,
-                        market_cap=float(mcap) if isinstance(mcap, (int, float)) else None,
-                        market_currency=mkt_ccy or None,
-                        fx_rate=fx_rate,
-                        fx_date=fx_date,
-                    )
+                    if val_inputs.get("template") == "corporate":
+                        valuation = compute_corporate_valuation(
+                            val_inputs,
+                            market_cap=float(mcap) if isinstance(mcap, (int, float)) else None,
+                            market_currency=mkt_ccy or None,
+                            fx_rate=fx_rate,
+                            fx_date=fx_date,
+                        )
+                    else:
+                        # Bank-only: P/BV, P/TBV, RoTBV, Equity->TBV->CET1 bridge + Dividend & Buyback Yield
+                        summary = payload.get("summary") or {}
+                        div_y = summary.get("ttm_yield_pct")
+                        div_src: str | None = "market" if div_y is not None else None
+                        bb_amt: float | None = None
+                        bb_ccy: str | None = None
+                        bb_fx: float | None = None
+                        bb_lbl: str | None = None
+                        try:
+                            cap = await filings_svc.get_company_capital_returns(subject, source_key)
+                        except Exception:
+                            cap = None
+                        if isinstance(cap, dict):
+                            # Fallback to filing dividend_declarations when yfinance has 0 dividends (e.g. UK .L banks)
+                            close_val = summary.get("close")
+                            if (
+                                div_y is None
+                                and isinstance(close_val, (int, float))
+                                and close_val > 0
+                            ):
+                                as_of_raw = str(summary.get("as_of") or "")[:10]
+                                ref_day = (
+                                    date.fromisoformat(as_of_raw)
+                                    if len(as_of_raw) == 10
+                                    else date.today()
+                                )
+                                cutoff = ref_day - timedelta(days=365)
+                                decs = [
+                                    *(cap.get("upcoming_dividends") or []),
+                                    *(cap.get("past_dividends") or []),
+                                ]
+                                f_divs: list[tuple[date, float]] = []
+                                seen_dates: set[str] = set()
+                                for d in decs:
+                                    if str(d.get("kind") or "").lower() == "special":
+                                        continue
+                                    d_date_s = str(
+                                        d.get("ex_date")
+                                        or d.get("pay_date")
+                                        or d.get("declared_date")
+                                        or ""
+                                    )[:10]
+                                    if len(d_date_s) != 10 or d_date_s in seen_dates:
+                                        continue
+                                    try:
+                                        dd = date.fromisoformat(d_date_s)
+                                    except ValueError:
+                                        continue
+                                    if not (cutoff < dd <= ref_day):
+                                        continue
+                                    amt = d.get("amount_per_share")
+                                    d_ccy = str(d.get("currency") or "").upper()
+                                    if not isinstance(amt, (int, float)) or amt <= 0:
+                                        continue
+                                    if d_ccy in ("GBP", "GBX") and str(d.get("currency") or "") in (
+                                        "GBp",
+                                        "GBX",
+                                        "GBx",
+                                    ):
+                                        amt = float(amt) / 100.0
+                                        d_ccy = "GBP"
+                                    if d_ccy and mkt_ccy and d_ccy != mkt_ccy.upper():
+                                        d_fx = await asyncio.to_thread(
+                                            read_fx_rate, settings.market_db, d_ccy, mkt_ccy
+                                        )
+                                        if d_fx is None:
+                                            continue
+                                        amt = float(amt) * d_fx[0]
+                                    seen_dates.add(d_date_s)
+                                    f_divs.append((dd, float(amt)))
+                                f_divs.sort(key=lambda x: x[0])
+                                if (
+                                    len(f_divs) in (2, 3, 5)
+                                    and (f_divs[-1][0] - f_divs[0][0]).days >= 340
+                                ):
+                                    f_divs = f_divs[1:]
+                                if f_divs:
+                                    div_y = round(
+                                        sum(v for _, v in f_divs) / float(close_val) * 100.0, 2
+                                    )
+                                    div_src = "filings"
+                            # Active buyback authorization for bank Total Shareholder Yield
+                            active_bbs = cap.get("active_buybacks") or []
+                            if active_bbs:
+                                top_bb = active_bbs[0]
+                                raw_bb = top_bb.get("authorized_amount")
+                                if isinstance(raw_bb, (int, float)) and raw_bb > 0:
+                                    bb_amt = float(raw_bb)
+                                    bb_ccy = str(top_bb.get("currency") or rep_ccy).upper()
+                                    bb_lbl = "Active auth."
+                                    if bb_ccy and rep_ccy and bb_ccy != rep_ccy.upper():
+                                        bb_hit = await asyncio.to_thread(
+                                            read_fx_rate, settings.market_db, bb_ccy, rep_ccy
+                                        )
+                                        if bb_hit is not None:
+                                            bb_fx = bb_hit[0]
+                        valuation = compute_bank_valuation(
+                            val_inputs,
+                            market_cap=float(mcap) if isinstance(mcap, (int, float)) else None,
+                            market_currency=mkt_ccy or None,
+                            fx_rate=fx_rate,
+                            fx_date=fx_date,
+                            dividend_yield_pct=float(div_y)
+                            if isinstance(div_y, (int, float))
+                            else None,
+                            dividend_yield_source=div_src,
+                            buyback_amount=bb_amt,
+                            buyback_currency=bb_ccy,
+                            buyback_fx_rate=bb_fx,
+                            buyback_label=bb_lbl,
+                        )
             except Exception:
                 valuation = None
             payload["valuation"] = valuation

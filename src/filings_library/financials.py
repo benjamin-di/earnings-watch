@@ -606,6 +606,7 @@ def build_financial_statements(
     max_annual_periods: int = 3,
     max_interim_periods: int = 4,
     max_periods: int = 8,
+    bank_bs_bridge: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build standardized statements, KPIs, period metadata, and tie-out checks from observations."""
     resolved_template: TemplateKind = (
@@ -782,6 +783,7 @@ def build_financial_statements(
         selected_periods=selected_periods,
         period_meta=period_meta,
         template=resolved_template,
+        bank_bs_bridge=bank_bs_bridge,
     )
     return {
         "template": resolved_template,
@@ -932,6 +934,7 @@ def build_ratios_and_valuation_inputs(
     selected_periods: Sequence[str],
     period_meta: Mapping[str, Mapping[str, str]],
     template: TemplateKind,
+    bank_bs_bridge: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build multi-period analytical ratios, LTM column, and corporate EV/Net Debt/EBITDA inputs.
 
@@ -1022,28 +1025,211 @@ def build_ratios_and_valuation_inputs(
         )
 
     if template == "bank":
-        # Bank-only ratios (strictly no EBITDA, Total Debt, Net Debt, or EV)
+        # Bank-only analytics: Equity -> BV -> TBV [-> CET1] bridge + RoE / RoTBV.
+        # Strictly no EBITDA, Total Debt, Net Debt, or EV.
+        bridge_map = dict(bank_bs_bridge or {})
+        if bridge_map and not ratios_periods:
+            ratios_periods = sorted(bridge_map.keys(), key=_period_sort_key, reverse=True)
+        elif bridge_map:
+            for bp in sorted(bridge_map.keys(), key=_period_sort_key, reverse=True):
+                if bp not in ratios_periods and len(ratios_periods) < 8:
+                    ratios_periods.append(bp)
+            ratios_periods = sorted(
+                set(ratios_periods),
+                key=lambda p: (9999, 9) if p == "LTM" else _period_sort_key(p),
+                reverse=True,
+            )
+
+        tot_eq_vals: dict[str, dict[str, Any]] = {}
+        nci_vals: dict[str, dict[str, Any]] = {}
+        at1_vals: dict[str, dict[str, Any]] = {}
+        bv_vals: dict[str, dict[str, Any]] = {}
+        intang_vals: dict[str, dict[str, Any]] = {}
+        tbv_vals: dict[str, dict[str, Any]] = {}
+        cet1_vals: dict[str, dict[str, Any]] = {}
         roe_vals: dict[str, dict[str, Any]] = {}
+        rotbv_vals: dict[str, dict[str, Any]] = {}
+
         for p in ratios_periods:
-            if not _is_annual_or_ltm(p):
-                continue
-            ni = _val("net_income", p)
-            eq = _val("stockholders_equity", p)
-            if ni is not None and eq is not None and eq > 0:
-                roe_vals[p] = {"val": round(ni / eq * 100, 2), "unit": "%", "end": _end(p)}
+            b = bridge_map.get(p) or {}
+            b_ccy = str(
+                b.get("currency") or _unit("stockholders_equity", p) or _unit("net_income", p) or ""
+            )
+            b_end = str(b.get("period_end") or _end(p))
+            if b.get("total_equity") is not None:
+                tot_eq_vals[p] = {"val": float(b["total_equity"]), "unit": b_ccy, "end": b_end}
+            if b.get("nci") is not None:
+                nci_vals[p] = {"val": float(b["nci"]), "unit": b_ccy, "end": b_end}
+            if b.get("at1_equity") is not None:
+                at1_vals[p] = {"val": float(b["at1_equity"]), "unit": b_ccy, "end": b_end}
+            bv = b.get("book_value")
+            if bv is None:
+                bv = _val("stockholders_equity", p)
+            if bv is not None:
+                bv_vals[p] = {"val": float(bv), "unit": b_ccy, "end": b_end}
+            if b.get("intangibles") is not None:
+                intang_vals[p] = {"val": float(b["intangibles"]), "unit": b_ccy, "end": b_end}
+            tbv = b.get("tangible_book_value")
+            if tbv is None:
+                tbv = _val("tangible_equity", p)
+            if tbv is not None:
+                tbv_vals[p] = {"val": float(tbv), "unit": b_ccy, "end": b_end}
+            cet1 = _val("cet1_capital", p)
+            if cet1 is not None:
+                cet1_vals[p] = {"val": float(cet1), "unit": b_ccy, "end": b_end}
+
+            if _is_annual_or_ltm(p):
+                ni = _val("net_income", p)
+                if ni is not None and bv is not None and float(bv) > 0:
+                    roe_vals[p] = {"val": round(ni / float(bv) * 100, 2), "unit": "%", "end": b_end}
+                if ni is not None and tbv is not None and float(tbv) > 0:
+                    rotbv_vals[p] = {
+                        "val": round(ni / float(tbv) * 100, 2),
+                        "unit": "%",
+                        "end": b_end,
+                    }
+
+        _add_ratio_row(
+            "total_equity",
+            "Total Equity (IFRS)",
+            "Equity & TBV Bridge",
+            "currency",
+            "Reported Total Equity",
+            tot_eq_vals,
+        )
+        _add_ratio_row(
+            "nci",
+            "Non-Controlling Interests",
+            "Equity & TBV Bridge",
+            "currency",
+            "Minority interests excluded from Book Value",
+            nci_vals,
+        )
+        _add_ratio_row(
+            "at1_equity",
+            "AT1 / Other Equity Instruments",
+            "Equity & TBV Bridge",
+            "currency",
+            "Equity-classified AT1 excluded from Book Value",
+            at1_vals,
+        )
+        _add_ratio_row(
+            "book_value",
+            "Book Value (Ordinary Equity)",
+            "Equity & TBV Bridge",
+            "currency",
+            "Total Equity - NCI - AT1",
+            bv_vals,
+        )
+        _add_ratio_row(
+            "intangibles",
+            "Goodwill & Other Intangibles",
+            "Equity & TBV Bridge",
+            "currency",
+            "Pure goodwill & intangibles deducted for TBV",
+            intang_vals,
+        )
+        _add_ratio_row(
+            "tangible_book_value",
+            "Tangible Book Value (TBV)",
+            "Equity & TBV Bridge",
+            "currency",
+            "Book Value - Goodwill & Intangibles",
+            tbv_vals,
+        )
+        _add_ratio_row(
+            "cet1_capital",
+            "CET1 Capital",
+            "Capital",
+            "currency",
+            "Regulatory Common Equity Tier 1 Capital",
+            cet1_vals,
+        )
         _add_ratio_row(
             "roe_pct",
-            "Return on Equity (ROE)",
+            "Return on Equity (RoE)",
             "Returns",
             "pct",
-            "Net Profit / Total Equity",
+            "Net Profit / Book Value",
             roe_vals,
         )
+        _add_ratio_row(
+            "rotbv_pct",
+            "Return on Tangible Book Value (RoTBV)",
+            "Returns",
+            "pct",
+            "Net Profit / Tangible Book Value",
+            rotbv_vals,
+        )
+
+        latest_bridge: dict[str, Any] | None = None
+        if bridge_map:
+            latest_p = max(bridge_map.keys(), key=_period_sort_key)
+            latest_bridge = dict(bridge_map[latest_p])
+            latest_bridge["bs_period"] = latest_p
+        elif bv_vals:
+            latest_p = max(bv_vals.keys(), key=_period_sort_key)
+            latest_bridge = {
+                "bs_period": latest_p,
+                "period_end": bv_vals[latest_p].get("end", ""),
+                "currency": bv_vals[latest_p].get("unit", ""),
+                "total_equity": bv_vals[latest_p]["val"],
+                "nci": 0.0,
+                "at1_equity": 0.0,
+                "book_value": bv_vals[latest_p]["val"],
+                "intangibles": None,
+                "tangible_book_value": tbv_vals[latest_p]["val"] if latest_p in tbv_vals else None,
+            }
+
+        bank_val_inputs: dict[str, Any] | None = None
+        if latest_bridge is not None:
+            bp = str(latest_bridge.get("bs_period") or "")
+            latest_ni: float | None = None
+            latest_ni_period: str | None = None
+            for p_cand in ratios_periods:
+                if _is_annual_or_ltm(p_cand) and _val("net_income", p_cand) is not None:
+                    latest_ni = _val("net_income", p_cand)
+                    latest_ni_period = p_cand
+                    break
+            cet1_cap = _val("cet1_capital", bp)
+            rwa_v = _val("rwa", bp)
+            cet1_rat = _val("cet1_ratio", bp)
+            if cet1_rat is None:
+                for p_cand in ratios_periods:
+                    if _val("cet1_ratio", p_cand) is not None:
+                        cet1_rat = _val("cet1_ratio", p_cand)
+                        break
+            if cet1_cap is None and cet1_rat is not None and rwa_v is not None and rwa_v > 0:
+                cet1_cap = round((cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * rwa_v, 2)
+            bank_val_inputs = {
+                "template": "bank",
+                "currency": str(latest_bridge.get("currency") or ""),
+                "bs_period": bp,
+                "bs_period_end": str(latest_bridge.get("period_end") or ""),
+                "total_equity": latest_bridge.get("total_equity"),
+                "nci": latest_bridge.get("nci"),
+                "at1_equity": latest_bridge.get("at1_equity"),
+                "at1_in_parent_equity": latest_bridge.get("at1_in_parent_equity"),
+                "book_value": latest_bridge.get("book_value"),
+                "intangibles": latest_bridge.get("intangibles"),
+                "tangible_book_value": latest_bridge.get("tangible_book_value"),
+                "cet1_capital": cet1_cap,
+                "rwa": rwa_v,
+                "cet1_ratio_pct": (
+                    round(cet1_rat * 100.0, 2)
+                    if (cet1_rat is not None and 0 < cet1_rat <= 1.0)
+                    else (round(cet1_rat, 2) if cet1_rat is not None else None)
+                ),
+                "foreseeable_distributions": None,
+                "net_income": latest_ni,
+                "net_income_period": latest_ni_period,
+            }
+
         return {
             "ratios_periods": ratios_periods,
             "ratios": ratio_rows,
             "ltm_meta": ltm_meta,
-            "valuation_inputs": None,
+            "valuation_inputs": bank_val_inputs,
         }
 
     # --- CORPORATE ANALYTICS (EBITDA, Margins, Cash Flow, Capital Structure, Net Debt, Returns) ---
@@ -1580,6 +1766,402 @@ def compute_corporate_valuation(
     }
 
 
+def extract_bank_equity_bridge_from_bs_tree(
+    bs_payload: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Extract canonical `bank-analyst` Equity -> Book Value -> TBV bridge per period from a stitched BS tree.
+
+    Canonical rules:
+    - `Book Value = Total Equity - NCI - AT1 (in equity)`.
+      Uses an arithmetic tie-out (`parent + at1 + nci` vs `parent + nci` against `total_equity`)
+      to handle IFRS banks whose `EquityAttributableToOwnersOfParent` includes AT1 (Barclays, NatWest)
+      vs excludes AT1 (Deutsche Bank, Bank of Cyprus, BAWAG, Commerzbank).
+    - `Total Intangibles = Goodwill + Other Intangibles` (pure intangibles only; explicitly rejects
+      combined tangible+intangible fixed asset lines like `SocGen:TangibleAndIntangibleFixedAssets`).
+    - `Tangible Book Value (TBV) = Book Value - Total Intangibles` (accounting basis, gross of
+      foreseeable distributions).
+    """
+    if not bs_payload or not bs_payload.get("has_as_reported"):
+        return {}
+    periods = [str(p) for p in (bs_payload.get("periods") or ())]
+    rows = bs_payload.get("rows") or ()
+    period_meta = bs_payload.get("period_meta") or {}
+    default_ccy = str(bs_payload.get("unit") or "").upper()
+    if not periods or not rows:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for p in periods:
+        total_eq: float | None = None
+        parent_eq: float | None = None
+        ordinary_explicit: float | None = None
+        nci: float | None = None
+        at1: float | None = None
+        intang_combined: float | None = None
+        goodwill_only: float | None = None
+        other_intang: float | None = None
+        # Component sum fallback for Italian ESEF/PDF balance sheets without a top-level Total Equity line
+        ord_components: list[float] = []
+        ccy = default_ccy
+
+        for r in rows:
+            if r.get("is_abstract"):
+                continue
+            cell = (r.get("values") or {}).get(p)
+            if not isinstance(cell, Mapping):
+                continue
+            raw_v = cell.get("val")
+            if not isinstance(raw_v, (int, float)) or not math.isfinite(raw_v):
+                continue
+            val = float(raw_v)
+            if not ccy and cell.get("unit"):
+                ccy = str(cell["unit"]).upper()
+
+            concept = str(r.get("concept") or "")
+            local = concept.split(":")[-1].lower()
+            lbl = str(r.get("label") or "").strip().lower()
+
+            # Skip total liabilities & equity or equity-method / trading equity assets
+            if any(
+                skip in lbl
+                for skip in (
+                    "liabilities and",
+                    "equity and liabilities",
+                    "equity method",
+                    "accounted for using",
+                    "financial assets",
+                    "held for trading",
+                    "mandatory fair value",
+                    "available for sale",
+                    "equity securities",
+                )
+            ) or local in ("equityandliabilities", "investmentaccountedforusingequitymethod"):
+                continue
+
+            # 1. Total Equity
+            if (
+                local == "equity"
+                or concept == "databook:bs:liabilities-equity:equity"
+                or lbl == "total equity"
+            ):
+                if total_eq is None:
+                    total_eq = val
+                continue
+
+            # 2. Explicit Ordinary Equity (excluding AT1 & NCI)
+            if (
+                local
+                in (
+                    "ordinaryshareholders",
+                    "equityattributabletoownersoftheparentwithoutat1",
+                )
+                or "equity-attributable-to-commerzbank-shareholders" in concept
+            ):
+                if ordinary_explicit is None:
+                    ordinary_explicit = val
+                continue
+
+            # 3. Parent Equity (may include or exclude AT1 depending on bank)
+            if local == "equityattributabletoownersofparent":
+                if parent_eq is None:
+                    parent_eq = val
+                continue
+
+            # 4. Non-controlling interests (NCI)
+            if (
+                local == "noncontrollinginterests"
+                or "190_minority_interests" in concept
+                or "non-controlling interest" in lbl
+                or "noncontrolling interest" in lbl
+                or "minority interest" in lbl
+            ):
+                if nci is None:
+                    nci = abs(val)
+                continue
+
+            # 5. AT1 / Other equity instruments in equity
+            if (
+                local
+                in (
+                    "otherequityinterest",
+                    "otherequityowners",
+                    "additionalequitycomponent",
+                    "otherequityinstrumentsissued",
+                    "strumentidicapitale",
+                )
+                or "additional-equity-components" in concept
+                or "140_equity_instruments" in concept
+                or "additional equity component" in lbl
+                or "other equity interest" in lbl
+                or "other equity owners" in lbl
+                or "other equity instruments issued" in lbl
+                or "additional tier 1" in lbl
+            ):
+                if at1 is None:
+                    at1 = abs(val)
+                continue
+
+            # 6. Pure Intangibles & Goodwill (STRICTLY reject combined tangible+intangible lines!)
+            if re.search(r"\btangible\b", lbl) and "intangible" in lbl:
+                continue
+            if "tangibleandintangible" in local:
+                continue
+            if (
+                local == "intangibleassetsandgoodwill"
+                or "100_intangible_assets" in concept
+                or concept.endswith(":intangible-assets")
+                or lbl
+                in (
+                    "intangible assets",
+                    "intangible assets and goodwill",
+                    "goodwill and other intangible assets",
+                )
+            ):
+                if intang_combined is None:
+                    intang_combined = abs(val)
+                continue
+            if local == "goodwill" and "of which" not in lbl:
+                if goodwill_only is None:
+                    goodwill_only = abs(val)
+                continue
+            if local == "intangibleassetsotherthangoodwill":
+                if other_intang is None:
+                    other_intang = abs(val)
+                continue
+
+            # 7. Ordinary equity components (for Italian ESEF/PDF fallback when no Total Equity row)
+            if (
+                local
+                in (
+                    "issuedcapital",
+                    "sharepremium",
+                    "retainedearnings",
+                    "otherreserves",
+                    "otherreservesother",
+                    "riservedavalutazione",
+                    "altreriserve",
+                    "treasuryshares",
+                )
+                or any(
+                    k in concept
+                    for k in (
+                        "120_valuation_reserves",
+                        "150_reserves",
+                        "160_share_premium",
+                        "170_share_capital",
+                        "180_treasury_shares",
+                        "200_net_income",
+                        "200_profit",
+                    )
+                )
+                or lbl
+                in (
+                    "valuation reserves",
+                    "reserves",
+                    "share capital",
+                    "share premium",
+                    "treasury shares",
+                )
+            ):
+                ord_components.append(val)
+
+        nci_val = nci if nci is not None else 0.0
+        at1_val = at1 if at1 is not None else 0.0
+        at1_in_parent: bool | None = None
+        book_val: float | None = None
+
+        if ordinary_explicit is not None:
+            book_val = ordinary_explicit
+            at1_in_parent = False
+            if total_eq is None:
+                total_eq = round(book_val + at1_val + nci_val, 2)
+        elif parent_eq is not None and total_eq is not None:
+            if at1_val > 0:
+                err_excl = abs((parent_eq + at1_val + nci_val) - total_eq)
+                err_incl = abs((parent_eq + nci_val) - total_eq)
+                if err_excl < err_incl:
+                    at1_in_parent = False
+                    book_val = parent_eq
+                else:
+                    at1_in_parent = True
+                    book_val = parent_eq - at1_val
+            else:
+                at1_in_parent = False
+                book_val = parent_eq
+        elif total_eq is not None:
+            book_val = total_eq - nci_val - at1_val
+            at1_in_parent = False
+        elif parent_eq is not None:
+            book_val = parent_eq
+            total_eq = round(parent_eq + nci_val, 2)
+        elif ord_components:
+            book_val = round(sum(ord_components), 2)
+            total_eq = round(book_val + at1_val + nci_val, 2)
+            at1_in_parent = False
+
+        if book_val is None or book_val <= 0:
+            continue
+
+        intang_val: float | None = None
+        if intang_combined is not None:
+            intang_val = intang_combined
+        elif goodwill_only is not None or other_intang is not None:
+            intang_val = (goodwill_only or 0.0) + (other_intang or 0.0)
+
+        tbv_val = round(book_val - intang_val, 2) if intang_val is not None else round(book_val, 2)
+        out[p] = {
+            "currency": ccy,
+            "period_end": str((period_meta.get(p) or {}).get("period_end") or ""),
+            "total_equity": round(total_eq, 2) if total_eq is not None else None,
+            "nci": round(nci_val, 2),
+            "at1_equity": round(at1_val, 2),
+            "at1_in_parent_equity": at1_in_parent,
+            "book_value": round(book_val, 2),
+            "intangibles": round(intang_val, 2) if intang_val is not None else None,
+            "tangible_book_value": tbv_val,
+        }
+    return out
+
+
+def compute_bank_valuation(
+    valuation_inputs: Mapping[str, Any] | None,
+    *,
+    market_cap: float | None,
+    market_currency: str | None,
+    fx_rate: float | None = None,
+    fx_date: str | None = None,
+    dividend_yield_pct: float | None = None,
+    dividend_yield_source: str | None = None,
+    buyback_amount: float | None = None,
+    buyback_currency: str | None = None,
+    buyback_fx_rate: float | None = None,
+    buyback_label: str | None = None,
+) -> dict[str, Any] | None:
+    """Compute Bank Valuation (`P/BV`, `P/TBV`, `RoTBV`, Dividend & Shareholder Yield) + Equity->TBV->CET1 bridge.
+
+    Strictly returns `None` for non-bank issuers (`template != "bank"`).
+    """
+    if not valuation_inputs or valuation_inputs.get("template") != "bank":
+        return None
+
+    rep_ccy = str(valuation_inputs.get("currency") or "").upper()
+    mkt_ccy = str(market_currency or "").upper()
+
+    converted_mcap: float | None = None
+    applied_fx: float | None = None
+    currency_mismatch = False
+    if (
+        isinstance(market_cap, (int, float))
+        and math.isfinite(market_cap)
+        and market_cap > 0
+        and rep_ccy
+    ):
+        if not mkt_ccy or mkt_ccy == rep_ccy:
+            converted_mcap = float(market_cap)
+            applied_fx = 1.0
+        elif isinstance(fx_rate, (int, float)) and math.isfinite(fx_rate) and fx_rate > 0:
+            converted_mcap = float(market_cap) * float(fx_rate)
+            applied_fx = float(fx_rate)
+        else:
+            currency_mismatch = True
+
+    bv = valuation_inputs.get("book_value")
+    tbv = valuation_inputs.get("tangible_book_value")
+    ni = valuation_inputs.get("net_income")
+    cet1_cap = valuation_inputs.get("cet1_capital")
+    foreseeable = valuation_inputs.get("foreseeable_distributions")
+
+    def _ratio(num: Any, den: Any) -> float | None:
+        if (
+            not isinstance(num, (int, float))
+            or not isinstance(den, (int, float))
+            or not (math.isfinite(num) and math.isfinite(den))
+            or den <= 0
+        ):
+            return None
+        return round(float(num) / float(den), 2)
+
+    p_to_bv = _ratio(converted_mcap, bv)
+    p_to_tbv = _ratio(converted_mcap, tbv)
+    roe_pct = (
+        round(float(ni) / float(bv) * 100.0, 2)
+        if isinstance(ni, (int, float)) and isinstance(bv, (int, float)) and bv > 0
+        else None
+    )
+    rotbv_pct = (
+        round(float(ni) / float(tbv) * 100.0, 2)
+        if isinstance(ni, (int, float)) and isinstance(tbv, (int, float)) and tbv > 0
+        else None
+    )
+
+    net_reg_adj: float | None = None
+    if isinstance(cet1_cap, (int, float)) and isinstance(tbv, (int, float)):
+        net_reg_adj = round(float(cet1_cap) - float(tbv) + float(foreseeable or 0.0), 2)
+
+    # Buyback yield (active 12M authorization converted to reporting currency if needed)
+    bb_yield_pct: float | None = None
+    if (
+        converted_mcap is not None
+        and converted_mcap > 0
+        and isinstance(buyback_amount, (int, float))
+        and math.isfinite(buyback_amount)
+        and buyback_amount > 0
+    ):
+        bb_ccy = str(buyback_currency or rep_ccy).upper()
+        bb_rep: float | None = None
+        if bb_ccy == rep_ccy:
+            bb_rep = float(buyback_amount)
+        elif isinstance(buyback_fx_rate, (int, float)) and buyback_fx_rate > 0:
+            bb_rep = float(buyback_amount) * float(buyback_fx_rate)
+        if bb_rep is not None:
+            bb_yield_pct = round(bb_rep / converted_mcap * 100.0, 2)
+
+    div_y = (
+        round(float(dividend_yield_pct), 2)
+        if isinstance(dividend_yield_pct, (int, float))
+        and math.isfinite(dividend_yield_pct)
+        and dividend_yield_pct > 0
+        else None
+    )
+    total_sh_yield: float | None = None
+    if div_y is not None or bb_yield_pct is not None:
+        total_sh_yield = round((div_y or 0.0) + (bb_yield_pct or 0.0), 2)
+
+    return {
+        "template": "bank",
+        "currency": rep_ccy,
+        "market_currency": mkt_ccy or rep_ccy,
+        "market_cap": round(converted_mcap, 2) if converted_mcap is not None else None,
+        "fx_rate": round(applied_fx, 6) if applied_fx is not None else None,
+        "fx_date": fx_date if applied_fx not in (None, 1.0) else None,
+        "currency_mismatch": currency_mismatch,
+        "bs_period": valuation_inputs.get("bs_period"),
+        "bs_period_end": valuation_inputs.get("bs_period_end"),
+        "total_equity": valuation_inputs.get("total_equity"),
+        "nci": valuation_inputs.get("nci"),
+        "at1_equity": valuation_inputs.get("at1_equity"),
+        "at1_in_parent_equity": valuation_inputs.get("at1_in_parent_equity"),
+        "book_value": bv,
+        "intangibles": valuation_inputs.get("intangibles"),
+        "tangible_book_value": tbv,
+        "cet1_capital": cet1_cap,
+        "rwa": valuation_inputs.get("rwa"),
+        "cet1_ratio_pct": valuation_inputs.get("cet1_ratio_pct"),
+        "foreseeable_distributions": foreseeable,
+        "net_regulatory_adjustments": net_reg_adj,
+        "p_to_bv": p_to_bv,
+        "p_to_tbv": p_to_tbv,
+        "roe_pct": roe_pct,
+        "rotbv_pct": rotbv_pct,
+        "net_income_period": valuation_inputs.get("net_income_period"),
+        "dividend_yield_pct": div_y,
+        "dividend_yield_source": dividend_yield_source if div_y is not None else None,
+        "buyback_yield_pct": bb_yield_pct,
+        "buyback_label": buyback_label if bb_yield_pct is not None else None,
+        "total_shareholder_yield_pct": total_sh_yield,
+    }
+
+
 def list_template_sections(
     template: TemplateKind, *, include_bank_cf: bool = False
 ) -> tuple[str, ...]:
@@ -1604,12 +2186,14 @@ __all__ = [
     "VerificationStatus",
     "build_financial_statements",
     "build_ratios_and_valuation_inputs",
+    "compute_bank_valuation",
     "compute_corporate_valuation",
     "compute_ltm_snapshot",
     "derive_missing_observations",
     "detect_template_kind",
     "evaluate_statement_checks",
     "extract_all_numeric_tokens",
+    "extract_bank_equity_bridge_from_bs_tree",
     "format_period_key",
     "list_template_sections",
     "number_occurs_in_text",

@@ -1347,6 +1347,34 @@ tr.fin-row-charted td {
   color: var(--ink-3);
   margin-top: 2px;
 }
+.fin-bridge-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 10px;
+  font: 12px/1.35 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.fin-bridge-table td {
+  padding: 4px 8px;
+  border-top: 1px solid var(--rule);
+}
+.fin-bridge-table td:first-child {
+  font-family: var(--sans);
+  color: var(--ink-2);
+}
+.fin-bridge-table td:last-child {
+  text-align: right;
+  white-space: nowrap;
+}
+.fin-bridge-table tr.fin-bridge-subtotal td {
+  font-weight: 700;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.03);
+}
+.fin-bridge-table tr.fin-bridge-muted td {
+  color: var(--ink-3);
+  font-style: italic;
+}
 .fin-row-abstract td {
   background: var(--raised);
   color: var(--ink-2);

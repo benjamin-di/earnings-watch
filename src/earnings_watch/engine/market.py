@@ -381,7 +381,7 @@ def build_market_summary(
 
     latest_date = date.fromisoformat(str(series[-1]["trade_date"]))
     cutoff_date = latest_date - timedelta(days=365)
-    ttm_divs: list[float] = []
+    ttm_div_events: list[tuple[date, float]] = []
     for act in actions:
         if str(act.get("kind") or "") != "dividend":
             continue
@@ -396,7 +396,17 @@ def build_market_summary(
             continue
         val = float(act.get("value") or 0.0)
         if math.isfinite(val) and val > 0:
-            ttm_divs.append(val)
+            ttm_div_events.append((adate, val))
+    ttm_div_events.sort(key=lambda item: item[0])
+    # Calendar-shift guard: if an annual/semi-annual/quarterly ex-date shifts a few days
+    # earlier year-over-year, a naive 365-day window captures both last year's and this
+    # year's payout (2 instead of 1, 3 instead of 2, or 5 instead of 4 spanning >= 340 days).
+    if (
+        len(ttm_div_events) in (2, 3, 5)
+        and (ttm_div_events[-1][0] - ttm_div_events[0][0]).days >= 340
+    ):
+        ttm_div_events = ttm_div_events[1:]
+    ttm_divs = [val for _, val in ttm_div_events]
     ttm_dividend: float | None = round(sum(ttm_divs), 4) if ttm_divs else None
     close_val = metrics["close"]
     ttm_yield_pct: float | None = (

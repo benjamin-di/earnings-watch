@@ -1171,8 +1171,38 @@ export function renderFinancialsChartSvg(rows, periods, selectedKeys, { scaleLab
 }
 
 export function renderValuationChipsHtml(valuation) {
-  if (!valuation || valuation.template !== "corporate") return "";
+  if (!valuation) return "";
   const ccy = valuation.currency || "";
+  if (valuation.template === "bank") {
+    const chips = [];
+    if (valuation.p_to_tbv != null) {
+      chips.push(
+        `<span class="mkt-chip" title="${esc(`Market Cap ${formatCompactMoney(valuation.market_cap, ccy)} / TBV ${formatCompactMoney(valuation.tangible_book_value, ccy)} (${valuation.bs_period || ""})`)}"><em>P/TBV</em> <strong>${esc(Number(valuation.p_to_tbv).toFixed(2))}x</strong></span>`
+      );
+    }
+    if (valuation.p_to_bv != null) {
+      chips.push(
+        `<span class="mkt-chip" title="${esc(`Market Cap ${formatCompactMoney(valuation.market_cap, ccy)} / Book Value ${formatCompactMoney(valuation.book_value, ccy)} (${valuation.bs_period || ""})`)}"><em>P/BV</em> <strong>${esc(Number(valuation.p_to_bv).toFixed(2))}x</strong></span>`
+      );
+    }
+    if (valuation.tangible_book_value != null) {
+      chips.push(
+        `<span class="mkt-chip" title="${esc(`Book Value ${formatCompactMoney(valuation.book_value, ccy)} - Intangibles ${formatCompactMoney(valuation.intangibles || 0, ccy)} (${valuation.bs_period || ""})`)}"><em>TBV</em> <strong>${esc(formatCompactMoney(valuation.tangible_book_value, ccy))}</strong></span>`
+      );
+    }
+    if (valuation.total_shareholder_yield_pct != null) {
+      const lbl = valuation.buyback_yield_pct != null ? "Total Yield" : "Div Yield";
+      const parts = [
+        valuation.dividend_yield_pct != null ? `Div ${Number(valuation.dividend_yield_pct).toFixed(2)}% (${valuation.dividend_yield_source || "market"})` : null,
+        valuation.buyback_yield_pct != null ? `Buyback ${Number(valuation.buyback_yield_pct).toFixed(2)}% (${valuation.buyback_label || "auth."})` : null,
+      ].filter(Boolean);
+      chips.push(
+        `<span class="mkt-chip" title="${esc(parts.join(" + "))}"><em>${lbl}</em> <strong>${esc(Number(valuation.total_shareholder_yield_pct).toFixed(2))}%</strong></span>`
+      );
+    }
+    return chips.join("");
+  }
+  if (valuation.template !== "corporate") return "";
   const chips = [];
   if (valuation.enterprise_value != null) {
     const bridgeParts = [
@@ -1227,7 +1257,92 @@ export function renderRatiosValuationPaneHtml(
   const ccy = valuation?.currency || "";
 
   let valCardHtml = "";
-  if (isCorp && valuation && valuation.template === "corporate") {
+  if (!isCorp && valuation && valuation.template === "bank") {
+    const tiles = [
+      valuation.p_to_tbv != null
+        ? { k: "P / TBV", v: `${Number(valuation.p_to_tbv).toFixed(2)}x`, sub: `BS ${valuation.bs_period || ""}` }
+        : null,
+      valuation.p_to_bv != null
+        ? { k: "P / BV", v: `${Number(valuation.p_to_bv).toFixed(2)}x`, sub: `Ordinary equity` }
+        : null,
+      valuation.tangible_book_value != null
+        ? { k: "Tangible Book Value", v: formatCompactMoney(valuation.tangible_book_value, ccy), sub: `BV less intangibles` }
+        : null,
+      valuation.rotbv_pct != null
+        ? { k: "RoTBV", v: `${Number(valuation.rotbv_pct).toFixed(1)}%`, sub: valuation.net_income_period || "Annual" }
+        : null,
+      valuation.dividend_yield_pct != null
+        ? { k: "Dividend Yield", v: `${Number(valuation.dividend_yield_pct).toFixed(2)}%`, sub: valuation.dividend_yield_source === "filings" ? "TTM (filings)" : "TTM (market)" }
+        : null,
+      valuation.buyback_yield_pct != null
+        ? { k: "Buyback Yield", v: `${Number(valuation.buyback_yield_pct).toFixed(2)}%`, sub: valuation.buyback_label || "Active auth." }
+        : null,
+      valuation.total_shareholder_yield_pct != null && valuation.buyback_yield_pct != null
+        ? { k: "Total Shareholder Yield", v: `${Number(valuation.total_shareholder_yield_pct).toFixed(2)}%`, sub: "Dividend + Buyback" }
+        : null,
+      valuation.cet1_ratio_pct != null
+        ? { k: "CET1 Ratio", v: `${Number(valuation.cet1_ratio_pct).toFixed(2)}%`, sub: valuation.cet1_capital != null ? `CET1 ${formatCompactMoney(valuation.cet1_capital, ccy)}` : "Reported" }
+        : null,
+    ].filter(Boolean);
+
+    const bridgeRows = [
+      valuation.total_equity != null
+        ? { lbl: "Total Equity (IFRS)", val: formatCompactMoney(valuation.total_equity, ccy), cls: "" }
+        : null,
+      valuation.nci
+        ? { lbl: "Less: Non-Controlling Interests (NCI)", val: `(${formatCompactMoney(valuation.nci, ccy)})`, cls: "" }
+        : null,
+      valuation.at1_equity
+        ? { lbl: "Less: AT1 / Other Equity Instruments", val: `(${formatCompactMoney(valuation.at1_equity, ccy)})`, cls: "" }
+        : null,
+      valuation.book_value != null
+        ? { lbl: "Book Value (Ordinary Shareholders' Equity)", val: formatCompactMoney(valuation.book_value, ccy), cls: "fin-bridge-subtotal" }
+        : null,
+      valuation.intangibles != null
+        ? { lbl: "Less: Goodwill & Other Intangible Assets", val: valuation.intangibles > 0 ? `(${formatCompactMoney(valuation.intangibles, ccy)})` : formatCompactMoney(0, ccy), cls: "" }
+        : null,
+      valuation.tangible_book_value != null
+        ? { lbl: "Tangible Book Value (TBV)", val: formatCompactMoney(valuation.tangible_book_value, ccy), cls: "fin-bridge-subtotal" }
+        : null,
+      valuation.cet1_capital != null
+        ? { lbl: "± Net Regulatory Adjustments & Foreseeable Distributions", val: valuation.net_regulatory_adjustments != null ? formatCompactMoney(valuation.net_regulatory_adjustments, ccy) : "—", cls: "" }
+        : { lbl: "± Regulatory Adjustments & Foreseeable Distributions → CET1", val: "Pending Pillar 3 / Capital note", cls: "fin-bridge-muted" },
+      valuation.cet1_capital != null
+        ? { lbl: "CET1 Capital (Regulatory)", val: formatCompactMoney(valuation.cet1_capital, ccy), cls: "fin-bridge-subtotal" }
+        : null,
+    ].filter(Boolean);
+
+    valCardHtml = `
+      <div class="fin-val-card">
+        <div class="fin-val-head">
+          <strong>Bank Valuation &amp; Equity → TBV → CET1 Bridge</strong>
+          <span class="doc-sub">Book Value = Total Equity − NCI − AT1 · TBV = Book Value − Intangibles${valuation.bs_period ? ` · BS ${esc(valuation.bs_period)}` : ""}</span>
+        </div>
+        ${
+          tiles.length
+            ? `<div class="fin-val-grid">${tiles
+                .map(
+                  (t) => `
+              <div class="fin-val-tile">
+                <div class="fin-val-k">${esc(t.k)}</div>
+                <div class="fin-val-v">${esc(t.v)}</div>
+                <div class="fin-val-sub">${esc(t.sub)}</div>
+              </div>
+            `
+                )
+                .join("")}</div>`
+            : ""
+        }
+        ${
+          bridgeRows.length
+            ? `<table class="fin-bridge-table"><tbody>${bridgeRows
+                .map((r) => `<tr class="${r.cls}"><td>${esc(r.lbl)}</td><td>${esc(r.val)}</td></tr>`)
+                .join("")}</tbody></table>`
+            : ""
+        }
+      </div>
+    `;
+  } else if (isCorp && valuation && valuation.template === "corporate") {
     const isNetCash = valuation.net_debt != null && Number(valuation.net_debt) < 0;
     const tiles = [
       valuation.enterprise_value != null
