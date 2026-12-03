@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.41.0] - 2026-12-03
+
+### Added
+- Deterministic Tier-2 statement tree projection (`filings_library.tree_projection`) mapping verified `pdf_layout` and `sec_html_table` statement trees into `financial_observations` (`pdf_tree` / `html_tree`) with atomic per-document replacement, unlocking Standardized statements, Ratios & Valuation, and `filings_statements` / `earnings_company_brief` MCP parity for HKEX, ASX, and non-XBRL issuers (#31).
+- API provenance & cadence fields (`has_as_reported`, `financials_source`, `period_scheme`) in `FilingsService.status()` and `connections.py`, plus `FIN` vs `XBRL` rail badges and `Annual | Interim` cadence labels for half-year reporters in the Web UI (#31).
+
+### Fixed
+- Fixed `_SPACE_MINUS_RE` nil-dash column-gluing, month-year day-of-month regex corruption (`December 2025` / `September 2025` / `March 2026`), Q3 `"January to September"` 9M duration detection, annual report footer matching, and Balance Sheet continuation-page / completeness gating in `pdf_statements.py` (`pdf-layout-4`) (#31).
+- Normalized `RMB` to ISO `CNY` in `printed_numbers.py` and `store/market.py` `read_fx_rate()` so HKD market cap to CNY financial statement FX conversion succeeds (#31).
+- Added fail-closed zero-debt valuation guard in `financials.py` for `pdf_tree` / `html_tree` balance sheets lacking debt lines, IFRS negative tax expense sign normalization for ROIC, and fixed the Web UI empty-periodicity fallthrough trap (#31).
+
+### Upgrade
+- Action required: none (PDF trees auto-refresh under `pdf-layout-4` and project `tier=2` observations on next sync or `filings-library backfill-statements`).
+- Rollback: compatible with 0.40.1 (zero schema changes).
+
 ## [0.40.1] - 2026-12-03
 
 ### Fixed
