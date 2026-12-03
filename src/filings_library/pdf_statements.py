@@ -1276,6 +1276,27 @@ def sync_pdf_statement_trees_for_company(
         rows.append(orow)
         seen_doc_ids.add(oid)
 
+    # Also include existing cached PDF statement trees beyond `max_filings` so extractor
+    # version bumps upgrade older annual/interim reports instead of stranding stale trees.
+    existing_pdf_rows = store.conn.execute(
+        """
+        SELECT d.document_id, d.form_type, d.form_family, d.filing_date, d.period_end, d.source_sha256
+        FROM filing_statement_trees t
+        JOIN documents d ON d.document_id = t.document_id
+        WHERE t.source_key = ?
+          AND LOWER(d.source_mime) LIKE '%pdf%'
+          AND d.form_family IN ('annual_report', 'interim_report', 'quarterly_report', 'results_release')
+        ORDER BY d.filing_date DESC, d.document_id DESC
+        """,
+        (company.source_key,),
+    ).fetchall()
+    for erow in existing_pdf_rows:
+        eid = str(erow["document_id"])
+        if eid in seen_doc_ids:
+            continue
+        rows.append(erow)
+        seen_doc_ids.add(eid)
+
     default_ccy = ""
     if company.exchange.upper() in {"XASX", "ASX"} or company.ticker.upper().endswith(".AX"):
         default_ccy = "AUD"

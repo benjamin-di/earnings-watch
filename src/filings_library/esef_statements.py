@@ -702,6 +702,21 @@ async def sync_esef_statement_trees_for_company(
         if len(cached_rows) >= limit_periods:
             break
 
+    def _prune_stale_sibling_esef_trees(keep_doc_id: str, pe: str) -> None:
+        if not pe:
+            return
+        with store.transaction():
+            store.conn.execute(
+                """
+                DELETE FROM filing_statement_trees
+                WHERE source_key = ?
+                  AND form_type = 'ESEF'
+                  AND period_end = ?
+                  AND document_id != ?
+                """,
+                (company.source_key, pe, keep_doc_id),
+            )
+
     # Map each cached ESEF filing to its matching annual_report document_id (skip if tree already exists)
     pending: list[tuple[str, str, str, str, str]] = []
     for r in cached_rows:
@@ -735,6 +750,7 @@ async def sync_esef_statement_trees_for_company(
                         ex_tree.get("source_method") == "esef_xbrl"
                         and ex_tree.get("extractor_version") == ESEF_TREE_EXTRACTOR_VERSION
                     ):
+                        _prune_stale_sibling_esef_trees(doc_id, period_end)
                         continue
                 except Exception:
                     pass
@@ -878,6 +894,7 @@ async def sync_esef_statement_trees_for_company(
                 tree_sha256=tree_sha,
                 statement_kinds=stmt_kinds,
             )
+            _prune_stale_sibling_esef_trees(doc_id, period_end)
             written += 1
 
     return written

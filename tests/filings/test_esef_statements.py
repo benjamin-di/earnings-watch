@@ -707,3 +707,85 @@ def test_stitcher_merges_cross_year_renamed_concepts_with_unique_label() -> None
     stitched = stitch_as_reported_statement([t_2022, t_2021], statement="pnl", periodicity="annual")
     assert len(stitched["rows"]) == 1
     assert set(stitched["rows"][0]["values"].keys()) == {"FY2022", "FY2021"}
+
+
+def test_sync_esef_prunes_stale_sibling_tree_for_same_period(tmp_path: Path) -> None:
+    """When a period has an up-to-date ESEF tree, stale sibling ESEF trees for that period are pruned."""
+    from filings_library.esef_statements import ESEF_TREE_EXTRACTOR_VERSION
+
+    store = FilingsStore(tmp_path / "filings.sqlite")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    comp = CompanyTarget(
+        source_key="synth-prune-bank",
+        ticker="SPB",
+        name="Synthetic Prune Bank",
+        lei="JU1U6S0PRUNE00000000",
+    )
+    store.upsert_company(comp)
+    facts_bytes = json.dumps(_ESEF_COMPACT_FACTS).encode("utf-8")
+    facts_sha = cas.put_bytes(facts_bytes)
+    fxo_en = "JU1U6S0PRUNE00000000-2024-12-31-ESEF-PT-1"
+    fxo_pt = "JU1U6S0PRUNE00000000-2024-12-31-ESEF-PT-0"
+    store.upsert_esef_json_cache(
+        fxo_en, "synth-prune-bank", period_end="2024-12-31", facts_sha256=facts_sha, fact_count=3
+    )
+    for did, ext_id, lang in (("doc-en", fxo_en, "en"), ("doc-pt", fxo_pt, "pt")):
+        store.upsert_document(
+            DocumentRecord(
+                document_id=did,
+                source_key="synth-prune-bank",
+                adapter=SourceAdapter.ESEF_XBRL,
+                external_id=ext_id,
+                form_type="ESEF",
+                form_family=FormFamily.ANNUAL_REPORT,
+                title="2024 Annual Report",
+                filing_date="2025-03-10",
+                period_end="2024-12-31",
+                language=lang,
+                source_url=f"https://filings.xbrl.org/test/{did}.xhtml",
+                source_sha256=facts_sha,
+                source_mime="application/xhtml+xml",
+                source_bytes=len(facts_bytes),
+                refetchable=True,
+            )
+        )
+    new_tree_sha = cas.put_bytes(
+        json.dumps(
+            {"source_method": "esef_xbrl", "extractor_version": ESEF_TREE_EXTRACTOR_VERSION}
+        ).encode("utf-8")
+    )
+    old_tree_sha = cas.put_bytes(
+        json.dumps({"source_method": "esef_xbrl", "extractor_version": "2.0.1"}).encode("utf-8")
+    )
+    store.upsert_filing_statement_tree(
+        document_id="doc-en",
+        source_key="synth-prune-bank",
+        accession=fxo_en,
+        form_type="ESEF",
+        filing_date="2025-03-10",
+        period_end="2024-12-31",
+        tree_sha256=new_tree_sha,
+        statement_kinds=["pnl"],
+    )
+    store.upsert_filing_statement_tree(
+        document_id="doc-pt",
+        source_key="synth-prune-bank",
+        accession=fxo_pt,
+        form_type="ESEF",
+        filing_date="2025-03-10",
+        period_end="2024-12-31",
+        tree_sha256=old_tree_sha,
+        statement_kinds=["pnl"],
+    )
+
+    asyncio.run(
+        sync_esef_statement_trees_for_company(
+            comp,
+            store,
+            cas,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(500)),
+            min_interval_seconds=0.0,
+        )
+    )
+    remaining = [m["document_id"] for m in store.list_filing_statement_trees("synth-prune-bank")]
+    assert remaining == ["doc-en"]
