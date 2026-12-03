@@ -950,3 +950,42 @@ def test_select_company_lazy_loads_active_tab_and_preserves_sidebar_dom() -> Non
     assert "syncCompanyRailActiveState(" in rv_body
     assert "matrixPane.innerHTML = matrixHtml;" in rv_body
     assert "matrixPane.scrollTop = prevScrollTop;" in rv_body
+
+
+def test_sort_financial_periods_canonical_across_combined_annual_quarterly() -> None:
+    _run_node(
+        """
+        // Combined (FY+Q) arrives ascending from backend; must honor both asc and desc canonically.
+        const combined = ["FY2023", "FY2024", "FY2025", "2026-Q1", "2026-Q2", "2026-Q3", "LTM"];
+        assert.deepEqual(
+          app.sortFinancialPeriods(combined, {}, "asc"),
+          ["FY2023", "FY2024", "FY2025", "2026-Q1", "2026-Q2", "2026-Q3", "LTM"]
+        );
+        assert.deepEqual(
+          app.sortFinancialPeriods(combined, {}, "desc"),
+          ["LTM", "2026-Q3", "2026-Q2", "2026-Q1", "FY2025", "FY2024", "FY2023"]
+        );
+
+        // Annual arrives descending from backend; must also honor both asc and desc canonically.
+        const annual = ["LTM", "FY2025", "FY2024", "FY2023"];
+        assert.deepEqual(
+          app.sortFinancialPeriods(annual, {}, "asc"),
+          ["FY2023", "FY2024", "FY2025", "LTM"]
+        );
+        assert.deepEqual(
+          app.sortFinancialPeriods(annual, {}, "desc"),
+          ["LTM", "FY2025", "FY2024", "FY2023"]
+        );
+        """
+    )
+
+
+def test_market_strip_uses_theme_contrast_tokens_not_hardcoded_dark_reds() -> None:
+    css = (
+        Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
+    ).read_text(encoding="utf-8")
+    assert ".mkt-delta.pos { color: var(--ok); font-weight: 600; }" in css
+    assert ".mkt-delta.neg { color: var(--bad); font-weight: 600; }" in css
+    assert "color: #15803d;" not in css
+    assert "color: #b91c1c;" not in css
+    assert ".mkt-range-track {" in css and "height: 6px;" in css

@@ -118,7 +118,14 @@ const state = {
   companyFactsPeriodicity: "annual",
   companyFactsLoading: false,
   companyFinSubtab: "pnl", // "pnl" | "bs" | "cf" | "ratios" | "standardized"
-  companyFinOrder: "desc", // "desc" (Newest->Oldest) | "asc" (Oldest->Newest)
+  companyFinOrder: (() => {
+    try {
+      const saved = typeof localStorage !== "undefined" ? localStorage.getItem("earnings_watch_fin_order") : null;
+      return saved === "desc" ? "desc" : "asc";
+    } catch {
+      return "asc";
+    }
+  })(), // "asc" (Old->New) | "desc" (New->Old)
   companyFinInlineYoy: false,
   companyFinChartKeys: [],
   companyAsReported: null,
@@ -980,6 +987,38 @@ export function companyFactsRequestUrl(sourceKey, periodicity = "annual") {
   return `/api/companies/${encodeURIComponent(sourceKey)}/facts?periodicity=${encodeURIComponent(norm)}`;
 }
 
+const PERIOD_SUB_ORDINAL = { Q1: 1, Q2: 2, H1: 2, Q3: 3, Q4: 4, H2: 4, FY: 5 };
+
+export function sortFinancialPeriods(periods, periodMeta = {}, order = "asc") {
+  const list = Array.isArray(periods) ? [...periods] : [];
+  const parseRank = (p) => {
+    const s = String(p || "").trim();
+    if (s.toUpperCase() === "LTM") return [999999, 99, "9999-99-99"];
+    const fy = /^FY(\d{4})$/i.exec(s);
+    if (fy) return [Number(fy[1]), PERIOD_SUB_ORDINAL.FY, String(periodMeta?.[s]?.period_end || "")];
+    const sub = /^(\d{4})-(Q[1-4]|H[12])$/i.exec(s);
+    if (sub) {
+      return [
+        Number(sub[1]),
+        PERIOD_SUB_ORDINAL[sub[2].toUpperCase()] || 0,
+        String(periodMeta?.[s]?.period_end || ""),
+      ];
+    }
+    const pe = String(periodMeta?.[s]?.period_end || "");
+    const ym = /^(\d{4})/.exec(pe);
+    return [ym ? Number(ym[1]) : 0, 0, pe || s];
+  };
+  list.sort((a, b) => {
+    const ra = parseRank(a);
+    const rb = parseRank(b);
+    let cmp = ra[0] - rb[0];
+    if (cmp === 0) cmp = ra[1] - rb[1];
+    if (cmp === 0) cmp = ra[2].localeCompare(rb[2]);
+    return order === "desc" ? -cmp : cmp;
+  });
+  return list;
+}
+
 const STATEMENT_SECTION_LABELS = {
   pnl: "P&L",
   bs: "Balance Sheet",
@@ -1247,11 +1286,11 @@ export function renderValuationChipsHtml(valuation) {
 export function renderRatiosValuationPaneHtml(
   factsData,
   valuation,
-  { order = "desc", chartKeys = [] } = {}
+  { order = "asc", chartKeys = [] } = {}
 ) {
   const isCorp = factsData?.template !== "bank";
   const rawPeriods = Array.isArray(factsData?.ratios_periods) ? factsData.ratios_periods : [];
-  const periods = order === "asc" ? [...rawPeriods].reverse() : [...rawPeriods];
+  const periods = sortFinancialPeriods(rawPeriods, factsData?.period_meta, order);
   const ratios = Array.isArray(factsData?.ratios) ? factsData.ratios : [];
   const ltmMeta = factsData?.ltm_meta || null;
   const ccy = valuation?.currency || "";
@@ -1453,10 +1492,10 @@ export function renderRatiosValuationPaneHtml(
 
 export function renderAsReportedTableHtml(
   data,
-  { metricMode = "values", order = "desc", inlineYoy = false, chartKeys = [] } = {}
+  { metricMode = "values", order = "asc", inlineYoy = false, chartKeys = [] } = {}
 ) {
   const rawPeriods = Array.isArray(data?.periods) ? data.periods : [];
-  const periods = order === "asc" ? [...rawPeriods].reverse() : [...rawPeriods];
+  const periods = sortFinancialPeriods(rawPeriods, data?.period_meta, order);
   const periodMeta = data?.period_meta || {};
   const rows = Array.isArray(data?.rows) ? data.rows : [];
   const checks = Array.isArray(data?.checks) ? data.checks : [];
@@ -1578,11 +1617,14 @@ function renderCompanyFinancialsPane() {
   const availStmts = Array.isArray(ar?.available_statements) ? ar.available_statements : [];
   const hasAsReported = Boolean(ar?.has_as_reported || availStmts.length);
 
-  const order = state.companyFinOrder === "asc" ? "asc" : "desc";
+  const order = state.companyFinOrder === "desc" ? "desc" : "asc";
   const inlineYoy = Boolean(state.companyFinInlineYoy);
   const chartKeys = Array.isArray(state.companyFinChartKeys) ? state.companyFinChartKeys : [];
   const orderToggleHtml = `
-    <button type="button" class="btn btn-xs" data-fin-order="${order === "asc" ? "desc" : "asc"}" title="Toggle chronological column order">${order === "asc" ? "Oldest → Newest" : "Newest → Oldest"}</button>
+    <div class="seg-group" role="group" aria-label="Column order">
+      <button type="button" class="btn btn-xs${order === "asc" ? " btn-primary" : ""}" data-fin-order="asc" title="Oldest to newest (left to right)">Old → New</button>
+      <button type="button" class="btn btn-xs${order === "desc" ? " btn-primary" : ""}" data-fin-order="desc" title="Newest to oldest (left to right)">New → Old</button>
+    </div>
   `;
 
   const subtabsHtml = `
@@ -1694,7 +1736,7 @@ function renderCompanyFinancialsPane() {
     return `${subtabsHtml}${arErrorBanner}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const rawPeriods = f.periods || [];
-  const periods = order === "asc" ? [...rawPeriods].reverse() : [...rawPeriods];
+  const periods = sortFinancialPeriods(rawPeriods, f.period_meta, order);
   const periodMeta = f.period_meta || {};
   const rows = f.rows || [];
   const checks = f.checks || [];
@@ -2542,7 +2584,14 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
   });
   matrixPane.querySelectorAll("[data-fin-order]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.companyFinOrder = btn.dataset.finOrder === "asc" ? "asc" : "desc";
+      const next = btn.dataset.finOrder === "desc" ? "desc" : "asc";
+      if (next === state.companyFinOrder) return;
+      state.companyFinOrder = next;
+      try {
+        localStorage.setItem("earnings_watch_fin_order", next);
+      } catch {
+        // Ignore storage restrictions.
+      }
       renderCompaniesView();
     });
   });
@@ -3167,11 +3216,22 @@ async function loadCompanyFinancialsForTab(
   const subtab = state.companyFinSubtab || "pnl";
   const effectiveSignal = signal ?? state.companyAbortController?.signal;
   if (subtab === "standardized" || subtab === "ratios") {
-    await loadCompanyFactsForTab(sourceKey, {
-      signal: effectiveSignal,
-      bypassCache,
-      resetMatrixScroll,
-    });
+    const tasks = [
+      loadCompanyFactsForTab(sourceKey, {
+        signal: effectiveSignal,
+        bypassCache,
+        resetMatrixScroll,
+      }),
+    ];
+    if (subtab === "ratios" && !state.companyMarket?.valuation) {
+      tasks.push(
+        loadCompanyMarketRange(sourceKey, state.marketRange, {
+          signal: effectiveSignal,
+          bypassCache,
+        })
+      );
+    }
+    await Promise.allSettled(tasks);
     return;
   }
   const reqId = ++state.asReportedSeq;

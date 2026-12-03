@@ -1489,6 +1489,14 @@ def build_ratios_and_valuation_inputs(
         leases_vals,
     )
     _add_ratio_row(
+        "diluted_shares_yoy_pct",
+        "Diluted Share Count YoY",
+        "Capital Structure",
+        "pct",
+        "YoY % Change in Diluted Shares",
+        shares_yoy_vals,
+    )
+    _add_ratio_row(
         "roe_pct",
         "Return on Equity (ROE)",
         "Returns",
@@ -1503,14 +1511,6 @@ def build_ratios_and_valuation_inputs(
         "pct",
         "NOPAT / (Equity + Debt - Cash)",
         roic_vals,
-    )
-    _add_ratio_row(
-        "diluted_shares_yoy_pct",
-        "Diluted Share Count YoY",
-        "Capital Structure",
-        "pct",
-        "YoY % Change in Diluted Shares",
-        shares_yoy_vals,
     )
 
     # Build latest corporate valuation_inputs (using LTM if available, else newest FY; newest BS instant)
