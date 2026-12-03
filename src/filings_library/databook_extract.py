@@ -767,6 +767,62 @@ def _is_unit_or_period_label(norm_text: str) -> bool:
     return False
 
 
+_NON_REPORTED_SUBHEADER_TOKENS = (
+    "change",
+    "chng",
+    "chg.",
+    "var.",
+    "delta",
+    "%",
+    "yoy",
+    "qoq",
+    " vs ",
+    "adjust",
+    "non-gaap",
+    "non gaap",
+    "pro forma",
+    "pro-forma",
+    "basis points",
+    "bps",
+)
+_HIGH_NOMINAL_CURRENCIES = frozenset({"KRW", "JPY", "IDR", "VND", "CLP", "HUF", "COP"})
+
+
+def _filter_non_reported_subcolumns(
+    grid: list[list[object]],
+    header_r_idx: int,
+    col_periods: dict[int, tuple[int, str, str, str]],
+) -> dict[int, tuple[int, str, str, str]]:
+    """Drop '% Chng', 'Adjustments', and 'Non-GAAP Adjusted' sub-columns under merged date headers."""
+    if not col_periods:
+        return col_periods
+    # Inspect up to 2 non-numeric rows directly below header_r_idx for GAAP vs Non-GAAP / % Chng labels
+    sub_rows: list[list[object]] = []
+    for offset in (1, 2):
+        idx = header_r_idx + offset
+        if idx >= len(grid):
+            break
+        row = grid[idx]
+        if any(
+            isinstance(c, (int, float)) and not isinstance(c, bool) and not _is_year_int(c)
+            for c in row[1:]
+        ):
+            break
+        sub_rows.append(row)
+    if not sub_rows:
+        return col_periods
+
+    filtered: dict[int, tuple[int, str, str, str]] = {}
+    for c_idx, pinfo in col_periods.items():
+        sub_txt = " ".join(
+            _norm_label(r[c_idx]) for r in sub_rows if c_idx < len(r) and r[c_idx] is not None
+        ).strip()
+        if sub_txt and any(tok in sub_txt for tok in _NON_REPORTED_SUBHEADER_TOKENS):
+            continue
+        filtered[c_idx] = pinfo
+    return filtered or col_periods
+
+
 def _scope_col_periods_to_group_block(
     grid: list[list[object]],
     header_r_idx: int,
@@ -888,6 +944,7 @@ def extract_databook_observations(
                 continue
 
             col_periods = _scope_col_periods_to_group_block(grid, best_r_idx, col_periods)
+            col_periods = _filter_non_reported_subcolumns(grid, best_r_idx, col_periods)
 
             # Extract mapped rows deterministically from raw numeric cells
             norm_rows_cfg = {
@@ -918,8 +975,10 @@ def extract_databook_observations(
                             filed_date=clean_filed,
                         )
                         if len(set(cand_periods.values())) >= 2:
-                            active_col_periods = _scope_col_periods_to_group_block(
-                                grid, r_idx, cand_periods
+                            active_col_periods = _filter_non_reported_subcolumns(
+                                grid,
+                                r_idx,
+                                _scope_col_periods_to_group_block(grid, r_idx, cand_periods),
                             )
                     continue
                 if has_total_equity and row_lbl == "shareholders' equity":
@@ -990,13 +1049,34 @@ def extract_databook_observations(
 
 
 def _calibrate_capital_sheet_scales(sheet_obs: list[dict[str, Any]], *, base_scale: int) -> None:
-    """Self-calibrate mixed monetary scales on Capital sheets (e.g. CET1 in €m, RWA in €k under a 'bn' header).
+    """Self-calibrate monetary scales on Balance Sheet, P&L, and Capital sheets.
 
-    Uses the deterministic `cet1_capital / rwa ≈ cet1_ratio` identity and magnitude bounds
-    (no single bank has CET1 or RWA > 5 trillion base currency units).
+    Handles European bank databooks that label a sheet 'Balance Sheet, bn' or 'Capital, bn'
+    while storing raw cell floats in millions or thousands (formatted visually in Excel),
+    plus mixed-row Capital sheets using `cet1_capital / rwa ≈ cet1_ratio`.
     """
     if not sheet_obs:
         return
+
+    # 0. Sheet-wide magnitude guard for BS/P&L sheets over-scaled by a 'bn' header over raw €m/€k:
+    # No single non-KRW/JPY issuer has BS/P&L monetary lines > 5 trillion base currency units.
+    if base_scale >= 1_000:
+        bs_pnl_monetary = [
+            obs
+            for obs in sheet_obs
+            if obs.get("statement") in ("bs", "pnl")
+            and str(obs.get("currency") or "").upper() not in ("RATIO", "SHARES", "%")
+            and str(obs.get("currency") or "").upper() not in _HIGH_NOMINAL_CURRENCIES
+        ]
+        if bs_pnl_monetary:
+            max_abs = max(abs(float(o["value"])) for o in bs_pnl_monetary)
+            step_down = 1.0
+            while max_abs / step_down > 5_000_000_000_000.0 and base_scale / step_down >= 1_000:
+                step_down *= 1_000.0
+            if step_down > 1.0:
+                for o in bs_pnl_monetary:
+                    o["value"] = float(o["value"]) / step_down
+
     # Group by (fiscal_year, fiscal_period)
     by_period: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
     for obs in sheet_obs:

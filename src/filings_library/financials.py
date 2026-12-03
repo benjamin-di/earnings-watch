@@ -891,12 +891,13 @@ def build_financial_statements(
         # Combined: chronological FY2023, FY2024, FY2025 + 2026Q1, 2026Q2, 2026Q3 (or H1)
         latest_annual = sorted(annual_keys, key=_period_sort_key)[-max_annual_periods:]
         latest_fy_year = max((_period_sort_key(p)[0] for p in latest_annual), default=0)
-        # Prefer interims newer than the latest annual FY; if none, show latest interims
+        # Prefer interims newer than the latest annual FY; only fall back to historical interims
+        # when no annual FY exists yet (e.g. newly listed issuers).
         newer_interims = sorted(
             [p for p in interim_keys if _period_sort_key(p)[0] > latest_fy_year],
             key=_period_sort_key,
         )[:max_interim_periods]
-        if not newer_interims:
+        if not newer_interims and not latest_annual:
             newer_interims = sorted(interim_keys, key=_period_sort_key)[-max_interim_periods:]
         selected_periods = [*latest_annual, *newer_interims]
 
@@ -1018,6 +1019,7 @@ def build_financial_statements(
         selected_periods=selected_periods,
         period_meta=period_meta,
         template=resolved_template,
+        periodicity=periodicity,
         bank_bs_bridge=bank_bs_bridge,
     )
     return {
@@ -1246,6 +1248,7 @@ def build_ratios_and_valuation_inputs(
     selected_periods: Sequence[str],
     period_meta: Mapping[str, Mapping[str, str]],
     template: TemplateKind,
+    periodicity: PeriodicityKind = "combined",
     bank_bs_bridge: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build multi-period analytical ratios, LTM column, and corporate EV/Net Debt/EBITDA inputs.
@@ -1254,10 +1257,52 @@ def build_ratios_and_valuation_inputs(
     """
     ltm_metrics, ltm_meta = compute_ltm_snapshot(winners)
 
-    # Index collapsed metrics by (metric_key, period_key)
+    # Order periods for ratios: place LTM at the newest end matching selected_periods direction
+    ratios_periods = list(selected_periods)
+    if ltm_metrics and ratios_periods:
+        if len(ratios_periods) >= 2 and _period_sort_key(ratios_periods[0]) > _period_sort_key(
+            ratios_periods[-1]
+        ):
+            ratios_periods = ["LTM", *ratios_periods]
+        else:
+            ratios_periods = [*ratios_periods, "LTM"]
+
+    bridge_map = dict(bank_bs_bridge or {}) if template == "bank" else {}
+    if template == "bank" and bridge_map:
+        if not ratios_periods:
+            cand_bps = [
+                bp
+                for bp in sorted(bridge_map.keys(), key=_period_sort_key, reverse=True)
+                if (periodicity != "annual" or bp.startswith("FY"))
+                and (periodicity != "quarterly" or not bp.startswith("FY"))
+            ]
+            ratios_periods = cand_bps or sorted(
+                bridge_map.keys(), key=_period_sort_key, reverse=True
+            )
+        else:
+            existing_fy_years = {p[2:] for p in ratios_periods if p.startswith("FY")}
+            existing_q2_years = {p[:-3] for p in ratios_periods if p.endswith("-Q2")}
+            for bp in sorted(bridge_map.keys(), key=_period_sort_key, reverse=True):
+                if periodicity in ("annual", "combined") and not bp.startswith("FY"):
+                    continue
+                if periodicity == "quarterly" and bp.startswith("FY"):
+                    continue
+                if bp.endswith("-Q4") and bp[:-3] in existing_fy_years:
+                    continue
+                if bp.endswith("-H1") and bp[:-3] in existing_q2_years:
+                    continue
+                if bp not in ratios_periods and len(ratios_periods) < 8:
+                    ratios_periods.append(bp)
+            ratios_periods = sorted(
+                set(ratios_periods),
+                key=lambda p: (9999, 9) if p == "LTM" else _period_sort_key(p),
+                reverse=True,
+            )
+
+    # Index collapsed metrics by (metric_key, period_key) across all ratios_periods + selected_periods
     by_mp: dict[tuple[str, str], dict[str, Any]] = {}
     bs_methods_by_period: dict[str, set[str]] = {}
-    all_periods_set = set(selected_periods)
+    all_periods_set = set(selected_periods) | set(ratios_periods)
     for (stmt, mkey, fy, fp), obs in collapsed.items():
         pkey = format_period_key(fy, fp)
         if stmt == "bs":
@@ -1287,16 +1332,6 @@ def build_ratios_and_valuation_inputs(
     if ltm_metrics:
         for mkey, cell in ltm_metrics.items():
             by_mp[(mkey, "LTM")] = cell
-
-    # Order periods for ratios: place LTM at the newest end matching selected_periods direction
-    ratios_periods = list(selected_periods)
-    if ltm_metrics and ratios_periods:
-        if len(ratios_periods) >= 2 and _period_sort_key(ratios_periods[0]) > _period_sort_key(
-            ratios_periods[-1]
-        ):
-            ratios_periods = ["LTM", *ratios_periods]
-        else:
-            ratios_periods = [*ratios_periods, "LTM"]
 
     def _cell(mkey: str, p: str) -> dict[str, Any] | None:
         return by_mp.get((mkey, p))
@@ -1355,24 +1390,6 @@ def build_ratios_and_valuation_inputs(
     if template == "bank":
         # Bank-only analytics: Equity -> BV -> TBV [-> CET1] bridge + RoE / RoTBV.
         # Strictly no EBITDA, Total Debt, Net Debt, or EV.
-        bridge_map = dict(bank_bs_bridge or {})
-        if bridge_map and not ratios_periods:
-            ratios_periods = sorted(bridge_map.keys(), key=_period_sort_key, reverse=True)
-        elif bridge_map:
-            existing_fy_years = {p[2:] for p in ratios_periods if p.startswith("FY")}
-            existing_q2_years = {p[:-3] for p in ratios_periods if p.endswith("-Q2")}
-            for bp in sorted(bridge_map.keys(), key=_period_sort_key, reverse=True):
-                if bp.endswith("-Q4") and bp[:-3] in existing_fy_years:
-                    continue
-                if bp.endswith("-H1") and bp[:-3] in existing_q2_years:
-                    continue
-                if bp not in ratios_periods and len(ratios_periods) < 8:
-                    ratios_periods.append(bp)
-            ratios_periods = sorted(
-                set(ratios_periods),
-                key=lambda p: (9999, 9) if p == "LTM" else _period_sort_key(p),
-                reverse=True,
-            )
 
         tot_eq_vals: dict[str, dict[str, Any]] = {}
         nci_vals: dict[str, dict[str, Any]] = {}
