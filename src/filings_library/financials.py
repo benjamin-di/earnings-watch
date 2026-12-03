@@ -875,9 +875,9 @@ def build_financial_statements(
     # (e.g. capital sheets that omit 'EUR' in their header) still render with a symbol.
     ccy_counts: dict[str, int] = {}
     for _slot, obs in collapsed.items():
-        c = str(obs.get("currency") or "").strip()
-        if c and c not in ("ratio", "shares", "%"):
-            ccy_counts[c] = ccy_counts.get(c, 0) + 1
+        obs_ccy = str(obs.get("currency") or "").strip()
+        if obs_ccy and obs_ccy not in ("ratio", "shares", "%"):
+            ccy_counts[obs_ccy] = ccy_counts.get(obs_ccy, 0) + 1
     dominant_ccy = max(ccy_counts.items(), key=lambda kv: kv[1])[0] if ccy_counts else ""
     spec_by_key = BANK_SPEC_BY_KEY if resolved_template == "bank" else CORPORATE_SPEC_BY_KEY
 
