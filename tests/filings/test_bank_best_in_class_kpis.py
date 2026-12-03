@@ -354,3 +354,116 @@ assert.ok(compsHtml.includes("Median (2)"), "Median footer row should render");
 assert.ok(compsHtml.includes("+3.1 pp"), "Jaws column should render in pp");
 """
     _run_node(script)
+
+
+def test_bank_ebit_guard_and_ltm_bridge_fallback() -> None:
+    """Bug 1 & 2: Reject EBIT mislabelled as operating_income (>100% C/I) and fall back LTM BS bridge to base FY."""
+    obs = [
+        # FY2025 with bogus ProfitLossFromOperatingActivities as operating_income AND real revenue
+        {
+            **_obs("operating_income", 2025, "FY", "12M", 8_439e6, "2025-12-31"),
+            "concept": "ifrs-full:ProfitLossFromOperatingActivities",
+        },
+        _obs("revenue", 2025, "FY", "12M", 27_254e6, "2025-12-31"),
+        _obs("operating_expenses", 2025, "FY", "12M", -17_338e6, "2025-12-31"),
+        _obs("pretax_income", 2025, "FY", "12M", 8_803e6, "2025-12-31"),
+        _obs("net_income", 2025, "FY", "12M", 7_032e6, "2025-12-31"),
+        # 2025 & 2026 9M YTD so LTM is computed (as of 2026-Q3), while BS bridge stops at FY2025
+        _obs("net_income", 2025, "Q3", "9M", 5_100e6, "2025-09-30"),
+        _obs("net_income", 2026, "Q3", "9M", 5_375e6, "2026-09-30"),
+    ]
+    bridge = {
+        "FY2024": {
+            "period_end": "2024-12-31",
+            "currency": "EUR",
+            "total_equity": 60_000e6,
+            "nci": 0.0,
+            "at1_equity": 0.0,
+            "book_value": 60_000e6,
+            "intangibles": 4_703e6,
+            "tangible_book_value": 55_297e6,
+        },
+        "FY2025": {
+            "period_end": "2025-12-31",
+            "currency": "EUR",
+            "total_equity": 60_000e6,
+            "nci": 0.0,
+            "at1_equity": 0.0,
+            "book_value": 60_000e6,
+            "intangibles": 4_701e6,
+            "tangible_book_value": 55_299e6,
+        },
+    }
+    built = build_financial_statements(
+        obs, periodicity="combined", template="bank", bank_bs_bridge=bridge
+    )
+    ratios = {r["key"]: r for r in built["ratios"]}
+    # Must use 27,254M revenue (C/I = 63.6%), NOT 8,439M EBIT (205.5%)
+    assert ratios["cost_to_income_computed_pct"]["values"]["FY2025"]["val"] == 63.6
+    # LTM RoTBV must fall back to FY2025 BS bridge instead of None
+    assert "LTM" in ratios["rotbv_pct"]["values"]
+    assert ratios["rotbv_pct"]["values"]["LTM"]["val"] > 10.0
+
+
+def test_extract_bank_pnl_from_tree_covers_db_boc_nbg_and_italian_prefixes() -> None:
+    """Bug 3 & 4: Concept matching, Italian row prefixes, NII+noninterest OpInc, and OpInc-PPP OpEx."""
+    db_tree = {
+        "has_as_reported": True,
+        "unit": "EUR",
+        "periods": ["FY2025"],
+        "period_meta": {"FY2025": {"period_end": "2025-12-31"}},
+        "rows": [
+            {
+                "label": "Net interest income",
+                "concept": "ifrs-full:InterestRevenueExpense",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 15_673e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "Total noninterest income",
+                "concept": "db:TotalNoninterestIncome",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 15_761e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "Total noninterest expenses",
+                "concept": "db:NoninterestExpenses",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 20_658e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "Profit (loss), attributable to owners of parent",
+                "concept": "ifrs-full:ProfitLossAttributableToOwnersOfParent",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 6_606e6, "unit": "EUR", "duration": "12M"}},
+            },
+        ],
+    }
+    db_obs = {o["metric_key"]: o for o in extract_bank_pnl_from_tree(db_tree, source_key="db")}
+    assert db_obs["operating_income"]["value"] == 31_434e6
+    assert db_obs["operating_expenses"]["value"] == 20_658e6
+    assert db_obs["net_income"]["value"] == 6_606e6
+
+    boc_tree = {
+        "has_as_reported": True,
+        "unit": "EUR",
+        "periods": ["FY2025"],
+        "period_meta": {"FY2025": {"period_end": "2025-12-31"}},
+        "rows": [
+            {
+                "label": "120.   Net interest and other banking income",
+                "concept": "pdf:pnl:main:120_net_interest_and_other_banking_income",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 1_039e6, "unit": "EUR", "duration": "12M"}},
+            },
+            {
+                "label": "Operating profit before credit losses and impairments",
+                "concept": "ban:OperatingProfitBeforeCreditLossesAndImpairments",
+                "is_abstract": False,
+                "values": {"FY2025": {"val": 611e6, "unit": "EUR", "duration": "12M"}},
+            },
+        ],
+    }
+    boc_obs = {o["metric_key"]: o for o in extract_bank_pnl_from_tree(boc_tree, source_key="boc")}
+    assert boc_obs["operating_income"]["value"] == 1_039e6
+    assert boc_obs["operating_expenses"]["value"] == 428e6

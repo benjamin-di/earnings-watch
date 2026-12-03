@@ -659,8 +659,25 @@ class FilingsService:
                     quarterly_bridge = extract_bank_equity_bridge_from_bs_tree(bs_quarterly)
                     for pkey, bval in quarterly_bridge.items():
                         bank_bs_bridge.setdefault(pkey, bval)
-                    # Gap-fill missing bank P&L lines (e.g. operating_income, operating_expenses,
-                    # net_income) from already-stitched as-reported P&L trees without overriding Tier-1.
+                    # Filter out mislabelled bank EBIT rows (e.g. ProfitLossFromOperatingActivities
+                    # or databook 'operating result') from operating_income so true Revenue / NBI wins.
+                    _bogus_bank_opinc_tokens = (
+                        "profitlossfromoperatingactivities",
+                        "operating_profit_loss",
+                        ":operating result",
+                        "groupe - en:operating income",
+                    )
+                    all_obs = [
+                        o
+                        for o in all_obs
+                        if not (
+                            str(o.get("metric_key") or "") == "operating_income"
+                            and any(
+                                tok in str(o.get("concept") or "").lower()
+                                for tok in _bogus_bank_opinc_tokens
+                            )
+                        )
+                    ]
                     existing_pnl_slots = {
                         (
                             str(o.get("metric_key") or ""),

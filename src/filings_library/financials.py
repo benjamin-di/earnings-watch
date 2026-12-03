@@ -1410,12 +1410,18 @@ def build_ratios_and_valuation_inputs(
                 b = bridge_map.get("LTM") or {}
                 if not b and ltm_meta:
                     as_of = str(ltm_meta.get("as_of_period") or "")
+                    base_fy_k = str(ltm_meta.get("base_fy") or "")
                     b = (
                         bridge_map.get(as_of)
                         or (bridge_map.get(f"{as_of[:-3]}-Q2") if as_of.endswith("-H1") else None)
                         or (bridge_map.get(f"{as_of[:-3]}-H1") if as_of.endswith("-Q2") else None)
+                        or (bridge_map.get(base_fy_k) if base_fy_k else None)
                         or {}
                     )
+                if not b and bridge_map:
+                    non_ltm = [k for k in bridge_map if k != "LTM"]
+                    if non_ltm:
+                        b = bridge_map[max(non_ltm, key=_period_sort_key)]
                 return b
             b = bridge_map.get(p) or {}
             if not b:
@@ -1620,10 +1626,44 @@ def build_ratios_and_valuation_inputs(
                 }
 
             # Profitability & Operating Efficiency (flow-over-flow: never annualized)
+            opinc_cell = _cell("operating_income", p)
             opinc_p = _val("operating_income", p)
             opex_p = _val("operating_expenses", p)
+            pretax_p = _val("pretax_income", p)
+            # Guard against EBIT / Operating Profit mislabelled as bank Operating Income (Revenue)
+            opinc_concept = str((opinc_cell or {}).get("concept") or "").lower()
+            is_bogus_ebit = any(
+                tok in opinc_concept
+                for tok in (
+                    "profitlossfromoperatingactivities",
+                    "operating_profit_loss",
+                    ":operating result",
+                    "groupe - en:operating income",
+                )
+            )
+            if (
+                not is_bogus_ebit
+                and opinc_p is not None
+                and opex_p is not None
+                and pretax_p is not None
+                and pretax_p > 0
+                and 0 < opinc_p < abs(opex_p)
+                and abs(opinc_p - pretax_p) <= 0.35 * abs(opex_p)
+            ):
+                is_bogus_ebit = True
+            if is_bogus_ebit or opinc_p is None:
+                rev_fallback = _val("revenue", p)
+                opinc_p = rev_fallback if (rev_fallback is not None and rev_fallback > 0) else None
             ppp_p = _val("pre_provision_profit", p)
             if ppp_p is None and opinc_p is not None and opex_p is not None:
+                ppp_p = opinc_p - abs(opex_p)
+            elif (
+                opinc_p is not None
+                and opex_p is not None
+                and ppp_p is not None
+                and ppp_p < 0
+                and (opinc_p - abs(opex_p)) > 0
+            ):
                 ppp_p = opinc_p - abs(opex_p)
             nii_p = _val("net_interest_income", p)
             fee_p = _val("net_fee_income", p)
@@ -1642,6 +1682,16 @@ def build_ratios_and_valuation_inputs(
                     if prior_p is not None:
                         prev_opinc = _any_val("operating_income", prior_p)
                         prev_opex = _any_val("operating_expenses", prior_p)
+                        prev_pretax = _any_val("pretax_income", prior_p)
+                        if (
+                            prev_opinc is not None
+                            and prev_opex is not None
+                            and prev_pretax is not None
+                            and prev_pretax > 0
+                            and 0 < prev_opinc < abs(prev_opex)
+                            and abs(prev_opinc - prev_pretax) <= 0.35 * abs(prev_opex)
+                        ):
+                            prev_opinc = _any_val("revenue", prior_p)
                         if (
                             prev_opinc is not None
                             and prev_opinc > 0
@@ -3068,7 +3118,9 @@ def extract_bank_pnl_from_tree(
     Emits Tier-2 `source_method='pnl_tree'` observations for missing bank P&L lines
     (`net_interest_income`, `net_fee_income`, `operating_income`, `operating_expenses`,
     `pre_provision_profit`, `loan_loss_provisions`, `pretax_income`, `income_tax`,
-    `net_income`, `at1_coupon`, `regulatory_charges`) without overwriting Tier-1 facts.
+    `net_income`, `at1_coupon`, `regulatory_charges`, `diluted_shares`) without overwriting
+    valid Tier-1 facts. Also derives `operating_income = NII + Total noninterest income`
+    and `operating_expenses = OpInc - PPP` (or Staff + G&A + D&A) when not subtotaled.
     """
     if not pnl_payload or not pnl_payload.get("has_as_reported"):
         return []
@@ -3079,60 +3131,148 @@ def extract_bank_pnl_from_tree(
     if not periods or not rows:
         return []
 
-    label_rules: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    # Concept localname rules (checked before label fallback; higher-priority concepts win)
+    concept_rules: dict[str, tuple[str, str, int]] = {
+        "interestrevenueexpense": ("net_interest_income", "Net Interest Income", 10),
+        "netinterestincome": ("net_interest_income", "Net Interest Income", 10),
+        "netinterestmargin": ("net_interest_income", "Net Interest Income", 8),
+        "feeandcommissionincomeexpense": ("net_fee_income", "Net Fee & Commission Income", 10),
+        "netfeeandcommissionincome": ("net_fee_income", "Net Fee & Commission Income", 10),
+        "netbankingincome": ("operating_income", "Total Operating Income", 12),
+        "totaloperatingincome": ("operating_income", "Total Operating Income", 11),
+        "totalnetinterestincomeandnetnoninterestincome": (
+            "operating_income",
+            "Total Operating Income",
+            11,
+        ),
+        "operatingincome": ("operating_income", "Total Operating Income", 9),
+        "grossincome": ("operating_income", "Total Operating Income", 9),
+        "revenue": ("operating_income", "Total Operating Income", 7),
+        "operatingexpense": ("operating_expenses", "Operating Expenses", 11),
+        "noninterestexpenses": ("operating_expenses", "Operating Expenses", 11),
+        "totaloperatingexpenses": ("operating_expenses", "Operating Expenses", 11),
+        "ukregulatorylevies": ("regulatory_charges", "Regulatory Charges / Bank Levies", 10),
+        "banklevies": ("regulatory_charges", "Regulatory Charges / Bank Levies", 10),
+        "profitbeforeimpairments": ("pre_provision_profit", "Pre-Provision Profit", 10),
+        "operatingprofitbeforecreditlossesandimpairments": (
+            "pre_provision_profit",
+            "Pre-Provision Profit",
+            10,
+        ),
+        "grossoperatingincome": ("pre_provision_profit", "Pre-Provision Profit", 10),
+        "profitlossfromoperatingactivitiesbeforeimpairmentlossreversalofimpairmentlossrecognisedinprofitorloss": (
+            "pre_provision_profit",
+            "Pre-Provision Profit",
+            10,
+        ),
+        "impairmentlossimpairmentgainandreversalofimpairmentlossdeterminedinaccordancewithifrs9": (
+            "loan_loss_provisions",
+            "Loan Loss Provisions",
+            10,
+        ),
+        "expectedcreditloss": ("loan_loss_provisions", "Loan Loss Provisions", 9),
+        "profitlossbeforetax": ("pretax_income", "Pre-Tax Profit", 10),
+        "incometaxexpensecontinuingoperations": ("income_tax", "Income Tax", 10),
+        "profitlossattributabletoownersofparent": ("net_income", "Net Profit", 12),
+        "profitlossattributabletoordinaryequityholdersofparententity": (
+            "net_income",
+            "Net Profit",
+            11,
+        ),
+        "profitloss": ("net_income", "Net Profit", 9),
+        "netincomeforyear": ("net_income", "Net Profit", 9),
+        "profitlossattributabletopaidinequityholdersofparententity": (
+            "at1_coupon",
+            "AT1 Coupon / Distribution",
+            10,
+        ),
+        "adjustedweightedaverageshares": ("diluted_shares", "Diluted Shares", 10),
+        "weightedaveragenumberofdilutedsharesoutstanding": ("diluted_shares", "Diluted Shares", 10),
+    }
+
+    label_rules: tuple[tuple[str, str, int, tuple[str, ...]], ...] = (
         (
             "net_interest_income",
             "Net Interest Income",
-            ("net interest income", "net interest revenue"),
+            9,
+            (
+                "net interest income",
+                "net interest revenue",
+                "interest margin",
+                "o/w net interest income",
+            ),
         ),
         (
             "net_fee_income",
             "Net Fee & Commission Income",
+            9,
             (
                 "net fee and commission income",
                 "net fee & commission income",
                 "net fees and commissions",
                 "net commission income",
+                "net commission and fee income",
+                "o/w net commission income",
             ),
         ),
         (
             "operating_income",
             "Total Operating Income",
+            10,
             (
-                "total operating income",
-                "operating income",
                 "net banking income",
+                "total operating income",
+                "net interest and other banking income",
+                "total net interest income and net non interest income",
+                "total revenues",
+                "total revenue",
+                "operating income",
                 "total income",
                 "net operating income",
                 "total net revenues",
-                "total revenues",
+                "gross income",
+                "revenue",
             ),
         ),
         (
             "operating_expenses",
             "Operating Expenses",
+            10,
             (
                 "total operating expenses",
+                "total noninterest expenses",
+                "total operating (expenses) income",
                 "operating expenses",
+                "operating expense",
                 "operating costs",
                 "total operating costs",
-                "general and administrative expenses",
                 "non-interest expense",
-                "total non-interest expenses",
             ),
         ),
         (
             "regulatory_charges",
             "Regulatory Charges / Bank Levies",
-            ("regulatory charges", "bank levies", "bank levy", "compulsory contributions"),
+            9,
+            (
+                "regulatory charges",
+                "bank levies",
+                "bank levy",
+                "compulsory contributions",
+                "compulsory contribution",
+                "uk regulatory levies",
+            ),
         ),
         (
             "pre_provision_profit",
             "Pre-Provision Profit",
+            9,
             (
                 "pre-provision profit",
                 "pre-provision operating profit",
                 "gross operating profit",
+                "gross operating income",
+                "profit before impairments",
+                "operating profit before credit losses and impairments",
                 "operating profit before credit impairment",
                 "profit before credit impairment",
             ),
@@ -3140,6 +3280,7 @@ def extract_bank_pnl_from_tree(
         (
             "loan_loss_provisions",
             "Loan Loss Provisions",
+            9,
             (
                 "loan loss provisions",
                 "credit impairment charges",
@@ -3149,15 +3290,18 @@ def extract_bank_pnl_from_tree(
                 "risk result",
                 "provision for credit losses",
                 "net adjustments to loans",
+                "expected credit loss",
             ),
         ),
         (
             "pretax_income",
             "Pre-Tax Profit",
+            9,
             (
                 "profit before tax",
                 "profit before taxes",
                 "profit (loss) before tax",
+                "profit (loss) before income taxes",
                 "income before income taxes",
                 "profit before income tax",
             ),
@@ -3165,32 +3309,49 @@ def extract_bank_pnl_from_tree(
         (
             "income_tax",
             "Income Tax",
-            ("income tax", "income taxes", "income tax expense", "taxation", "tax"),
+            9,
+            (
+                "income tax",
+                "income taxes",
+                "income tax expense",
+                "income tax expense (benefit)",
+                "tax expense (income)",
+                "taxation",
+                "taxes",
+                "tax",
+            ),
         ),
         (
             "net_income",
             "Net Profit",
+            9,
             (
                 "profit attributable to owners of the parent",
+                "profit (loss), attributable to owners of parent",
+                "net profit attributable to owners of parent",
+                "net income attributable to shareholders of the parent company",
                 "profit attributable to shareholders",
                 "net profit attributable to shareholders",
                 "net income attributable to shareholders",
+                "consolidated result attributable to commerzbank shareholders",
                 "group net income",
                 "net profit",
                 "net income",
+                "net income for the year",
                 "profit for the period",
                 "profit for the year",
+                "profit (loss)",
             ),
         ),
         (
             "at1_coupon",
             "AT1 Coupon / Distribution",
+            9,
             ("at1 coupon", "at1 coupons", "distributions on additional tier 1", "at1 distribution"),
         ),
     )
 
     out: list[dict[str, Any]] = []
-    seen: set[tuple[str, int, str, str]] = set()
     for p in periods:
         parsed = _parse_period_label(p)
         if parsed is None:
@@ -3198,8 +3359,15 @@ def extract_bank_pnl_from_tree(
         fy, fp = parsed
         p_meta = period_meta.get(p) or {}
         p_end = sanitize_filed_date(str(p_meta.get("period_end") or ""))
+        best_for_period: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        noninterest_inc: float | None = None
+        staff_cost: float | None = None
+        ga_cost: float | None = None
+        da_cost: float | None = None
+        sample_meta: dict[str, Any] | None = None
+
         for r in rows:
-            if r.get("is_abstract") or r.get("is_per_share") or r.get("is_shares"):
+            if r.get("is_abstract"):
                 continue
             cell = (r.get("values") or {}).get(p)
             if not isinstance(cell, Mapping):
@@ -3207,46 +3375,155 @@ def extract_bank_pnl_from_tree(
             raw_v = cell.get("val")
             if not isinstance(raw_v, (int, float)) or not math.isfinite(raw_v):
                 continue
-            lbl = re.sub(r"\s+", " ", str(r.get("label") or "").strip().lower())
-            if not lbl:
+            concept_raw = str(r.get("concept") or "")
+            local = concept_raw.split(":")[-1].lower()
+            # Never map EBIT / Operating Profit to bank operating_income
+            if local in ("profitlossfromoperatingactivities", "operating_profit_loss"):
                 continue
-            matched_key: str | None = None
-            matched_label: str = ""
-            for mkey, mlabel, exacts in label_rules:
-                if lbl in exacts:
-                    matched_key = mkey
-                    matched_label = mlabel
-                    break
-            if matched_key is None:
-                continue
+            lbl_raw = re.sub(r"\s+", " ", str(r.get("label") or "").strip().lower())
+            lbl = re.sub(r"^\d+\.\s+", "", lbl_raw)
             dur = str(cell.get("duration") or ("12M" if fp == "FY" else "3M"))
-            slot = (matched_key, fy, fp, dur)
-            if slot in seen:
-                continue
-            seen.add(slot)
             ccy = str(cell.get("unit") or default_ccy).upper()
-            out.append(
-                {
-                    "source_key": source_key,
-                    "statement": "pnl",
-                    "metric_key": matched_key,
-                    "label": matched_label,
-                    "fiscal_year": fy,
-                    "fiscal_period": fp,
-                    "period_end": sanitize_filed_date(str(cell.get("end") or p_end)),
+            if sample_meta is None:
+                sample_meta = {
                     "duration": dur,
-                    "basis": "reported",
-                    "value": float(raw_v),
                     "currency": ccy,
-                    "tier": 2,
-                    "source_method": "pnl_tree",
-                    "verification_status": "verified",
+                    "end": sanitize_filed_date(str(cell.get("end") or p_end)),
                     "document_id": cell.get("document_id"),
                     "locator": str(cell.get("locator") or ""),
-                    "concept": str(r.get("concept") or ""),
                     "filed_date": sanitize_filed_date(str(cell.get("filing_date") or "")),
                 }
-            )
+
+            # Track helper lines for DB (NII + noninterest income) and NBG (Staff + G&A + D&A)
+            if local == "totalnoninterestincome" or lbl == "total noninterest income":
+                noninterest_inc = float(raw_v)
+            if local == "employeebenefitsexpense" or lbl in ("staff costs", "personnel expenses"):
+                staff_cost = abs(float(raw_v))
+            if local == "generalandadministrativeexpense" or lbl in (
+                "general and administrative expense",
+                "general and administrative expenses",
+            ):
+                ga_cost = abs(float(raw_v))
+            if local == "depreciationandamortisationexpense" or lbl in (
+                "depreciation and amortisation",
+                "depreciation and amortization",
+            ):
+                da_cost = abs(float(raw_v))
+
+            matched_key: str | None = None
+            matched_label = ""
+            priority = 0
+
+            if local in concept_rules:
+                matched_key, matched_label, priority = concept_rules[local]
+                if matched_key == "diluted_shares" and r.get("is_per_share"):
+                    matched_key = None
+            if matched_key is None and not r.get("is_per_share") and not r.get("is_shares"):
+                for mkey, mlabel, mprio, exacts in label_rules:
+                    if lbl in exacts:
+                        matched_key = mkey
+                        matched_label = mlabel
+                        priority = mprio
+                        break
+            if matched_key is None:
+                continue
+
+            obs_item = {
+                "source_key": source_key,
+                "statement": "pnl",
+                "metric_key": matched_key,
+                "label": matched_label,
+                "fiscal_year": fy,
+                "fiscal_period": fp,
+                "period_end": sanitize_filed_date(str(cell.get("end") or p_end)),
+                "duration": dur,
+                "basis": "reported",
+                "value": float(raw_v),
+                "currency": "shares" if matched_key == "diluted_shares" else ccy,
+                "tier": 2,
+                "source_method": "pnl_tree",
+                "verification_status": "verified",
+                "document_id": cell.get("document_id"),
+                "locator": str(cell.get("locator") or ""),
+                "concept": concept_raw,
+                "filed_date": sanitize_filed_date(str(cell.get("filing_date") or "")),
+            }
+            slot = (matched_key, dur)
+            prev = best_for_period.get(slot)
+            if prev is None or priority > prev[0]:
+                best_for_period[slot] = (priority, obs_item)
+
+        # Derived fallbacks when face omits a subtotal:
+        if sample_meta is not None:
+            dur0 = str(sample_meta["duration"])
+            # 1. Total Operating Income = NII + Total Noninterest Income (e.g. Deutsche Bank)
+            if ("operating_income", dur0) not in best_for_period and noninterest_inc is not None:
+                nii_entry = best_for_period.get(("net_interest_income", dur0))
+                if nii_entry is not None:
+                    best_for_period[("operating_income", dur0)] = (
+                        6,
+                        {
+                            "source_key": source_key,
+                            "statement": "pnl",
+                            "metric_key": "operating_income",
+                            "label": "Total Operating Income",
+                            "fiscal_year": fy,
+                            "fiscal_period": fp,
+                            "period_end": sample_meta["end"],
+                            "duration": dur0,
+                            "basis": "derived",
+                            "value": round(float(nii_entry[1]["value"]) + noninterest_inc, 2),
+                            "currency": sample_meta["currency"],
+                            "tier": 2,
+                            "source_method": "pnl_tree",
+                            "verification_status": "verified",
+                            "document_id": sample_meta["document_id"],
+                            "locator": sample_meta["locator"],
+                            "concept": "derived:nii_plus_noninterest_income",
+                            "filed_date": sample_meta["filed_date"],
+                        },
+                    )
+            # 2. Operating Expenses = OpInc - PPP (e.g. Bank of Cyprus) or Staff + G&A + D&A (e.g. NBG)
+            if ("operating_expenses", dur0) not in best_for_period:
+                opinc_entry = best_for_period.get(("operating_income", dur0))
+                ppp_entry = best_for_period.get(("pre_provision_profit", dur0))
+                derived_opex: float | None = None
+                derived_concept = ""
+                if opinc_entry is not None and ppp_entry is not None:
+                    diff = float(opinc_entry[1]["value"]) - float(ppp_entry[1]["value"])
+                    if diff > 0:
+                        derived_opex = round(diff, 2)
+                        derived_concept = "derived:opinc_minus_ppp"
+                elif staff_cost is not None and ga_cost is not None:
+                    derived_opex = round(staff_cost + ga_cost + (da_cost or 0.0), 2)
+                    derived_concept = "derived:staff_plus_ga_plus_da"
+                if derived_opex is not None and derived_opex > 0:
+                    best_for_period[("operating_expenses", dur0)] = (
+                        6,
+                        {
+                            "source_key": source_key,
+                            "statement": "pnl",
+                            "metric_key": "operating_expenses",
+                            "label": "Operating Expenses",
+                            "fiscal_year": fy,
+                            "fiscal_period": fp,
+                            "period_end": sample_meta["end"],
+                            "duration": dur0,
+                            "basis": "derived",
+                            "value": derived_opex,
+                            "currency": sample_meta["currency"],
+                            "tier": 2,
+                            "source_method": "pnl_tree",
+                            "verification_status": "verified",
+                            "document_id": sample_meta["document_id"],
+                            "locator": sample_meta["locator"],
+                            "concept": derived_concept,
+                            "filed_date": sample_meta["filed_date"],
+                        },
+                    )
+
+        for _prio, item in best_for_period.values():
+            out.append(item)
     return out
 
 

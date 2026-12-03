@@ -117,7 +117,6 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
         "pnl",
         False,
     ),
-    "operating result": ("operating_income", "Operating Result", "pnl", False),
     "net adjustments to loans": ("loan_loss_provisions", "Loan Loss Provisions", "pnl", False),
     "loan loss provisions": ("loan_loss_provisions", "Loan Loss Provisions", "pnl", False),
     "loan loss provisions (llps)": ("loan_loss_provisions", "Loan Loss Provisions", "pnl", False),
