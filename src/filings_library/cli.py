@@ -762,8 +762,12 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                                     filed_date=str(db_doc["filing_date"] or ""),
                                     fy_end_month=comp.fy_end_month,
                                 )
-                                if obs:
-                                    store.upsert_financial_observations(obs)
+                                store.replace_financial_observations(
+                                    comp.source_key,
+                                    document_id=str(db_doc["document_id"]),
+                                    source_method="databook_xlsx",
+                                    observations=obs,
+                                )
                 except Exception as exc:
                     errors.append(f"{comp.source_key}/databook: {exc}")
 
@@ -1157,8 +1161,12 @@ def _cmd_backfill_capital(args: argparse.Namespace) -> int:
                                 filed_date=str(db_doc["filing_date"] or ""),
                                 fy_end_month=comp.fy_end_month,
                             )
-                            if obs:
-                                db_written += store.upsert_financial_observations(obs)
+                            db_written += store.replace_financial_observations(
+                                comp.source_key,
+                                document_id=str(db_doc["document_id"]),
+                                source_method="databook_xlsx",
+                                observations=obs,
+                            )
                 except Exception as exc:
                     errors.append(f"{comp.source_key}/databook: {exc}")
 

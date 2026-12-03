@@ -1925,6 +1925,25 @@ class FilingsStore:
             )
         return len(rows)
 
+    def replace_financial_observations(
+        self,
+        source_key: str,
+        *,
+        document_id: str,
+        source_method: str,
+        observations: Sequence[dict[str, Any]],
+    ) -> int:
+        """Atomically replace financial observations for `(source_key, document_id, source_method)`."""
+        with self._tx():
+            self._conn.execute(
+                """
+                DELETE FROM financial_observations
+                WHERE source_key = ? AND document_id = ? AND source_method = ?
+                """,
+                (source_key, document_id, source_method),
+            )
+            return self.upsert_financial_observations(observations)
+
     def list_financial_observations(
         self,
         source_key: str,

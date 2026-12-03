@@ -1130,7 +1130,7 @@ async def sync_once(
                 result.errors.append(f"{company.source_key}/capital_returns: {exc}")
             # Tier 2 deterministic databook extraction (openpyxl with merged-header forward-fill)
             if (
-                cand.form_family == FormFamily.DATABOOK
+                cand.form_family in (FormFamily.DATABOOK, FormFamily.FINANCIAL_STATEMENTS)
                 and "spreadsheetml" in (doc_record.source_mime or "").lower()
             ):
                 try:
@@ -1165,7 +1165,12 @@ async def sync_once(
                             filed_date=cand.filing_date,
                             fy_end_month=company.fy_end_month,
                         )
-                        store.upsert_financial_observations(db_obs)
+                        store.replace_financial_observations(
+                            company.source_key,
+                            document_id=doc_id,
+                            source_method="databook_xlsx",
+                            observations=db_obs,
+                        )
                 except Exception as exc:
                     result.errors.append(f"{company.source_key}/databook_extract: {exc}")
             result.documents_ingested += 1
