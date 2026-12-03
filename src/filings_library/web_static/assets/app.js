@@ -5362,11 +5362,22 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
       if (proofParam && state.companyTab === "financials") {
         let hydratedTarget = null;
         const buttons = Array.from(document.querySelectorAll("button[data-proof-cell]"));
-        const matchBtn = buttons.find(
-          (b) =>
-            (proofParam.rowKey && b.dataset.proofRow === proofParam.rowKey && (!proofParam.period || b.dataset.proofPeriod === proofParam.period)) ||
-            (proofParam.documentId && b.dataset.jumpDoc === proofParam.documentId && (!proofParam.period || b.dataset.proofPeriod === proofParam.period))
-        );
+        const matchBtn =
+          (proofParam.rowKey
+            ? buttons.find(
+                (b) =>
+                  (b.dataset.proofRow === proofParam.rowKey ||
+                    b.dataset.proofConcept === proofParam.rowKey) &&
+                  (!proofParam.period || b.dataset.proofPeriod === proofParam.period)
+              )
+            : null) ||
+          (!proofParam.rowKey && proofParam.documentId
+            ? buttons.find(
+                (b) =>
+                  b.dataset.jumpDoc === proofParam.documentId &&
+                  (!proofParam.period || b.dataset.proofPeriod === proofParam.period)
+              )
+            : null);
         if (matchBtn) {
           hydratedTarget = extractProofTargetFromButton(matchBtn);
         } else {

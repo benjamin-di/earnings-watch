@@ -753,6 +753,22 @@ def build_web_routes(
                                 if k.split(":", 1)[-1] == local:
                                     cands = v
                                     break
+                        if not cands and target_val is not None:
+                            # Extension QName renamed across years (e.g. Italian ext: -> English isp:):
+                            # fall back to exact scaled numeric match across all iXBRL facts.
+                            val_cands: list[dict[str, Any]] = []
+                            for facts_list in by_concept.values():
+                                for a in facts_list:
+                                    pv = _parse_cell_float(str(a.get("printed_text") or ""))
+                                    if pv is None:
+                                        continue
+                                    sc = a.get("scale")
+                                    mult = 10.0 ** int(sc) if isinstance(sc, int) else 1.0
+                                    if abs(abs(pv * mult) - abs(target_val)) <= max(
+                                        1.0, abs(target_val) * 1e-3
+                                    ):
+                                        val_cands.append(a)
+                            cands = val_cands
                         if cands:
                             # Filter by numeric match when target_val is known
                             filtered = cands
