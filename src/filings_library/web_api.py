@@ -529,6 +529,57 @@ def build_web_routes(
             seen += cnt
         return chunks[0].locator, 0
 
+    def _map_section_text_to_chunk(
+        expanded: list[VirtualSection],
+        section_locator: str,
+        printed_text: str,
+        label: str,
+        concept: str,
+    ) -> str:
+        """Resolve which virtual chunk of `section_locator` contains a non-table iXBRL fact."""
+        chunks = [
+            s
+            for s in expanded
+            if s.parent_locator == section_locator or s.locator == section_locator
+        ]
+        if not chunks:
+            return section_locator
+        if len(chunks) == 1:
+            return chunks[0].locator
+        tok = (printed_text or "").strip()
+        if not tok:
+            return chunks[0].locator
+
+        raw_words = re.sub(r"[^a-z0-9]+", " ", (label or "").lower()).split()
+        if not raw_words and concept:
+            local = concept.split(":", 1)[-1]
+            camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", local)
+            raw_words = re.sub(r"[^a-z0-9]+", " ", camel_split.lower()).split()
+        label_words = [w for w in raw_words if len(w) >= 3]
+        tok_pat = re.compile(rf"(?<!\d){re.escape(tok)}(?!\d)")
+
+        best_loc = chunks[0].locator
+        best_score = -1.0
+        for ch in chunks:
+            md = ch.markdown or ""
+            if tok not in md:
+                continue
+            low_md = md.lower()
+            for m in tok_pat.finditer(md):
+                win_start = max(0, m.start() - 320)
+                win_end = min(len(low_md), m.end() + 120)
+                window = low_md[win_start:win_end]
+                l_hits = sum(1 for w in label_words if w in window)
+                l_ratio = (l_hits / len(label_words)) if label_words else 0.0
+                before_win = low_md[win_start : m.start()]
+                b_hits = sum(1 for w in label_words if w in before_win)
+                b_ratio = (b_hits / len(label_words)) if label_words else 0.0
+                score = 1.0 + l_ratio * 3.0 + b_ratio * 2.0
+                if score > best_score:
+                    best_score = score
+                    best_loc = ch.locator
+        return best_loc
+
     def _anchor_priority(a: dict[str, Any]) -> tuple[int, int]:
         sec_loc = str(a.get("section_locator") or "").lower()
         in_table = 1 if a.get("table_idx") is not None else 0
@@ -552,6 +603,9 @@ def build_web_routes(
         raw_val = (request.query_params.get("val") or "").strip()
         raw_scale = (request.query_params.get("source_scale") or "").strip()
         period_end = (request.query_params.get("period_end") or "").strip()
+        period_label = (request.query_params.get("period") or "").strip()
+        year_match = re.search(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)", period_end or period_label)
+        target_year = year_match.group(1) if year_match else ""
         target_val: float | None = None
         if raw_val:
             try:
@@ -714,6 +768,14 @@ def build_web_routes(
                                         num_hits.append(a)
                                 if num_hits:
                                     filtered = num_hits
+                            if len(filtered) > 1 and target_year:
+                                yr_hits = [
+                                    a
+                                    for a in filtered
+                                    if target_year in str(a.get("context_ref") or "")
+                                ]
+                                if yr_hits:
+                                    filtered = yr_hits
                             match_count = len(filtered)
                             chosen = max(filtered, key=_anchor_priority)
 
@@ -734,9 +796,16 @@ def build_web_routes(
                                 "match_count": match_count,
                                 "confidence": "exact",
                             }
+                        resolved_chunk_loc = _map_section_text_to_chunk(
+                            expanded,
+                            sec_loc,
+                            str(chosen.get("printed_text") or printed_value),
+                            label,
+                            concept,
+                        )
                         return {
                             "document_id": document_id,
-                            "locator": sec_loc,
+                            "locator": resolved_chunk_loc,
                             "table_idx": None,
                             "row_idx": None,
                             "col_idx": None,

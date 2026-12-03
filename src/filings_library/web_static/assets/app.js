@@ -701,6 +701,7 @@ export function renderMarkdown(md, query = "", sectionTitle = "", opts = {}) {
   const targetTokens = highlightTarget ? buildCandidateNumberTokens(highlightTarget) : [];
   const targetLabelWords = highlightTarget ? normalizeLabelWords(highlightTarget.label) : [];
   let tableHitMatched = false;
+  const paraEntries = [];
 
   const inline = (text) => {
     const tokens = String(text ?? "").split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g);
@@ -875,8 +876,45 @@ export function renderMarkdown(md, query = "", sectionTitle = "", opts = {}) {
       para.push(lines[i]);
       i += 1;
     }
-    out.push(`<p>${inline(para.join(" "))}</p>`);
+    const paraText = para.join(" ");
+    paraEntries.push({ outIdx: out.length, text: paraText });
+    out.push(`<p>${inline(paraText)}</p>`);
   }
+
+  // Fallback for div-based ESEF / non-table Markdown: highlight printed token closest to row label
+  if (highlightTarget && !tableHitMatched && targetTokens.length && paraEntries.length) {
+    let bestEntry = null;
+    let bestSpan = null;
+    let bestScore = -1;
+    for (let idx = 0; idx < paraEntries.length; idx += 1) {
+      const entry = paraEntries[idx];
+      const span = findTokenSpanInText(entry.text, targetTokens);
+      if (!span) continue;
+      let ctxText = entry.text;
+      if (idx > 0) ctxText = `${paraEntries[idx - 1].text} ${ctxText}`;
+      if (idx > 1) ctxText = `${paraEntries[idx - 2].text} ${ctxText}`;
+      const lScore = lineLabelScore(ctxText, targetLabelWords);
+      const exactBonus =
+        highlightTarget.printedValue &&
+        span.match === String(highlightTarget.printedValue).trim()
+          ? 2
+          : 0;
+      const score = exactBonus + lScore * 4;
+      if (score > bestScore) {
+        bestScore = score;
+        bestEntry = entry;
+        bestSpan = span;
+      }
+    }
+    if (bestEntry && bestSpan) {
+      const raw = bestEntry.text;
+      const before = inline(raw.slice(0, bestSpan.start));
+      const hit = esc(raw.slice(bestSpan.start, bestSpan.end));
+      const after = inline(raw.slice(bestSpan.end));
+      out[bestEntry.outIdx] = `<p>${before}<mark class="proof-hit">${hit}</mark>${after}</p>`;
+    }
+  }
+
   return out.join("\n");
 }
 
@@ -2706,6 +2744,7 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
     if (typeof val === "number" && Number.isFinite(val)) locQs.set("val", String(val));
     if (typeof scale === "number" && scale > 0) locQs.set("source_scale", String(scale));
     if (periodEnd) locQs.set("period_end", periodEnd);
+    if (target.period) locQs.set("period", target.period);
 
     const [detail, anchor] = await Promise.all([
       apiGetCached(`/api/documents/${encodeURIComponent(docId)}`),
@@ -5321,17 +5360,31 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
       });
       const proofParam = parseProofParam(params.get("proof"));
       if (proofParam && state.companyTab === "financials") {
-        await openSourceProof(
-          {
+        let hydratedTarget = null;
+        const buttons = Array.from(document.querySelectorAll("button[data-proof-cell]"));
+        const matchBtn = buttons.find(
+          (b) =>
+            (proofParam.rowKey && b.dataset.proofRow === proofParam.rowKey && (!proofParam.period || b.dataset.proofPeriod === proofParam.period)) ||
+            (proofParam.documentId && b.dataset.jumpDoc === proofParam.documentId && (!proofParam.period || b.dataset.proofPeriod === proofParam.period))
+        );
+        if (matchBtn) {
+          hydratedTarget = extractProofTargetFromButton(matchBtn);
+        } else {
+          const fallbackConcept = proofParam.rowKey && proofParam.rowKey.includes(":") ? proofParam.rowKey : "";
+          const fallbackLabel = fallbackConcept
+            ? fallbackConcept.split(":").pop().replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            : proofParam.rowKey;
+          hydratedTarget = {
             documentId: proofParam.documentId,
             locator: proofParam.locator,
             rowKey: proofParam.rowKey,
+            concept: fallbackConcept,
             period: proofParam.period,
-            label: proofParam.rowKey,
+            label: fallbackLabel,
             cellId: proofParam.rowKey && proofParam.period ? `ar:${proofParam.rowKey}:${proofParam.period}` : "",
-          },
-          { replaceUrl: true }
-        );
+          };
+        }
+        await openSourceProof(hydratedTarget, { replaceUrl: true });
       }
     } else {
       state.familyFilter = familyParam;

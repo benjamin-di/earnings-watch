@@ -347,3 +347,121 @@ def test_locate_fact_api_resolves_ixbrl_and_databook_float_tolerance(tmp_path: P
     assert d2["col_idx"] == 1
     assert d2["printed_text"] == "12282.81877362565"
     assert d2["confidence"] == "exact"
+
+
+def test_locate_fact_div_based_esef_resolves_chunk_and_period_year(tmp_path: Path) -> None:
+    """Div-based ESEF XHTML (no <table>) resolves exact virtual chunk #pN and FY2024 vs FY2025."""
+    import json
+    import subprocess
+
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.models import CompanyTarget, DocumentRecord, ExtractedSection
+    from filings_library.service import FilingsService, StaticScopeResolver
+    from filings_library.store import FilingsStore
+    from filings_library.web_api import build_web_routes
+
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path)
+    store.upsert_company(CompanyTarget(source_key="synth-bank", name="Synth Bank", ticker="SYBK"))
+
+    esef_html = b"""<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"><body>
+      <div><div><p>Annual Financial Report 2025 Cover</p></div></div>
+      <div><div>
+        <div>Expense similar to interest expense</div>
+        <div><ix:nonFraction id="f-cy" name="ban:ExpenseSimilarToInterestExpense" contextRef="CY2025YTD" scale="3">242</ix:nonFraction></div>
+        <div><ix:nonFraction id="f-py" name="ban:ExpenseSimilarToInterestExpense" contextRef="PY2024YTD" scale="3">1,289</ix:nonFraction></div>
+      </div></div>
+    </body></html>"""
+    esef_sha = cas.put_bytes(esef_html)
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-esef-div",
+            source_key="synth-bank",
+            adapter="esef_xbrl",
+            external_id="esef-2025",
+            form_type="ESEF-AR",
+            form_family="annual_report",
+            title="Synth Bank ESEF Annual Report 2025",
+            filing_date="2026-04-01",
+            period_end="2025-12-31",
+            source_url="https://example.com/esef.xhtml",
+            source_sha256=esef_sha,
+            source_mime="text/html",
+            source_bytes=len(esef_html),
+            converter_id="html",
+            converter_version="1",
+        )
+    )
+    # Build a large section (> LARGE_SECTION_CHUNK_THRESHOLD) so expand_sections_for_reader chunks it
+    cover_pad = ("Annual Financial Report 2025 filler paragraph.\n\n" * 1200).strip()
+    stmt_block = (
+        "Consolidated Income Statement\n\n"
+        "Expense similar to interest expense\n\n"
+        "8\n\n"
+        "( 242 ) ( 1,289 )\n\n"
+        "Net interest income 730,511 821,464"
+    )
+    store.replace_sections(
+        "doc-esef-div",
+        [
+            ExtractedSection(
+                locator="section:document",
+                title="Document",
+                ordinal=0,
+                markdown=f"{cover_pad}\n\n{stmt_block}",
+                ocr_used=False,
+            )
+        ],
+    )
+
+    service = FilingsService(store, cas, StaticScopeResolver({"alice": {"synth-bank"}}))
+    routes = build_web_routes(
+        service,
+        public_base_url="https://example.com",
+        web_auth_resolver=lambda req: (
+            {"sub": req.headers["x-test-user"]} if "x-test-user" in req.headers else None
+        ),
+    )
+    client = TestClient(Starlette(routes=routes))
+
+    r_fy24 = client.get(
+        "/api/documents/doc-esef-div/section",
+        params={
+            "locate": "1",
+            "concept": "ban:ExpenseSimilarToInterestExpense",
+            "period": "FY2024",
+        },
+        headers={"x-test-user": "alice"},
+    )
+    assert r_fy24.status_code == 200
+    d_fy24 = r_fy24.json()
+    assert d_fy24["printed_text"] == "1,289"
+    assert d_fy24["locator"].startswith("section:document#p")
+    assert d_fy24["locator"] != "section:document#p1"
+
+    # Verify renderMarkdown highlights the non-table paragraph token with <mark class="proof-hit">
+    app_js = Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.js"
+    script = f"""
+    import {{ renderMarkdown }} from {json.dumps(app_js.as_uri())};
+    const md = {json.dumps(stmt_block)};
+    const html = renderMarkdown(md, "", "Document", {{
+      highlightTarget: {{
+        label: "Expense similar to interest expense",
+        printedValue: "1,289",
+        val: -1289000,
+        sourceScale: 1000,
+      }},
+    }});
+    if (!html.includes('<mark class="proof-hit">1,289</mark>')) {{
+      throw new Error("missing proof-hit highlight in paragraph markdown: " + html);
+    }}
+    console.log("OK");
+    """
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script], capture_output=True, text=True
+    )
+    assert proc.returncode == 0, f"node failed: {proc.stderr}"
+    assert "OK" in proc.stdout
