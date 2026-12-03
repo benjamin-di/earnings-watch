@@ -492,6 +492,16 @@ def stitch_as_reported_statement(
     rows_out: list[dict[str, Any]] = []
     idx_by_concept: dict[str, int] = {}
     idx_by_label_parent: dict[tuple[str, str], int] = {}
+    # Unique normalized label -> row_idx (None if ambiguous/repeated under different parents)
+    idx_by_unique_label: dict[str, int | None] = {}
+
+    def _register_unique_label(norm_lbl: str, row_index: int) -> None:
+        if not norm_lbl:
+            return
+        if norm_lbl not in idx_by_unique_label:
+            idx_by_unique_label[norm_lbl] = row_index
+        elif idx_by_unique_label[norm_lbl] != row_index:
+            idx_by_unique_label[norm_lbl] = None
 
     for r in anchor_stmt.get("rows") or ():
         concept = str(r.get("concept") or "")
@@ -512,9 +522,12 @@ def stitch_as_reported_statement(
         rows_out.append(row_obj)
         if concept and concept not in idx_by_concept:
             idx_by_concept[concept] = row_idx
-        lp = (_norm_label(label), parent)
+        nlbl = _norm_label(label)
+        lp = (nlbl, parent)
         if lp not in idx_by_label_parent:
             idx_by_label_parent[lp] = row_idx
+        if not row_obj["is_abstract"]:
+            _register_unique_label(nlbl, row_idx)
 
     # Collect candidate cells per (period_key, doc_id) so each period column is owned by a
     # single coherent filing (highest-ranked filing achieving >= 80% of best cell coverage).
@@ -556,6 +569,7 @@ def stitch_as_reported_statement(
             calcs_by_doc[doc_id] = list(tree_calcs)
             precision_by_doc[doc_id] = stmt_precision
 
+        tree_matched_indices: set[int] = set()
         for r in stmt_block.get("rows") or ():
             if r.get("is_abstract"):
                 continue
@@ -566,9 +580,17 @@ def stitch_as_reported_statement(
             if not vals:
                 continue
 
+            nlbl = _norm_label(label)
             matched_idx: int | None = idx_by_concept.get(concept)
             if matched_idx is None:
-                matched_idx = idx_by_label_parent.get((_norm_label(label), parent))
+                matched_idx = idx_by_label_parent.get((nlbl, parent))
+            if matched_idx is None:
+                # Cross-year extension rename with identical unique English label
+                # (e.g. ext:MargineDiInteresse -> isp:NetInterestMargin with differing parent_concept).
+                # Only match when the label is unambiguous and unused in the current tree.
+                cand_idx = idx_by_unique_label.get(nlbl)
+                if cand_idx is not None and cand_idx not in tree_matched_indices:
+                    matched_idx = cand_idx
 
             matched_entries: list[tuple[str, str, dict[str, Any]]] = []
             for v in vals:
@@ -613,7 +635,10 @@ def stitch_as_reported_statement(
                 rows_out.append(row_obj)
                 if concept:
                     idx_by_concept[concept] = matched_idx
-                idx_by_label_parent[(_norm_label(label), parent)] = matched_idx
+                idx_by_label_parent[(nlbl, parent)] = matched_idx
+                _register_unique_label(nlbl, matched_idx)
+
+            tree_matched_indices.add(matched_idx)
 
             for pkey, eff_dur, v in matched_entries:
                 unit = str(v.get("unit") or dominant_unit)

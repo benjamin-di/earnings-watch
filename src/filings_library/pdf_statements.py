@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-7"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-8"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _DOT_LEADER_RE = re.compile(r"(?:\s*\u045e)+")
 _STUB_MONTH_WORDS: dict[str, int] = {
@@ -217,6 +217,38 @@ _BS_LIAB_EQUITY_CONCEPTS = frozenset(
         "pdf:bs:total_assets_less_current_liabilities",
     }
 )
+
+
+_EQUITY_ROLLFORWARD_ROW_RE = re.compile(
+    r"^\s*balances?\s+(?:as\s+)?at\s+(?:1\s+january|january\s+1|31\s+december|december\s+31|\d{1,2}\s+[a-z]+)\b",
+    re.I | re.M,
+)
+_EQUITY_RESERVE_COL_TOKENS = (
+    "share premium",
+    "treasury shares",
+    "capital reserve",
+    "statutory reserve",
+    "translation reserve",
+    "retained earnings",
+    "share-based payment",
+    "non-controlling",
+)
+
+
+def _is_equity_changes_page(text: str) -> bool:
+    """Return True if a page is an untitled/landscape Statement of Changes in Equity."""
+    lines = [
+        ln for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("<!--")
+    ]
+    head = " ".join(lines[:15]).lower()
+    reserve_hits = sum(1 for tok in _EQUITY_RESERVE_COL_TOKENS if tok in head)
+    if reserve_hits >= 3:
+        return True
+    if "attributable to owners" in head and reserve_hits >= 2:
+        return True
+    if _EQUITY_ROLLFORWARD_ROW_RE.search("\n".join(lines[:30])):
+        return True
+    return False
 
 
 def _is_bs_continuation_only_page(text: str) -> bool:
@@ -1076,6 +1108,8 @@ def extract_pdf_statement_tree(
             if nxt_kind is not None and nxt_kind != kind:
                 break
             if _OTHER_STMT_HEADING_RE.search("\n".join(nxt_text.splitlines()[:8])):
+                break
+            if _is_equity_changes_page(nxt_text):
                 break
             if nxt_kind == kind:
                 end_idx = nxt

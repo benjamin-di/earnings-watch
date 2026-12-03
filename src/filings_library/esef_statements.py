@@ -148,7 +148,7 @@ IFRS_STANDARD_LABELS: dict[str, str] = {
     "ifrs-full:DividendsReceivedClassifiedAsOperatingActivities": "Dividends received",
 }
 
-ESEF_TREE_EXTRACTOR_VERSION = "2.1.0"
+ESEF_TREE_EXTRACTOR_VERSION = "2.1.1"
 
 _ESEF_TITLES: dict[str, str] = {
     "pnl": "Consolidated Income Statement",
@@ -307,6 +307,45 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
     return roles_out
 
 
+_HOMOGLYPH_TO_LATIN = str.maketrans(
+    {
+        # Greek uppercase & lowercase Latin lookalikes
+        "\u0391": "A",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03a1": "P",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03a7": "X",
+        "\u03bf": "o",
+        # Cyrillic Latin lookalikes
+        "\u0410": "A",
+        "\u0412": "B",
+        "\u0415": "E",
+        "\u041a": "K",
+        "\u041c": "M",
+        "\u041d": "H",
+        "\u041e": "O",
+        "\u0420": "P",
+        "\u0421": "C",
+        "\u0422": "T",
+        "\u0425": "X",
+        "\u0430": "a",
+        "\u0435": "e",
+        "\u043e": "o",
+        "\u0440": "p",
+        "\u0441": "c",
+        "\u0445": "x",
+    }
+)
+
 _GLUED_FINANCE_WORDS = frozenset(
     {
         "after",
@@ -315,6 +354,7 @@ _GLUED_FINANCE_WORDS = frozenset(
         "and",
         "assets",
         "at",
+        "attributable",
         "before",
         "between",
         "by",
@@ -322,6 +362,8 @@ _GLUED_FINANCE_WORDS = frozenset(
         "cost",
         "costs",
         "effective",
+        "equity",
+        "expens",
         "expense",
         "expenses",
         "fair",
@@ -346,6 +388,8 @@ _GLUED_FINANCE_WORDS = frozenset(
         "or",
         "other",
         "over",
+        "owners",
+        "parent",
         "profit",
         "recognised",
         "recognized",
@@ -358,8 +402,10 @@ _GLUED_FINANCE_WORDS = frozenset(
         "using",
         "value",
         "with",
+        "without",
     }
 )
+_GLUED_TYPO_FIXES: dict[str, str] = {"expens": "expense"}
 
 
 def _split_glued_lowercase_token(token: str) -> str:
@@ -383,7 +429,7 @@ def _split_glued_lowercase_token(token: str) -> str:
         for j in range(i + 2, n + 1):
             w = low[i:j]
             if w in _GLUED_FINANCE_WORDS:
-                cand = [*cur, w]
+                cand = [*cur, _GLUED_TYPO_FIXES.get(w, w)]
                 prev = dp[j]
                 if prev is None or len(cand) < len(prev):
                     dp[j] = cand
@@ -396,7 +442,7 @@ def _split_glued_lowercase_token(token: str) -> str:
 
 
 def _esef_humanize_concept(concept: str) -> str:
-    raw = _humanize_concept(concept)
+    raw = _humanize_concept(concept.translate(_HOMOGLYPH_TO_LATIN))
     words = [_split_glued_lowercase_token(w) for w in raw.split()]
     text = " ".join(words).strip()
     if not text:
@@ -630,18 +676,31 @@ async def sync_esef_statement_trees_for_company(
     if not lei:
         return 0
 
-    cached_rows = store.conn.execute(
+    all_cached = store.conn.execute(
         """
         SELECT fxo_id, period_end, facts_sha256, fetched_at
         FROM esef_json_cache
         WHERE source_key = ?
-        ORDER BY period_end DESC
-        LIMIT ?
+        ORDER BY period_end DESC, fetched_at DESC
         """,
-        (company.source_key, max(1, int(max_filings))),
+        (company.source_key,),
     ).fetchall()
-    if not cached_rows:
+    if not all_cached:
         return 0
+    # Deduplicate by period_end so dual-package filers (e.g. PT-0 + PT-1) do not
+    # exhaust `max_filings` and leave older fiscal years on stale extractor versions.
+    cached_rows = []
+    seen_cache_periods: set[str] = set()
+    limit_periods = max(1, int(max_filings))
+    for r in all_cached:
+        pe = str(r["period_end"] or "").strip()[:10]
+        if pe and pe in seen_cache_periods:
+            continue
+        if pe:
+            seen_cache_periods.add(pe)
+        cached_rows.append(r)
+        if len(cached_rows) >= limit_periods:
+            break
 
     # Map each cached ESEF filing to its matching annual_report document_id (skip if tree already exists)
     pending: list[tuple[str, str, str, str, str]] = []

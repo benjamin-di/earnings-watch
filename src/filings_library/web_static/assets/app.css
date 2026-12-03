@@ -605,7 +605,7 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
   border-color: var(--accent);
   background: var(--surface);
 }
-.company-list { overflow-y: auto; flex: 1; padding: 8px; }
+.company-list { overflow-y: auto; overflow-x: hidden; flex: 1; padding: 8px; }
 .company-row {
   display: flex;
   align-items: center;
@@ -619,6 +619,7 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
   margin-bottom: 2px;
   transition: background-color 0.12s, border-color 0.12s;
 }
+.company-row > div:first-child { min-width: 0; flex: 1; }
 .company-row:hover { background: var(--hover); }
 .company-row.active {
   background: var(--accent-soft);
@@ -631,9 +632,8 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 185px;
 }
-.company-row-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.company-row-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex-shrink: 0; }
 
 .matrix-pane {
   min-width: 0;

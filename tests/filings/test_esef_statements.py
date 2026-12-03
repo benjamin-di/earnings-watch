@@ -588,3 +588,122 @@ def test_sync_esef_probes_sibling_package_for_english_labels(tmp_path: Path) -> 
     tree = json.loads(cas.get_bytes(str(meta["tree_sha256"])).decode("utf-8"))
     labels = {r["concept"]: r["label"] for r in tree["statements"]["pnl"]["rows"]}
     assert labels["ext:NetTradingIncome"] == "Net trading and FX result"
+
+
+def test_esef_homoglyph_and_glued_typo_humanization() -> None:
+    """Greek/Cyrillic homoglyphs and glued finance typos humanize cleanly to English."""
+    from filings_library.esef_statements import _esef_humanize_concept
+
+    # Greek capital Ο, Ε, Μ, Ι embedded in English QName
+    assert (
+        _esef_humanize_concept(
+            "ext:AcquisitionDisposal\u039ff\u0395quity\u039cethod\u0399nvestments"
+        )
+        == "Acquisition disposal of equity method investments"
+    )
+    assert (
+        _esef_humanize_concept("ext:InterestExpenscalculatedatamortisedcost")
+        == "Interest expense calculated at amortised cost"
+    )
+    assert (
+        _esef_humanize_concept("ext:EquityattributabletoownersoftheparentwithoutAT1")
+        == "Equity attributable to owners of the parent without AT1"
+    )
+
+
+def test_pdf_balance_sheet_stops_at_untitled_equity_changes_page() -> None:
+    """Landscape Statement of Changes in Equity without a title must not bleed into BS."""
+    from filings_library.pdf_statements import _is_equity_changes_page
+
+    equity_page = """<!-- page: 122 -->
+120
+Attributable to owners of the Company
+Share      Share      Treasury    Capital   Statutory   Retained    Non-controlling
+capital    premium    shares      reserve   reserve     earnings    interests     Total
+Balance at January 1, 2024    2,968,845  26,005,585  (3,156,529)  1,100,624  184,215  26,856,882  398,216  55,122,454
+Profit for the year                 —          —           —          —        —     9,352,608  116,347   9,468,955
+"""
+    normal_bs_page = """<!-- page: 121 -->
+Consolidated Statement of Financial Position
+At December 31, 2025
+Current Liabilities               31/12/2025    31/12/2024
+Trade payables                     1,200,000     1,100,000
+Total equity                      55,000,000    50,000,000
+"""
+    assert _is_equity_changes_page(equity_page) is True
+    assert _is_equity_changes_page(normal_bs_page) is False
+
+
+def test_stitcher_merges_cross_year_renamed_concepts_with_unique_label() -> None:
+    """Cross-year extension renames with identical unique English labels stitch into one row."""
+    t_2022 = {
+        "schema": 1,
+        "source_method": "esef_xbrl",
+        "document_id": "doc-2022",
+        "form_type": "ESEF",
+        "filing_date": "2023-03-15",
+        "period_end": "2022-12-31",
+        "statements": {
+            "pnl": {
+                "title": "Consolidated Income Statement",
+                "unit": "EUR",
+                "rows": [
+                    {
+                        "concept": "bank:NetInterestMargin",
+                        "label": "Net interest margin",
+                        "depth": 1,
+                        "is_abstract": False,
+                        "is_total": False,
+                        "parent_concept": "",
+                        "values": [
+                            {
+                                "start": "2022-01-01",
+                                "end": "2022-12-31",
+                                "duration": "12M",
+                                "val": 9_500_000_000.0,
+                                "unit": "EUR",
+                            }
+                        ],
+                    }
+                ],
+                "calculations": [],
+            }
+        },
+    }
+    t_2021 = {
+        "schema": 1,
+        "source_method": "esef_xbrl",
+        "document_id": "doc-2021",
+        "form_type": "ESEF",
+        "filing_date": "2022-03-15",
+        "period_end": "2021-12-31",
+        "statements": {
+            "pnl": {
+                "title": "Consolidated Income Statement",
+                "unit": "EUR",
+                "rows": [
+                    {
+                        "concept": "ext:MargineDiInteresse",
+                        "label": "Net interest margin",
+                        "depth": 1,
+                        "is_abstract": False,
+                        "is_total": False,
+                        "parent_concept": "ifrs-full:ProfitLossAbstract",
+                        "values": [
+                            {
+                                "start": "2021-01-01",
+                                "end": "2021-12-31",
+                                "duration": "12M",
+                                "val": 7_900_000_000.0,
+                                "unit": "EUR",
+                            }
+                        ],
+                    }
+                ],
+                "calculations": [],
+            }
+        },
+    }
+    stitched = stitch_as_reported_statement([t_2022, t_2021], statement="pnl", periodicity="annual")
+    assert len(stitched["rows"]) == 1
+    assert set(stitched["rows"][0]["values"].keys()) == {"FY2022", "FY2021"}
