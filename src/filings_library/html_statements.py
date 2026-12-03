@@ -557,7 +557,9 @@ def _merge_html_statement_periods(
         if not r.get("is_abstract") and r.get("concept")
     }
     existing_keys_by_concept: dict[str, set[tuple[str, str]]] = {
-        c: {(str(v.get("end") or ""), str(v.get("duration") or "")) for v in (r.get("values") or ())}
+        c: {
+            (str(v.get("end") or ""), str(v.get("duration") or "")) for v in (r.get("values") or ())
+        }
         for c, r in by_concept.items()
     }
     merged_any = False
@@ -573,8 +575,7 @@ def _merge_html_statement_periods(
             primary_rows.append(cloned)
             by_concept[concept] = cloned
             existing_keys_by_concept[concept] = {
-                (str(v.get("end") or ""), str(v.get("duration") or ""))
-                for v in cloned["values"]
+                (str(v.get("end") or ""), str(v.get("duration") or "")) for v in cloned["values"]
             }
             merged_any = True
             continue
@@ -586,7 +587,9 @@ def _merge_html_statement_periods(
                 seen.add(key)
                 merged_any = True
     if merged_any:
-        existing_calc_parents = {str(c.get("parent") or "") for c in (primary.get("calculations") or ())}
+        existing_calc_parents = {
+            str(c.get("parent") or "") for c in (primary.get("calculations") or ())
+        }
         for calc in secondary.get("calculations") or ():
             if str(calc.get("parent") or "") not in existing_calc_parents:
                 primary.setdefault("calculations", []).append(calc)
