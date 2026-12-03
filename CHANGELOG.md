@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.47.0] - 2026-12-04
+
+### Added
+- `filings_library/financials`, `service`, `esef_facts`, `databook_extract`: add read-time bank P&L tree fallback (`extract_bank_pnl_from_tree`) and expand ESEF/databook aliases for bank operating income, expenses, regulatory charges, AT1 coupons, LCR, and NSFR.
+- `filings_library/financials`: upgrade bank ratios to average opening/closing denominators (RoE, RoTBV, RoA, RoRWA, CoR), post-AT1 ordinary profit numerator, sign-normalized C/I, Operating Jaws (`pp`), LDR, RWA density, MDA headroom (`bps`), CoR (`bps`), separated Issuer-Reported (APM) rows, and Valuation card `P/E (LTM)`, `TBV/share`, and `Implied CoE (g=0%)`.
+- `earnings_watch/connections` & `filings_library/web_static`: demote Cash Flow tab for banks, promote Capital/Ratios subtab, relabel `% Rev` to `% OpInc`, add native `bps`/`pp` formatting, and add `GET /api/banks/comps` + Bank Comps workspace view with sortable peer table, medians, and P/TBV vs. RoTBV OLS scatter plot.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.6` (zero schema changes).
+
 ## [0.46.6] - 2026-12-03
 
 ### Fixed
