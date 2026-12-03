@@ -704,3 +704,16 @@ def test_render_as_reported_table_hierarchy_tieout_and_modes() -> None:
         assert.ok(yoyHtml.includes("fin-num-neg"));
         """
     )
+
+
+def test_render_as_reported_error_banner_html() -> None:
+    _run_node(
+        """
+        assert.equal(app.renderAsReportedErrorBannerHtml(null), "");
+        assert.equal(app.renderAsReportedErrorBannerHtml(""), "");
+        const html = app.renderAsReportedErrorBannerHtml("HTTP 404 <bad>");
+        assert.ok(html.includes('role="alert"'));
+        assert.ok(html.includes("HTTP 404 &lt;bad&gt;"));
+        assert.ok(html.includes('id="retry-as-reported-btn"'));
+        """
+    )

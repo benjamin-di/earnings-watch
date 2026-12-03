@@ -118,6 +118,7 @@ const state = {
   companyFinSubtab: "pnl", // "pnl" | "bs" | "cf" | "standardized"
   companyAsReported: null,
   companyAsReportedSourceKey: null,
+  companyAsReportedError: null,
   companyAsReportedLoading: false,
   companyAsReportedPeriodicity: "annual",
   companyAsReportedCfMode: "ytd",
@@ -702,6 +703,7 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   state.companyFinSubtab = "pnl";
   state.companyAsReported = null;
   state.companyAsReportedSourceKey = null;
+  state.companyAsReportedError = null;
   state.companyAsReportedMetricMode = "values";
   if (state.companyTab === "news") {
     loadCompanyNews(sourceKey);
@@ -992,10 +994,16 @@ export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) 
   `;
 }
 
+export function renderAsReportedErrorBannerHtml(errorMsg) {
+  if (!errorMsg) return "";
+  return `<div class="xbrl-inline-bar" role="alert"><div class="doc-sub" style="color:var(--warn, #d97706);">As-reported statements unavailable (${esc(errorMsg)}) — showing standardized summary</div><div class="toolbar-actions"><button type="button" class="btn btn-xs" id="retry-as-reported-btn">Retry</button></div></div>`;
+}
+
 function renderCompanyFinancialsPane() {
   const subtab = state.companyFinSubtab || "pnl";
   const ar =
     state.companyAsReportedSourceKey === state.selectedCompany ? state.companyAsReported : null;
+  const arErrorBanner = renderAsReportedErrorBannerHtml(state.companyAsReportedError);
   const availStmts = Array.isArray(ar?.available_statements) ? ar.available_statements : [];
   const hasAsReported = Boolean(ar?.has_as_reported || availStmts.length);
 
@@ -1079,7 +1087,7 @@ function renderCompanyFinancialsPane() {
     </div>
   `;
   if (!f || !f.has_facts) {
-    return `${subtabsHtml}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
+    return `${subtabsHtml}${arErrorBanner}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const periods = f.periods || [];
   const periodMeta = f.period_meta || {};
@@ -1099,6 +1107,7 @@ function renderCompanyFinancialsPane() {
     : "";
   return `
     ${subtabsHtml}
+    ${arErrorBanner}
     <div class="xbrl-inline-bar">
       <div class="doc-sub">${periodLabel} ${tmpl} financials · Click any figure to open its source filing</div>
       <div class="toolbar-actions">
@@ -1738,6 +1747,13 @@ function renderCompaniesView() {
       selectCompany(state.selectedCompany, { replaceUrl: true, keepFamily: true });
     }
   });
+  document.getElementById("retry-as-reported-btn")?.addEventListener("click", () => {
+    if (state.selectedCompany) {
+      state.companyAsReportedError = null;
+      state.companyFinSubtab = "pnl";
+      loadCompanyFinancialsForTab(state.selectedCompany);
+    }
+  });
 
   const switchCompanyTab = (tab) => {
     state.companyTab = normalizeCompanyTab(tab);
@@ -2333,6 +2349,7 @@ async function loadCompanyFinancialsForTab(sourceKey) {
   }
   const reqId = ++state.asReportedSeq;
   state.companyAsReportedLoading = true;
+  state.companyAsReportedError = null;
   renderCompaniesView();
   try {
     const periodicity = state.companyAsReportedPeriodicity || "annual";
@@ -2349,9 +2366,10 @@ async function loadCompanyFinancialsForTab(sourceKey) {
       await loadCompanyFactsForTab(sourceKey);
       return;
     }
-  } catch {
+  } catch (err) {
     if (reqId !== state.asReportedSeq) return;
     state.companyAsReported = null;
+    state.companyAsReportedError = err?.message || "Request failed";
     state.companyFinSubtab = "standardized";
     state.companyAsReportedLoading = false;
     await loadCompanyFactsForTab(sourceKey);
