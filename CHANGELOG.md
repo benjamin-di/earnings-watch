@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.40.0] - 2026-12-03
+
+### Added
+- `filings_library/financials` & `web_static`: extend bank capital metrics and valuation bridge with `foreseeable_distributions`, `tier1_capital`, `total_capital_ratio`, `leverage_ratio`, `cet1_mda_requirement`, `tangible_book_value_ex_distributions`, `cet1_mda_headroom_bps`, and deterministic CET1/Tier 1 ratio tie-out checks (`bank_cet1_ratio_tieout`, `bank_tier1_ratio_tieout`).
+- `filings_library/databook_extract`: include Capital, Regulatory, and Equity sheets alongside `Group`, add col-B label scanning, `Mon-YY` period headers, footnote-marker stripping, percentage-to-decimal ratio normalization, and mixed-scale self-calibration against `cet1_capital / rwa ≈ cet1_ratio`.
+- `filings_library/llm_financials` & `cli`: wire bounded, cached Tier 3 bank capital extraction (`extract_bank_capital_for_company`) and add `filings-library backfill-capital` CLI subcommand.
+- `earnings_watch/ir_harvest`: explicitly classify Pillar 3 regulatory capital disclosures and SREP / Pillar 2 (P2R) announcements.
+
+### Upgrade
+- Action required: none (run `filings-library backfill-capital` to populate bank capital rows across existing databooks/filings).
+- Rollback: compatible with 0.39.1 (zero schema changes).
+
 ## [0.39.1] - 2026-12-03
 
 ### Fixed
