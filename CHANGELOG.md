@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.1] - 2026-12-03
+
+### Fixed
+- `filings_library/financials`: deduplicate `YYYY-H1` against `YYYY-Q2` (merging H1-only point-in-time balance-sheet/capital observations onto `Q2` while preserving semi-annual-only reporters and `H1` `6M` flows for LTM) and prevent `bank_bs_bridge` `YYYY-Q4` entries from duplicating `FY{YYYY}` in `ratios_periods`.
+- `filings_library/financials`: propagate point-in-time capital & asset-quality metrics (`is_flow=False`: CET1 Capital, NPL/NPE ratio, NPL coverage, Stage 2, allowances) from `as_of_period` into `LTM` snapshots without copying flow `cost_of_risk`; add `cet1_ratio * rwa` fallback for `cet1_capital` in the ratios table.
+- `filings_library/databook_extract`: emit `duration="instant"` for point-in-time capital ratios, add punctuation-tolerant alias matching, and add standard bank asset-quality & RWA aliases (`npe ratio`, `npl ratio`, `npl coverage ratio`, `cost of risk`, `rwa (end of period)`).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.0` (zero schema changes).
+
 ## [0.46.0] - 2026-12-03
 
 ### Added
