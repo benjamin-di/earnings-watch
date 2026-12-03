@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.6] - 2026-12-03
+
+### Fixed
+- `filings_library/web_api`, `pdf_proof`, & `web_static`: support European dot-thousands and comma-decimal number formats (`10.183`, `1.234,56`) during iXBRL fact location, PDF bbox matching, and Source Proof highlighting, resolving historical Italian/European ESEF filings where extension QNames were renamed.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.5` (zero schema changes).
+
 ## [0.46.5] - 2026-12-03
 
 ### Fixed
