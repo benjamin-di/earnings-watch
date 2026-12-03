@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -376,3 +377,252 @@ def extract_html_ixbrl(data: bytes | str) -> ExtractedDocument:
         ocr_pages=[],
         warnings=[],
     )
+
+
+def _table_ixbrl_anchors(table: Tag) -> tuple[str, list[dict[str, object]]]:
+    """Mirror `_table_to_markdown` while recording exact post-merge `(row_idx, col_idx)` for `ix:nonFraction` tags."""
+    rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+    if not rows:
+        return "", []
+
+    grid: list[list[str]] = []
+    fact_grid: list[list[list[dict[str, object]]]] = []
+    span_origin: dict[tuple[int, int], int] = {}
+    occupied: dict[tuple[int, int], str] = {}
+
+    for tr in rows:
+        cells = tr.find_all(["th", "td"], recursive=False)
+        if not cells:
+            continue
+        grid_r = len(grid)
+        row_vals: list[str] = []
+        row_facts: list[list[dict[str, object]]] = []
+        c_idx = 0
+
+        def _fill_occupied() -> None:
+            nonlocal c_idx
+            while (grid_r, c_idx) in occupied:
+                row_vals.append(occupied[(grid_r, c_idx)])
+                row_facts.append([])
+                c_idx += 1
+
+        _fill_occupied()
+        for cell in cells:
+            _fill_occupied()
+            text = _clean_text(cell.get_text(" ", strip=True))
+            colspan = _parse_span(cell.get("colspan"))
+            rowspan = _parse_span(cell.get("rowspan"))
+            cell_facts: list[dict[str, object]] = []
+            for nf in cell.find_all(
+                lambda t: isinstance(t, Tag) and (t.name or "").lower().endswith("nonfraction")
+            ):
+                nf_name = str(nf.get("name") or "").strip()
+                if not nf_name:
+                    continue
+                raw_scale = str(nf.get("scale") or "").strip()
+                scale_int: int | None = None
+                if raw_scale and raw_scale.lstrip("-").isdigit():
+                    scale_int = int(raw_scale)
+                cell_facts.append(
+                    {
+                        "id": str(nf.get("id") or "").strip() or None,
+                        "name": nf_name,
+                        "context_ref": str(
+                            nf.get("contextref") or nf.get("contextRef") or ""
+                        ).strip()
+                        or None,
+                        "printed_text": _clean_text(nf.get_text(" ", strip=True)),
+                        "scale": scale_int,
+                        "sign": str(nf.get("sign") or "").strip() or None,
+                    }
+                )
+            if colspan > 1:
+                span_origin[(grid_r, c_idx)] = colspan
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    val = text if (dr == 0 and dc == 0) else ""
+                    if dr == 0:
+                        row_vals.append(val)
+                        row_facts.append(cell_facts if dc == 0 else [])
+                    else:
+                        occupied[(grid_r + dr, c_idx + dc)] = val
+            c_idx += colspan
+        _fill_occupied()
+        grid.append(row_vals)
+        fact_grid.append(row_facts)
+
+    if not grid:
+        return "", []
+    max_cols = max(len(r) for r in grid)
+    if max_cols == 0:
+        return "", []
+    for r_i, row in enumerate(grid):
+        if len(row) < max_cols:
+            pad = max_cols - len(row)
+            row.extend([""] * pad)
+            fact_grid[r_i].extend([[] for _ in range(pad)])
+
+    for r_i, row in enumerate(grid):
+        for c in range(max_cols - 2, -1, -1):
+            tok = row[c]
+            if tok in _PREFIX_TOKENS:
+                nxt = row[c + 1]
+                if nxt and _NUMERIC_LIKE_RE.match(nxt):
+                    row[c + 1] = f"{tok}{nxt}"
+                    row[c] = ""
+                    if fact_grid[r_i][c]:
+                        fact_grid[r_i][c + 1] = [*fact_grid[r_i][c], *fact_grid[r_i][c + 1]]
+                        fact_grid[r_i][c] = []
+        for c in range(1, max_cols):
+            tok = row[c]
+            if tok in _SUFFIX_TOKENS:
+                for prev_c in (c - 1, c - 2):
+                    if prev_c >= 0 and row[prev_c]:
+                        if _NUMERIC_LIKE_RE.match(row[prev_c]):
+                            row[prev_c] = f"{row[prev_c]}{tok}"
+                            row[c] = ""
+                            if fact_grid[r_i][c]:
+                                fact_grid[r_i][prev_c] = [
+                                    *fact_grid[r_i][prev_c],
+                                    *fact_grid[r_i][c],
+                                ]
+                                fact_grid[r_i][c] = []
+                        break
+
+    if len(grid) > 1:
+        for (r_idx, c_idx), span_len in sorted(span_origin.items()):
+            if r_idx >= len(grid) or c_idx >= max_cols:
+                continue
+            header_text = grid[r_idx][c_idx]
+            if not header_text:
+                continue
+            other_non_empty = any(grid[rr][c_idx] for rr in range(len(grid)) if rr != r_idx)
+            if not other_non_empty:
+                for target_c in range(c_idx + 1, min(max_cols, c_idx + span_len)):
+                    if not grid[r_idx][target_c] and any(
+                        grid[rr][target_c] for rr in range(len(grid)) if rr != r_idx
+                    ):
+                        grid[r_idx][target_c] = header_text
+                        grid[r_idx][c_idx] = ""
+                        break
+
+    keep_cols = [c for c in range(max_cols) if any(row[c] for row in grid)]
+    if not keep_cols:
+        return "", []
+
+    compact_rows: list[tuple[list[str], list[list[dict[str, object]]]]] = []
+    for r_i, row in enumerate(grid):
+        c_row = [row[c].replace("|", "\\|") for c in keep_cols]
+        c_facts = [fact_grid[r_i][c] for c in keep_cols]
+        if any(cell for cell in c_row):
+            compact_rows.append((c_row, c_facts))
+    if not compact_rows:
+        return "", []
+
+    anchors: list[dict[str, object]] = []
+    # Header is compact_rows[0]; body rows start at index 1 -> tbody row_idx = idx - 1
+    for body_idx, (_c_row, c_facts) in enumerate(compact_rows[1:]):
+        for col_idx, cell_facts in enumerate(c_facts):
+            for f in cell_facts:
+                anchors.append(
+                    {
+                        **f,
+                        "row_idx": body_idx,
+                        "col_idx": col_idx,
+                    }
+                )
+    return "table", anchors
+
+
+def extract_ixbrl_fact_anchors(data: bytes | str) -> dict[str, Any]:
+    """Build a deterministic per-document iXBRL anchor index (`by_id` and `by_concept`)."""
+    html_text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    soup = BeautifulSoup(html_text, "lxml")
+    _strip_hidden_and_ix_headers(soup)
+    body = soup.body if soup.body is not None else soup
+
+    by_id: dict[str, dict[str, object]] = {}
+    by_concept: dict[str, list[dict[str, object]]] = {}
+
+    seen_locators: set[str] = set()
+    cur_locator = ""
+    table_count_in_sec = 0
+    text_occ_in_sec: dict[str, int] = {}
+
+    def _ensure_locator() -> str:
+        nonlocal cur_locator
+        if not cur_locator:
+            cur_locator = _locator_for_heading("document", seen_locators)
+        return cur_locator
+
+    def _record(anchor: dict[str, object]) -> None:
+        fid = anchor.get("id")
+        if isinstance(fid, str) and fid and fid not in by_id:
+            by_id[fid] = anchor
+        name = anchor.get("name")
+        if isinstance(name, str) and name:
+            by_concept.setdefault(name, []).append(anchor)
+
+    def _walk(node: Tag | NavigableString) -> None:
+        nonlocal cur_locator, table_count_in_sec, text_occ_in_sec
+        if isinstance(node, NavigableString):
+            return
+        name = (node.name or "").lower()
+        if name == "table":
+            item_heading = _extract_item_heading_from_table(node)
+            if item_heading is not None:
+                cur_locator = _locator_for_heading(item_heading, seen_locators)
+                table_count_in_sec = 0
+                text_occ_in_sec = {}
+                return
+            kind, tbl_anchors = _table_ixbrl_anchors(node)
+            if kind:
+                loc = _ensure_locator()
+                t_idx = table_count_in_sec
+                table_count_in_sec += 1
+                for a in tbl_anchors:
+                    _record({**a, "section_locator": loc, "table_idx": t_idx})
+            return
+        if _is_heading_tag(node):
+            text = _clean_text(node.get_text(" ", strip=True))
+            if text:
+                cur_locator = _locator_for_heading(text, seen_locators)
+                table_count_in_sec = 0
+                text_occ_in_sec = {}
+            return
+        if name.endswith("nonfraction"):
+            nf_name = str(node.get("name") or "").strip()
+            if nf_name:
+                loc = _ensure_locator()
+                printed = _clean_text(node.get_text(" ", strip=True))
+                occ = text_occ_in_sec.get(printed, 0)
+                text_occ_in_sec[printed] = occ + 1
+                raw_scale = str(node.get("scale") or "").strip()
+                scale_int = (
+                    int(raw_scale) if raw_scale and raw_scale.lstrip("-").isdigit() else None
+                )
+                _record(
+                    {
+                        "id": str(node.get("id") or "").strip() or None,
+                        "name": nf_name,
+                        "context_ref": str(
+                            node.get("contextref") or node.get("contextRef") or ""
+                        ).strip()
+                        or None,
+                        "printed_text": printed,
+                        "scale": scale_int,
+                        "sign": str(node.get("sign") or "").strip() or None,
+                        "section_locator": loc,
+                        "table_idx": None,
+                        "row_idx": None,
+                        "col_idx": None,
+                        "occurrence_idx": occ,
+                    }
+                )
+            return
+        for child in node.children:
+            if isinstance(child, Tag):
+                _walk(child)
+
+    _walk(body)
+    return {"by_id": by_id, "by_concept": by_concept}

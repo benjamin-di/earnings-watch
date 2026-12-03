@@ -30,7 +30,7 @@ def extract_xlsx(
     data: bytes,
     *,
     max_rows_per_sheet: int = 500,
-    max_cols_per_sheet: int = 50,
+    max_cols_per_sheet: int = 80,
 ) -> ExtractedDocument:
     """Extract an XLSX workbook into a sheet index plus per-sheet Markdown tables."""
     wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)

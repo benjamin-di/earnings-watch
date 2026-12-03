@@ -542,6 +542,7 @@ def extract_statement_facts_from_instance_xml(
             if raw_dec and raw_dec.lstrip("-").isdigit():
                 decimals = int(raw_dec)
 
+            fact_id = str(elem.attrib.get("id") or "").strip() or None
             facts_by_concept[matched_concept].append(
                 {
                     "start": ctx["start"],
@@ -550,6 +551,8 @@ def extract_statement_facts_from_instance_xml(
                     "val": val,
                     "unit": unit_name,
                     "decimals": decimals,
+                    "fact_id": fact_id,
+                    "context_ref": ctx_ref,
                     "_is_nondim": bool(ctx.get("is_nondim", True)),
                 }
             )

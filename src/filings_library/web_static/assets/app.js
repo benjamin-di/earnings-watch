@@ -161,6 +161,7 @@ const state = {
   proofActiveOperandIdx: -1,
   proofDocDetail: null,
   proofSectionData: null,
+  proofAnchor: null,
   proofLoading: false,
   proofError: null,
   proofViewMode: "extracted", // "extracted" | "pdf"
@@ -741,11 +742,28 @@ export function renderMarkdown(md, query = "", sectionTitle = "", opts = {}) {
         rows.push(splitMarkdownRow(lines[i]));
         i += 1;
       }
-      const tid = `fin-table-${tableIdx++}`;
+      const curTableIdx = tableIdx++;
+      const tid = `fin-table-${curTableIdx}`;
       let bestRow = -1;
       let bestCol = -1;
       let bestSpan = null;
-      if (!tableHitMatched && targetTokens.length) {
+      if (
+        highlightTarget &&
+        Number.isInteger(highlightTarget.tableIdx) &&
+        Number.isInteger(highlightTarget.rowIdx) &&
+        Number.isInteger(highlightTarget.colIdx) &&
+        highlightTarget.tableIdx === curTableIdx &&
+        highlightTarget.rowIdx >= 0 &&
+        highlightTarget.rowIdx < rows.length &&
+        highlightTarget.colIdx >= 0 &&
+        highlightTarget.colIdx < headers.length
+      ) {
+        bestRow = highlightTarget.rowIdx;
+        bestCol = highlightTarget.colIdx;
+        const exactCell = String(rows[bestRow][bestCol] ?? "");
+        bestSpan = { start: 0, end: exactCell.length, match: exactCell };
+        tableHitMatched = true;
+      } else if (!tableHitMatched && targetTokens.length) {
         let bestScore = -1;
         for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
           const row = rows[rIdx];
@@ -2067,7 +2085,7 @@ export function renderAsReportedTableHtml(
             Boolean(state.proofOpen && state.proofTarget?.cellId === cellId);
           const activeCls = isActiveProof ? " proof-cell-active" : "";
           const proofAttrs = cell.document_id
-            ? ` data-proof-cell="${esc(cellId)}" data-proof-row="${esc(rKey)}" data-proof-period="${esc(p)}" data-proof-label="${esc(r.label || "")}" data-proof-val="${cell.val ?? ""}" data-proof-displayed="${esc(txt)}" data-proof-printed="${esc(cell.printed_value || "")}" data-proof-scale="${cell.source_scale ?? ""}" data-proof-unit="${esc(cell.unit || data?.unit || "")}" data-proof-form="${esc(cell.form_type || periodMeta[p]?.form_type || "")}" data-proof-filed="${esc(cell.filing_date || "")}" data-proof-fpe="${esc(cell.filing_period_end || "")}" data-proof-end="${esc(cell.end || "")}" data-proof-derived="${cell.derived ? "1" : ""}" data-proof-concept="${esc(r.concept || "")}"`
+            ? ` data-proof-cell="${esc(cellId)}" data-proof-row="${esc(rKey)}" data-proof-period="${esc(p)}" data-proof-label="${esc(r.label || "")}" data-proof-val="${cell.val ?? ""}" data-proof-displayed="${esc(txt)}" data-proof-printed="${esc(cell.printed_value || "")}" data-proof-scale="${cell.source_scale ?? ""}" data-proof-unit="${esc(cell.unit || data?.unit || "")}" data-proof-form="${esc(cell.form_type || periodMeta[p]?.form_type || "")}" data-proof-filed="${esc(cell.filing_date || "")}" data-proof-fpe="${esc(cell.filing_period_end || "")}" data-proof-end="${esc(cell.end || "")}" data-proof-derived="${cell.derived ? "1" : ""}" data-proof-concept="${esc(r.concept || "")}" data-proof-fact-id="${esc(cell.fact_id || "")}"`
             : "";
           return cell.document_id
             ? `<td class="${numCls}"><button type="button" class="xbrl-link${activeCls}" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${locAttr}${proofAttrs}>${esc(txt)}</button>${tieMark}${inlineYoyHtml}</td>`
@@ -2411,6 +2429,7 @@ export function renderSourceProofDockHtml({
   activeOperandIdx = -1,
   docDetail = null,
   sectionData = null,
+  anchor = null,
 } = {}) {
   if (!open || !target) return "";
   const doc = docDetail?.document || null;
@@ -2424,7 +2443,9 @@ export function renderSourceProofDockHtml({
 
   const effDocId = activeOp?.document_id || target.documentId || "";
   const effLocator = activeOp ? activeOp.locator || "" : target.locator || "";
-  const effPrinted = activeOp ? activeOp.printed_value || "" : target.printedValue || "";
+  const effPrinted = activeOp
+    ? activeOp.printed_value || ""
+    : anchor?.printed_text || target.printedValue || "";
   const effScale = activeOp
     ? activeOp.source_scale ?? target.sourceScale
     : target.sourceScale ?? null;
@@ -2513,6 +2534,9 @@ export function renderSourceProofDockHtml({
           printedValue: effPrinted,
           val: typeof effVal === "number" ? effVal : null,
           sourceScale: typeof effScale === "number" ? effScale : null,
+          tableIdx: Number.isInteger(anchor?.table_idx) ? anchor.table_idx : null,
+          rowIdx: Number.isInteger(anchor?.row_idx) ? anchor.row_idx : null,
+          colIdx: Number.isInteger(anchor?.col_idx) ? anchor.col_idx : null,
         },
       }
     );
@@ -2530,6 +2554,7 @@ export function renderSourceProofDockHtml({
           ${recLine ? `<span class="proof-rec-pill">${esc(recLine)}</span>` : ""}
           ${provParts.length ? `<span class="proof-prov-chip">${esc(provParts.join(" · "))}</span>` : ""}
           ${isComp ? `<span class="badge badge-amber">Comparative column in later filing</span>` : ""}
+          ${anchor && Number(anchor.match_count) > 1 ? `<span class="badge badge-muted">1 of ${Number(anchor.match_count)}</span>` : ""}
           ${target.derived ? `<span class="badge badge-muted">Derived</span>` : ""}
         </div>
         <div class="toolbar-actions">
@@ -2563,6 +2588,7 @@ function closeSourceProof({ replaceUrl = true } = {}) {
   state.proofActiveOperandIdx = -1;
   state.proofDocDetail = null;
   state.proofSectionData = null;
+  state.proofAnchor = null;
   state.proofLoading = false;
   state.proofError = null;
   updateUrl(replaceUrl);
@@ -2575,6 +2601,7 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
   state.proofOpen = true;
   state.proofTarget = target;
   state.proofActiveOperandIdx = operandIdx;
+  state.proofAnchor = null;
   state.proofLoading = true;
   state.proofError = null;
   state.proofViewMode = "extracted";
@@ -2587,12 +2614,30 @@ async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = 
       : null;
   const docId = activeOp?.document_id || target.documentId;
   const locator = activeOp ? activeOp.locator || "" : target.locator || "";
+  const printedVal = activeOp ? activeOp.printed_value || "" : target.printedValue || "";
+  const val = activeOp ? activeOp.val : target.val;
+  const scale = activeOp ? activeOp.source_scale ?? target.sourceScale : target.sourceScale;
+  const factId = activeOp ? activeOp.fact_id || "" : target.factId || "";
 
   try {
-    const detail = await apiGetCached(`/api/documents/${encodeURIComponent(docId)}`);
+    const locQs = new URLSearchParams();
+    if (locator) locQs.set("locator", locator);
+    if (factId) locQs.set("fact_id", factId);
+    if (target.concept) locQs.set("concept", target.concept);
+    if (target.label) locQs.set("label", target.label);
+    if (printedVal) locQs.set("printed_value", printedVal);
+    if (typeof val === "number" && Number.isFinite(val)) locQs.set("val", String(val));
+    if (typeof scale === "number" && scale > 0) locQs.set("source_scale", String(scale));
+
+    const [detail, anchor] = await Promise.all([
+      apiGetCached(`/api/documents/${encodeURIComponent(docId)}`),
+      apiGetCached(`/api/documents/${encodeURIComponent(docId)}/locate-fact?${locQs}`).catch(() => null),
+    ]);
     if (reqId !== state.proofSeq) return;
     state.proofDocDetail = detail;
-    const chosenLoc = locator || chooseInitialSection(detail.outline || [], "");
+    state.proofAnchor = anchor;
+    const chosenLoc =
+      anchor?.locator || locator || chooseInitialSection(detail.outline || [], "");
     const secQs = new URLSearchParams();
     if (chosenLoc) secQs.set("locator", chosenLoc);
     const secData = await apiGetCached(`/api/documents/${encodeURIComponent(docId)}/section?${secQs}`);
@@ -2634,6 +2679,7 @@ function extractProofTargetFromButton(btn) {
     periodEnd: btn.dataset.proofEnd || "",
     derived: btn.dataset.proofDerived === "1",
     concept: btn.dataset.proofConcept || "",
+    factId: btn.dataset.proofFactId || "",
     components: findProofCellComponents(rowKey, period),
   };
 }
@@ -3210,6 +3256,7 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
         activeOperandIdx: state.proofActiveOperandIdx,
         docDetail: state.proofDocDetail,
         sectionData: state.proofSectionData,
+        anchor: state.proofAnchor,
       })
     : "";
 

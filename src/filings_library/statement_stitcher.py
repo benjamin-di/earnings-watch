@@ -620,6 +620,9 @@ def stitch_as_reported_statement(
                 end = str(v.get("end") or "").strip()[:10]
                 loc = str(v.get("locator") or "").strip() or None
                 printed_val = str(v.get("printed_value") or "").strip() or None
+                fact_id = str(v.get("fact_id") or "").strip() or None
+                context_ref = str(v.get("context_ref") or "").strip() or None
+                is_comp = bool(filing_period_end and end and filing_period_end > end)
                 rank = (fam_prio, filing_date, end)
 
                 if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
@@ -681,6 +684,8 @@ def stitch_as_reported_statement(
                         "unit": unit,
                         "document_id": doc_id or None,
                         "locator": loc,
+                        "fact_id": fact_id,
+                        "context_ref": context_ref,
                         "printed_value": printed_val,
                         "source_scale": stmt_scale_int,
                         "form_type": form_type or None,
@@ -692,6 +697,24 @@ def stitch_as_reported_statement(
                         "pct_of_rev": None,
                         "yoy_pct": None,
                         "tie_out": None,
+                        "sources": (
+                            [
+                                {
+                                    "document_id": doc_id,
+                                    "locator": loc,
+                                    "fact_id": fact_id,
+                                    "printed_value": printed_val,
+                                    "source_scale": stmt_scale_int,
+                                    "form_type": form_type or None,
+                                    "filing_date": filing_date or None,
+                                    "end": end,
+                                    "operator": "+",
+                                    "is_comparative": is_comp,
+                                }
+                            ]
+                            if doc_id
+                            else []
+                        ),
                     }
                     if end > str(cand["meta"].get("period_end") or ""):
                         cand["meta"]["period_end"] = end
@@ -762,6 +785,47 @@ def stitch_as_reported_statement(
                 }
                 if components:
                     emitted["components"] = components
+                    emitted["sources"] = [
+                        {
+                            "document_id": c["document_id"],
+                            "locator": c.get("locator"),
+                            "fact_id": c.get("fact_id"),
+                            "printed_value": c.get("printed_value"),
+                            "source_scale": c.get("source_scale"),
+                            "form_type": c.get("form_type"),
+                            "filing_date": c.get("filing_date"),
+                            "end": c.get("end"),
+                            "operator": c.get("operator", "+"),
+                            "is_comparative": bool(
+                                c.get("filing_period_end")
+                                and c.get("end")
+                                and str(c["filing_period_end"]) > str(c["end"])
+                            ),
+                        }
+                        for c in components
+                        if c.get("document_id")
+                    ]
+                elif cell.get("document_id"):
+                    emitted["sources"] = [
+                        {
+                            "document_id": cell["document_id"],
+                            "locator": cell.get("locator"),
+                            "fact_id": cell.get("fact_id"),
+                            "printed_value": cell.get("printed_value"),
+                            "source_scale": cell.get("source_scale"),
+                            "form_type": cell.get("form_type"),
+                            "filing_date": cell.get("filing_date"),
+                            "end": cell.get("end"),
+                            "operator": "+",
+                            "is_comparative": bool(
+                                cell.get("filing_period_end")
+                                and cell.get("end")
+                                and str(cell["filing_period_end"]) > str(cell["end"])
+                            ),
+                        }
+                    ]
+                else:
+                    emitted["sources"] = []
                 rows_out[r_i]["values"][pkey] = emitted
                 prev_pm = period_meta_map.get(pkey)
                 if prev_pm is None or str(cell.get("filing_date") or "") > str(

@@ -473,6 +473,298 @@ def build_web_routes(
             )
         return _json(result)
 
+    _ixbrl_anchor_cache: dict[str, dict[str, Any]] = {}
+
+    def _parse_md_tables(md: str) -> list[tuple[list[str], list[list[str]]]]:
+        lines = (md or "").replace("\r\n", "\n").split("\n")
+        tables: list[tuple[list[str], list[list[str]]]] = []
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            if (
+                "|" in line
+                and idx + 1 < len(lines)
+                and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[idx + 1])
+            ):
+                headers = [c.strip() for c in line.strip().strip("|").split("|")]
+                idx += 2
+                rows: list[list[str]] = []
+                while idx < len(lines) and "|" in lines[idx] and lines[idx].strip():
+                    rows.append([c.strip() for c in lines[idx].strip().strip("|").split("|")])
+                    idx += 1
+                tables.append((headers, rows))
+                continue
+            idx += 1
+        return tables
+
+    def _parse_cell_float(raw: str) -> float | None:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        neg = "(" in s and ")" in s
+        cleaned = re.sub(r"[^0-9.\-]", "", s)
+        if not cleaned or cleaned in {"-", ".", "-."}:
+            return None
+        try:
+            v = float(cleaned)
+        except ValueError:
+            return None
+        return -abs(v) if neg else v
+
+    def _map_section_table_to_chunk(
+        expanded: list[VirtualSection], section_locator: str, table_idx: int
+    ) -> tuple[str, int] | None:
+        chunks = [
+            s
+            for s in expanded
+            if s.parent_locator == section_locator or s.locator == section_locator
+        ]
+        if not chunks:
+            return None
+        seen = 0
+        for ch in chunks:
+            cnt = len(_parse_md_tables(ch.markdown))
+            if seen <= table_idx < seen + cnt:
+                return ch.locator, table_idx - seen
+            seen += cnt
+        return chunks[0].locator, 0
+
+    def _anchor_priority(a: dict[str, Any]) -> tuple[int, int]:
+        sec_loc = str(a.get("section_locator") or "").lower()
+        in_table = 1 if a.get("table_idx") is not None else 0
+        is_primary = (
+            2
+            if sec_loc.startswith("item:8") or "statement" in sec_loc or "financial" in sec_loc
+            else (1 if not sec_loc.startswith(("item:1", "item:7")) else 0)
+        )
+        return (is_primary, in_table)
+
+    async def _api_document_locate_fact(request: Request) -> Response:
+        subject, _, err = _require_subject_api(request)
+        if err is not None or subject is None:
+            return err or _json({"error": "unauthorized"}, 401)
+        document_id = request.path_params["document_id"]
+        locator_hint = (request.query_params.get("locator") or "").strip()
+        fact_id = (request.query_params.get("fact_id") or "").strip()
+        concept = (request.query_params.get("concept") or "").strip()
+        label = (request.query_params.get("label") or "").strip()
+        printed_value = (request.query_params.get("printed_value") or "").strip()
+        raw_val = (request.query_params.get("val") or "").strip()
+        raw_scale = (request.query_params.get("source_scale") or "").strip()
+        target_val: float | None = None
+        if raw_val:
+            try:
+                target_val = float(raw_val)
+            except ValueError:
+                target_val = None
+        target_scale: float | None = None
+        if raw_scale:
+            try:
+                sc = float(raw_scale)
+                if sc > 0:
+                    target_scale = sc
+            except ValueError:
+                target_scale = None
+
+        try:
+            allowed = await service._allowed_keys(subject)
+
+            def _resolve() -> dict[str, Any] | None:
+                doc = service.store.get_document(document_id)
+                if doc is None or doc.source_key not in allowed:
+                    return None
+                expanded = expand_sections_for_reader(service.store.get_sections(document_id))
+                mime = (doc.source_mime or "").lower()
+
+                # 1. PDF fast path
+                if "pdf" in mime:
+                    clean_loc = locator_hint if locator_hint.startswith("page:") else ""
+                    return {
+                        "document_id": document_id,
+                        "locator": clean_loc,
+                        "table_idx": None,
+                        "row_idx": None,
+                        "col_idx": None,
+                        "printed_text": printed_value or None,
+                        "match_count": 1 if clean_loc else 0,
+                        "confidence": "exact"
+                        if (clean_loc and printed_value)
+                        else ("page-only" if clean_loc else "none"),
+                    }
+
+                # 2. iXBRL HTML / XHTML anchor index (SEC & ESEF)
+                if (
+                    ("html" in mime or "xhtml" in mime)
+                    and doc.source_sha256
+                    and service.cas.has(doc.source_sha256)
+                    and (fact_id or concept)
+                ):
+                    from filings_library.extractor.html_ixbrl import extract_ixbrl_fact_anchors
+
+                    cached = _ixbrl_anchor_cache.get(doc.source_sha256)
+                    if cached is None:
+                        raw_bytes = service.cas.get_bytes(doc.source_sha256)
+                        cached = extract_ixbrl_fact_anchors(raw_bytes)
+                        if len(_ixbrl_anchor_cache) >= 24:
+                            _ixbrl_anchor_cache.pop(next(iter(_ixbrl_anchor_cache)))
+                        _ixbrl_anchor_cache[doc.source_sha256] = cached
+
+                    by_id: dict[str, Any] = cached.get("by_id") or {}
+                    by_concept: dict[str, list[dict[str, Any]]] = cached.get("by_concept") or {}
+                    chosen: dict[str, Any] | None = None
+                    match_count = 0
+
+                    if fact_id and fact_id in by_id:
+                        chosen = by_id[fact_id]
+                        match_count = len(by_concept.get(str(chosen.get("name") or ""), [chosen]))
+                    elif concept:
+                        cands = by_concept.get(concept) or []
+                        if not cands and ":" in concept:
+                            local = concept.split(":", 1)[-1]
+                            for k, v in by_concept.items():
+                                if k.split(":", 1)[-1] == local:
+                                    cands = v
+                                    break
+                        if cands:
+                            # Filter by numeric match when target_val is known
+                            filtered = cands
+                            if target_val is not None:
+                                num_hits = []
+                                for a in cands:
+                                    pv = _parse_cell_float(str(a.get("printed_text") or ""))
+                                    if pv is None:
+                                        continue
+                                    sc = a.get("scale")
+                                    mult = 10.0 ** int(sc) if isinstance(sc, int) else 1.0
+                                    if abs(abs(pv * mult) - abs(target_val)) <= max(
+                                        1.0, abs(target_val) * 1e-3
+                                    ):
+                                        num_hits.append(a)
+                                if num_hits:
+                                    filtered = num_hits
+                            match_count = len(filtered)
+                            chosen = max(filtered, key=_anchor_priority)
+
+                    if chosen is not None:
+                        sec_loc = str(chosen.get("section_locator") or "")
+                        t_idx = chosen.get("table_idx")
+                        if isinstance(t_idx, int):
+                            mapped = _map_section_table_to_chunk(expanded, sec_loc, t_idx)
+                            chunk_loc = mapped[0] if mapped else sec_loc
+                            chunk_t_idx = mapped[1] if mapped else t_idx
+                            return {
+                                "document_id": document_id,
+                                "locator": chunk_loc,
+                                "table_idx": chunk_t_idx,
+                                "row_idx": chosen.get("row_idx"),
+                                "col_idx": chosen.get("col_idx"),
+                                "printed_text": chosen.get("printed_text"),
+                                "match_count": match_count,
+                                "confidence": "exact",
+                            }
+                        return {
+                            "document_id": document_id,
+                            "locator": sec_loc,
+                            "table_idx": None,
+                            "row_idx": None,
+                            "col_idx": None,
+                            "printed_text": chosen.get("printed_text"),
+                            "match_count": match_count,
+                            "confidence": "exact",
+                        }
+
+                # 3. Markdown pipe-table numeric-tolerance match (Databooks & non-iXBRL HTML)
+                cand_chunks = [
+                    s
+                    for s in expanded
+                    if not locator_hint
+                    or locator_hint.startswith("esef:")
+                    or s.locator == locator_hint
+                    or s.parent_locator == locator_hint
+                ]
+                if not cand_chunks:
+                    cand_chunks = expanded
+                label_words = [
+                    w for w in re.sub(r"[^a-z0-9]+", " ", label.lower()).split() if len(w) >= 2
+                ]
+                expected_nums: list[float] = []
+                if printed_value:
+                    pv_f = _parse_cell_float(printed_value)
+                    if pv_f is not None:
+                        expected_nums.append(pv_f)
+                if target_val is not None:
+                    scales = [target_scale] if target_scale else []
+                    for sc in (1.0, 1e3, 1e6, 1e9):
+                        if sc not in scales:
+                            scales.append(sc)
+                    for sc in scales:
+                        expected_nums.append(target_val / sc)
+
+                best: tuple[float, dict[str, Any]] | None = None
+                if expected_nums:
+                    for ch in cand_chunks:
+                        tables = _parse_md_tables(ch.markdown)
+                        for t_idx, (_headers, rows) in enumerate(tables):
+                            for r_idx, row in enumerate(rows):
+                                if not row:
+                                    continue
+                                r_label = row[0].lower()
+                                l_score = (
+                                    sum(1 for w in label_words if w in r_label) / len(label_words)
+                                    if label_words
+                                    else 0.0
+                                )
+                                for c_idx in range(1, len(row)):
+                                    cell_raw = row[c_idx]
+                                    c_val = _parse_cell_float(cell_raw)
+                                    if c_val is None:
+                                        continue
+                                    for exp in expected_nums:
+                                        tol = max(1e-3, abs(exp) * 5e-4)
+                                        if abs(abs(c_val) - abs(exp)) <= tol:
+                                            exact_sign = 1.0 if (c_val * exp >= 0) else 0.0
+                                            score = l_score * 4.0 + exact_sign + 1.0
+                                            if best is None or score > best[0]:
+                                                best = (
+                                                    score,
+                                                    {
+                                                        "document_id": document_id,
+                                                        "locator": ch.locator,
+                                                        "table_idx": t_idx,
+                                                        "row_idx": r_idx,
+                                                        "col_idx": c_idx,
+                                                        "printed_text": cell_raw,
+                                                        "match_count": 1,
+                                                        "confidence": "exact",
+                                                    },
+                                                )
+                                            break
+                if best is not None:
+                    return best[1]
+
+                fallback_loc = (
+                    locator_hint
+                    if (locator_hint and not locator_hint.startswith("esef:"))
+                    else (expanded[0].locator if expanded else "")
+                )
+                return {
+                    "document_id": document_id,
+                    "locator": fallback_loc,
+                    "table_idx": None,
+                    "row_idx": None,
+                    "col_idx": None,
+                    "printed_text": printed_value or None,
+                    "match_count": 0,
+                    "confidence": "page-only" if fallback_loc else "none",
+                }
+
+            result = await service._run_db(_resolve)
+        except HubUnavailableError as exc:
+            return _json({"error": "hub_unavailable", "detail": str(exc)}, 503)
+        if result is None:
+            return _json({"error": "not_found"}, 404)
+        return _json(result)
+
     async def _api_document_section(request: Request) -> Response:
         subject, _, err = _require_subject_api(request)
         if err is not None or subject is None:
@@ -655,6 +947,7 @@ def build_web_routes(
                 source_key,
                 periodicity=periodicity,
                 max_periods=max_periods,
+                public_base_url=public_base_url,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
@@ -733,6 +1026,7 @@ def build_web_routes(
                 periodicity=periodicity,
                 cf_mode=cf_mode,
                 max_periods=max_periods,
+                public_base_url=public_base_url,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
@@ -924,6 +1218,11 @@ def build_web_routes(
         ),
         Route("/api/documents", _guard(_api_documents), methods=["GET"]),
         Route("/api/documents/{document_id}", _guard(_api_document_detail), methods=["GET"]),
+        Route(
+            "/api/documents/{document_id}/locate-fact",
+            _guard(_api_document_locate_fact),
+            methods=["GET"],
+        ),
         Route(
             "/api/documents/{document_id}/section",
             _guard(_api_document_section),

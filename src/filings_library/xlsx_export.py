@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -14,6 +15,20 @@ _HEADER_FONT = Font(color="FFFFFF", bold=True)
 _SECTION_FILL = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
 _SECTION_FONT = Font(bold=True)
 _WARN_FILL = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+_LINK_FONT = Font(color="1F5FBF", underline="single")
+_LINK_BOLD_FONT = Font(color="1F5FBF", bold=True, underline="single")
+
+
+def _cell_viewer_url(
+    public_base_url: str | None, document_id: str | None, locator: str | None = None
+) -> str | None:
+    if not public_base_url or not document_id:
+        return None
+    base = public_base_url.rstrip("/")
+    loc = (locator or "").strip()
+    qs = f"?{urlencode({'loc': loc})}" if loc and not loc.startswith("esef:") else ""
+    return f"{base}/d/{quote(document_id, safe='')}{qs}"
+
 
 _SECTION_TITLES: dict[str, str] = {
     "pnl": "Income Statement (P&L)",
@@ -28,6 +43,8 @@ def build_financials_xlsx(
     company_name: str,
     ticker: str,
     statements_payload: Mapping[str, Any],
+    *,
+    public_base_url: str | None = None,
 ) -> bytes:
     """Render a 3-tab Excel workbook (`Statements`, `Checks`, `Lineage`) from a statements payload."""
     wb = openpyxl.Workbook()
@@ -100,10 +117,21 @@ def build_financials_xlsx(
                     )
             ws_stmt.append(out_row)
             r_idx = ws_stmt.max_row
-            for c_i in range(3, len(header_row) + 1):
+            for p_idx, p in enumerate(periods):
+                c_i = 3 + p_idx
                 c = ws_stmt.cell(row=r_idx, column=c_i)
                 if isinstance(c.value, (int, float)):
                     c.number_format = "#,##0.00" if abs(c.value) < 1000 else "#,##0"
+                cell_data = vals.get(p)
+                if cell_data is not None:
+                    url = _cell_viewer_url(
+                        public_base_url,
+                        str(cell_data.get("document_id") or "") or None,
+                        str(cell_data.get("locator") or "") or None,
+                    )
+                    if url:
+                        c.hyperlink = url
+                        c.font = _LINK_FONT
 
     ws_stmt.column_dimensions["A"].width = 36
     ws_stmt.column_dimensions["B"].width = 14
@@ -219,6 +247,8 @@ def build_as_reported_xlsx(
     company_name: str,
     ticker: str,
     by_statement: Mapping[str, Mapping[str, Any]],
+    *,
+    public_base_url: str | None = None,
 ) -> bytes:
     """Render a multi-tab Excel workbook (`Income Statement`, `Balance Sheet`, `Cash Flow`, `Tie-Out Checks`)."""
     wb = openpyxl.Workbook()
@@ -285,8 +315,19 @@ def build_as_reported_xlsx(
                     sc = ws.cell(row=r_idx, column=c_i)
                     if is_tot:
                         sc.font = Font(bold=True)
-                    if c_i >= 3 and isinstance(sc.value, (int, float)):
-                        sc.number_format = "#,##0.00" if abs(sc.value) < 1000 else "#,##0"
+                    if c_i >= 3:
+                        if isinstance(sc.value, (int, float)):
+                            sc.number_format = "#,##0.00" if abs(sc.value) < 1000 else "#,##0"
+                        cell_meta = vals.get(periods[c_i - 3])
+                        if cell_meta is not None:
+                            url = _cell_viewer_url(
+                                public_base_url,
+                                str(cell_meta.get("document_id") or "") or None,
+                                str(cell_meta.get("locator") or "") or None,
+                            )
+                            if url:
+                                sc.hyperlink = url
+                                sc.font = _LINK_BOLD_FONT if is_tot else _LINK_FONT
 
         ws.column_dimensions["A"].width = 44
         ws.column_dimensions["B"].width = 34

@@ -711,6 +711,7 @@ class FilingsService:
         periodicity: PeriodicityKind = "combined",
         template: Literal["auto", "corporate", "bank"] = "auto",
         max_periods: int | None = None,
+        public_base_url: str | None = None,
     ) -> tuple[str, bytes]:
         """Build a 3-tab `.xlsx` workbook (`Statements`, `Checks`, `Lineage`) for one authorized issuer."""
         effective_periods = (
@@ -730,6 +731,7 @@ class FilingsService:
             str(payload.get("name") or source_key),
             ticker,
             payload,
+            public_base_url=public_base_url,
         )
         return filename, xlsx_bytes
 
@@ -789,6 +791,7 @@ class FilingsService:
         periodicity: Literal["annual", "quarterly", "interim"] = "annual",
         cf_mode: Literal["ytd", "standalone"] = "ytd",
         max_periods: int | None = None,
+        public_base_url: str | None = None,
     ) -> tuple[str, bytes]:
         """Build a multi-tab As-Reported `.xlsx` workbook (`Income Statement`, `Balance Sheet`, `Cash Flow`, `Tie-Out Checks`)."""
         from filings_library.xlsx_export import build_as_reported_xlsx
@@ -813,7 +816,9 @@ class FilingsService:
             name = str(payload.get("name") or name)
         safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in ticker)
         filename = f"{safe_slug}_as_reported_{periodicity}.xlsx"
-        return filename, build_as_reported_xlsx(name, ticker, by_stmt)
+        return filename, build_as_reported_xlsx(
+            name, ticker, by_stmt, public_base_url=public_base_url
+        )
 
     async def facts(
         self,
