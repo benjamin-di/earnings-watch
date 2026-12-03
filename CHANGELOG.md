@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.5] - 2026-12-03
+
+### Fixed
+- `filings_library/financials`: filter `bank_bs_bridge` keys merged into `ratios_periods` by periodicity (`FY*` only in `annual` and `combined` modes, interims only in `quarterly`) and index `by_mp` across all `ratios_periods` so older `FY` bridge columns retain Capital and Asset Quality values.
+- `filings_library/financials`: only fall back to historical interims in `combined` mode when `latest_annual` is empty, preventing completed-year `Q1..Q4` columns from duplicating `FY` right after an annual filing.
+- `filings_library/databook_extract`: extend sheet-wide monetary scale calibration to `bs` and `pnl` sheets (`>5T` non-KRW/JPY guard for `"bn"` headers over raw millions) and filter `% Chng`, `Adjustments`, and `Non-GAAP Adjusted` sub-columns under merged date headers so `GAAP Reported` values are preserved.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.4` (zero schema changes).
+
 ## [0.46.4] - 2026-12-03
 
 ### Fixed
