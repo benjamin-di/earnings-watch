@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.38.1] - 2026-12-03
+
+### Fixed
+- `filings_library/web`: render company switches immediately on click with active-row highlight, cached header/market summary from `/api/companies`, lazy per-tab fetches (1 request instead of 5 on Filings/Financials/News), `AbortController` cancellation, 60 s bounded LRU response cache, preserved sidebar DOM/scroll and `.matrix-pane` scroll, `user-select: none` on `.company-row`, and no-op on re-clicking the already-selected company.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.38.0 (zero schema changes).
+
 ## [0.38.0] - 2026-12-03
 
 ### Added
