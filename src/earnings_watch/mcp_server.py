@@ -330,7 +330,7 @@ def create(settings: Settings) -> FastMCP:
 
     @server.tool(title="Company brief", annotations=read)
     @envelope
-    async def earnings_company_brief(
+    def earnings_company_brief(
         company: Annotated[
             str,
             Field(description="Followed issuer source_key or ticker symbol."),
@@ -474,8 +474,8 @@ def create(settings: Settings) -> FastMCP:
                             fcas = ContentAddressedStore(settings.filings_data_dir, readonly=True)
                             fsvc = FilingsService(fstore, fcas, AllCompaniesScopeResolver(fstore))
                             try:
-                                stmts = await fsvc.statements(
-                                    "__all__",
+                                stmts = fsvc.statements_sync(
+                                    {source_key},
                                     source_key,
                                     periodicity=periodicity,
                                     max_periods=max_periods,

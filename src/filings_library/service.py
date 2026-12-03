@@ -500,6 +500,173 @@ class FilingsService:
 
         return await self._run_db(_query)
 
+    def statements_sync(
+        self,
+        allowed: set[str],
+        source_key: str,
+        *,
+        periodicity: PeriodicityKind = "annual",
+        max_periods: int = 8,
+        template: Literal["auto", "corporate", "bank"] = "auto",
+        include_kpis: bool = True,
+    ) -> dict[str, Any]:
+        """Synchronous core for `statements()`; caller holds scope and DB lifecycle."""
+        bounded_periods = max(1, min(int(max_periods), 20))
+        raw_p = str(periodicity).strip().lower()
+        norm_periodicity: PeriodicityKind = (
+            "combined"
+            if raw_p == "combined"
+            else ("quarterly" if raw_p == "quarterly" else "annual")
+        )
+        resolved = self._resolve_identifier_sync(allowed, source_key)
+        if resolved is None:
+            raise DocumentNotFoundError(f"Company not found: {source_key}")
+        company = self._store.get_company(resolved)
+        meta = self._store.get_company_facts(resolved)
+        stored_obs = self._store.list_financial_observations(resolved)
+
+        sec_obs: list[dict[str, Any]] = []
+        accn_rows = self._store.conn.execute(
+            """
+            SELECT document_id, external_id, form_family, period_end
+            FROM documents
+            WHERE source_key = ?
+              AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
+            ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
+            """,
+            (resolved,),
+        ).fetchall()
+        doc_id_by_accn: dict[str, str] = {}
+        esef_doc_by_ext: dict[str, str] = {}
+        annual_doc_by_period_end: dict[str, str] = {}
+        annual_doc_by_year: dict[int, str] = {}
+        for r in accn_rows:
+            ext = str(r["external_id"] or "")
+            did = str(r["document_id"])
+            doc_id_by_accn.setdefault(ext, did)
+            if ":" in ext:
+                doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
+            if ext:
+                esef_doc_by_ext.setdefault(ext, did)
+            if str(r["form_family"] or "") == "annual_report":
+                pe = str(r["period_end"] or "").strip()[:10]
+                if pe:
+                    annual_doc_by_period_end.setdefault(pe, did)
+                    if pe[:4].isdigit():
+                        annual_doc_by_year.setdefault(int(pe[:4]), did)
+
+        if meta is not None and self._cas.has(str(meta["facts_sha256"])):
+            facts_json = json.loads(self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8"))
+            sec_obs = extract_sec_observations(
+                facts_json,
+                source_key=resolved,
+                fy_end_month=company.fy_end_month if company else 12,
+                period_scheme=company.period_scheme if company else "calendar-q",
+                doc_id_by_accn=doc_id_by_accn,
+            )
+
+        # When SEC companyfacts are freshly extracted from CAS, prefer them over previously
+        # persisted `sec_xbrl` rows so legacy unlinked or TTM-polluted rows cannot shadow them.
+        filtered_stored: list[dict[str, Any]] = []
+        for obs in stored_obs:
+            if sec_obs and obs.get("source_method") == "sec_xbrl":
+                continue
+            if (
+                not str(obs.get("document_id") or "").strip()
+                and obs.get("source_method") == "esef_json"
+            ):
+                loc = str(obs.get("locator") or "")
+                fxo = loc.removeprefix("esef:") if loc.startswith("esef:") else ""
+                pe = str(obs.get("period_end") or "").strip()[:10]
+                fy = int(obs.get("fiscal_year") or 0)
+                matched_doc = (
+                    esef_doc_by_ext.get(fxo)
+                    or annual_doc_by_period_end.get(pe)
+                    or annual_doc_by_year.get(fy)
+                )
+                if matched_doc:
+                    obs = {**obs, "document_id": matched_doc}
+            filtered_stored.append(obs)
+
+        all_obs = [*filtered_stored, *sec_obs]
+        if not all_obs:
+            return {
+                "source_key": resolved,
+                "ticker": company.ticker if company else "",
+                "name": company.name if company else resolved,
+                "periodicity": norm_periodicity,
+                "template": "corporate",
+                "has_facts": False,
+                "periods": [],
+                "period_meta": {},
+                "statements": {},
+                "rows": [],
+                "derived_rows": [],
+                "checks": [],
+            }
+
+        tmpl_override = template
+        if tmpl_override == "auto":
+            saved_map = self._store.get_financial_mapping(resolved, "databook_xlsx")
+            if saved_map and saved_map.get("template_kind") in ("bank", "corporate"):
+                tmpl_override = saved_map["template_kind"]
+
+        from filings_library.financials import (
+            detect_template_kind,
+            extract_bank_equity_bridge_from_bs_tree,
+        )
+
+        eff_template = (
+            tmpl_override
+            if tmpl_override in ("bank", "corporate")
+            else detect_template_kind(all_obs)
+        )
+        bank_bs_bridge: dict[str, dict[str, Any]] | None = None
+        if eff_template == "bank":
+            try:
+                from filings_library.statement_stitcher import stitch_as_reported_statement
+
+                meta_rows = self._store.list_filing_statement_trees(resolved, limit=24)
+                trees: list[dict[str, Any]] = []
+                for mr in meta_rows:
+                    sha = str(mr.get("tree_sha256") or "")
+                    if sha and self._cas.has(sha):
+                        try:
+                            trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
+                        except Exception:
+                            continue
+                if trees:
+                    bs_annual = stitch_as_reported_statement(
+                        trees,
+                        statement="bs",
+                        periodicity="annual",
+                        fy_end_month=company.fy_end_month if company else 12,
+                        period_scheme=company.period_scheme if company else "calendar-q",
+                        max_periods=8,
+                    )
+                    bank_bs_bridge = extract_bank_equity_bridge_from_bs_tree(bs_annual)
+            except Exception:
+                bank_bs_bridge = None
+
+        stmts = build_financial_statements(
+            all_obs,
+            periodicity=norm_periodicity,
+            template=tmpl_override,
+            include_kpis=include_kpis,
+            max_periods=bounded_periods,
+            bank_bs_bridge=bank_bs_bridge,
+        )
+        return {
+            "source_key": resolved,
+            "ticker": company.ticker if company else "",
+            "name": company.name if company else resolved,
+            "cik": int(meta["cik"]) if meta is not None and meta.get("cik") is not None else None,
+            "fetched_at": str(meta["fetched_at"]) if meta is not None else "",
+            "periodicity": norm_periodicity,
+            "has_facts": True,
+            **stmts,
+        }
+
     async def statements(
         self,
         person: str,
@@ -512,169 +679,16 @@ class FilingsService:
     ) -> dict[str, Any]:
         """Return standardized multi-tier financial statements, KPIs, and tie-out checks for one issuer."""
         allowed = await self._allowed_keys(person)
-        bounded_periods = max(1, min(int(max_periods), 20))
-        raw_p = str(periodicity).strip().lower()
-        norm_periodicity: PeriodicityKind = (
-            "combined"
-            if raw_p == "combined"
-            else ("quarterly" if raw_p == "quarterly" else "annual")
-        )
-
-        def _query() -> dict[str, Any]:
-            resolved = self._resolve_identifier_sync(allowed, source_key)
-            if resolved is None:
-                raise DocumentNotFoundError(f"Company not found: {source_key}")
-            company = self._store.get_company(resolved)
-            meta = self._store.get_company_facts(resolved)
-            stored_obs = self._store.list_financial_observations(resolved)
-
-            sec_obs: list[dict[str, Any]] = []
-            accn_rows = self._store.conn.execute(
-                """
-                SELECT document_id, external_id, form_family, period_end
-                FROM documents
-                WHERE source_key = ?
-                  AND form_family IN ('annual_report', 'quarterly_report', 'interim_report', 'financial_statements')
-                ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END DESC
-                """,
-                (resolved,),
-            ).fetchall()
-            doc_id_by_accn: dict[str, str] = {}
-            esef_doc_by_ext: dict[str, str] = {}
-            annual_doc_by_period_end: dict[str, str] = {}
-            annual_doc_by_year: dict[int, str] = {}
-            for r in accn_rows:
-                ext = str(r["external_id"] or "")
-                did = str(r["document_id"])
-                doc_id_by_accn.setdefault(ext, did)
-                if ":" in ext:
-                    doc_id_by_accn.setdefault(ext.split(":", 1)[0], did)
-                if ext:
-                    esef_doc_by_ext.setdefault(ext, did)
-                if str(r["form_family"] or "") == "annual_report":
-                    pe = str(r["period_end"] or "").strip()[:10]
-                    if pe:
-                        annual_doc_by_period_end.setdefault(pe, did)
-                        if pe[:4].isdigit():
-                            annual_doc_by_year.setdefault(int(pe[:4]), did)
-
-            if meta is not None and self._cas.has(str(meta["facts_sha256"])):
-                facts_json = json.loads(
-                    self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8")
-                )
-                sec_obs = extract_sec_observations(
-                    facts_json,
-                    source_key=resolved,
-                    fy_end_month=company.fy_end_month if company else 12,
-                    period_scheme=company.period_scheme if company else "calendar-q",
-                    doc_id_by_accn=doc_id_by_accn,
-                )
-
-            # When SEC companyfacts are freshly extracted from CAS, prefer them over previously
-            # persisted `sec_xbrl` rows so legacy unlinked or TTM-polluted rows cannot shadow them.
-            filtered_stored: list[dict[str, Any]] = []
-            for obs in stored_obs:
-                if sec_obs and obs.get("source_method") == "sec_xbrl":
-                    continue
-                if (
-                    not str(obs.get("document_id") or "").strip()
-                    and obs.get("source_method") == "esef_json"
-                ):
-                    loc = str(obs.get("locator") or "")
-                    fxo = loc.removeprefix("esef:") if loc.startswith("esef:") else ""
-                    pe = str(obs.get("period_end") or "").strip()[:10]
-                    fy = int(obs.get("fiscal_year") or 0)
-                    matched_doc = (
-                        esef_doc_by_ext.get(fxo)
-                        or annual_doc_by_period_end.get(pe)
-                        or annual_doc_by_year.get(fy)
-                    )
-                    if matched_doc:
-                        obs = {**obs, "document_id": matched_doc}
-                filtered_stored.append(obs)
-
-            all_obs = [*filtered_stored, *sec_obs]
-            if not all_obs:
-                return {
-                    "source_key": resolved,
-                    "ticker": company.ticker if company else "",
-                    "name": company.name if company else resolved,
-                    "periodicity": norm_periodicity,
-                    "template": "corporate",
-                    "has_facts": False,
-                    "periods": [],
-                    "period_meta": {},
-                    "statements": {},
-                    "rows": [],
-                    "derived_rows": [],
-                    "checks": [],
-                }
-
-            tmpl_override = template
-            if tmpl_override == "auto":
-                saved_map = self._store.get_financial_mapping(resolved, "databook_xlsx")
-                if saved_map and saved_map.get("template_kind") in ("bank", "corporate"):
-                    tmpl_override = saved_map["template_kind"]
-
-            from filings_library.financials import (
-                detect_template_kind,
-                extract_bank_equity_bridge_from_bs_tree,
-            )
-
-            eff_template = (
-                tmpl_override
-                if tmpl_override in ("bank", "corporate")
-                else detect_template_kind(all_obs)
-            )
-            bank_bs_bridge: dict[str, dict[str, Any]] | None = None
-            if eff_template == "bank":
-                try:
-                    from filings_library.statement_stitcher import stitch_as_reported_statement
-
-                    meta_rows = self._store.list_filing_statement_trees(resolved, limit=24)
-                    trees: list[dict[str, Any]] = []
-                    for mr in meta_rows:
-                        sha = str(mr.get("tree_sha256") or "")
-                        if sha and self._cas.has(sha):
-                            try:
-                                trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
-                            except Exception:
-                                continue
-                    if trees:
-                        bs_annual = stitch_as_reported_statement(
-                            trees,
-                            statement="bs",
-                            periodicity="annual",
-                            fy_end_month=company.fy_end_month if company else 12,
-                            period_scheme=company.period_scheme if company else "calendar-q",
-                            max_periods=8,
-                        )
-                        bank_bs_bridge = extract_bank_equity_bridge_from_bs_tree(bs_annual)
-                except Exception:
-                    bank_bs_bridge = None
-
-            stmts = build_financial_statements(
-                all_obs,
-                periodicity=norm_periodicity,
-                template=tmpl_override,
+        return await self._run_db(
+            lambda: self.statements_sync(
+                allowed,
+                source_key,
+                periodicity=periodicity,
+                max_periods=max_periods,
+                template=template,
                 include_kpis=include_kpis,
-                max_periods=bounded_periods,
-                bank_bs_bridge=bank_bs_bridge,
             )
-            return {
-                "source_key": resolved,
-                "ticker": company.ticker if company else "",
-                "name": company.name if company else resolved,
-                "cik": int(meta["cik"])
-                if meta is not None and meta.get("cik") is not None
-                else None,
-                "fetched_at": str(meta["fetched_at"]) if meta is not None else "",
-                "periodicity": norm_periodicity,
-                "has_facts": True,
-                **stmts,
-            }
-
-        return await self._run_db(_query)
+        )
 
     async def export_financials_xlsx(
         self,
@@ -946,13 +960,7 @@ class FilingsService:
                 if not has_facts:
                     has_facts = has_sec_facts
 
-                has_as_reported = (
-                    self._store.conn.execute(
-                        "SELECT 1 FROM filing_statement_trees WHERE source_key = ? LIMIT 1",
-                        (sk,),
-                    ).fetchone()
-                    is not None
-                )
+                has_as_reported = self._store.has_statement_trees(sk)
                 financials_source: str | None = None
                 if has_sec_facts or (obs_methods & {"sec_xbrl", "esef_json"}):
                     financials_source = "xbrl"
