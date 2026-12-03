@@ -432,7 +432,7 @@ ACME GROUP INC. Annual Report 2025     104
         period_end="2025-12-31",
     )
     assert tree is not None
-    assert tree["extractor_version"] == "pdf-layout-6"
+    assert tree["extractor_version"] == "pdf-layout-7"
     bs = tree["statements"]["bs"]
     by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
 
@@ -618,3 +618,306 @@ Total equity                                                400,000       365,00
     assert "pnl" in tree["statements"]
     assert "bs" in tree["statements"]
     assert tree["statements"]["pnl"]["unit"] == "AUD"
+
+
+def test_pdf_hkex_offering_mixed_duration_fy_only_and_guards() -> None:
+    """HKEX GLOBAL OFFERING Appendix I mixed-duration (12M+9M/6M/8M) emits audited FY only,
+    strips Cyrillic dot leaders, stops before Company BS / Changes in Deficits / Notes,
+    handles tight 5-col nil dashes, wrapped section headers, and prevents offering 80% veto.
+    """
+    from filings_library.statement_stitcher import stitch_as_reported_statement
+    from filings_library.tree_projection import project_statement_tree_observations
+
+    toc_page = (
+        "page:9",
+        "CONTENTS\nAPPENDIX I  ACCOUNTANT'S REPORT . . . . . . . . . . . . . . . I-1\n",
+    )
+    summary_decoy = (
+        "page:29",
+        """SUMMARY
+CONSOLIDATED STATEMENTS OF PROFIT OR LOSS
+                               Year ended 31 December
+                                   2023       2024
+                                USD'000    USD'000
+Revenue                           3,460     30,523
+Gross profit                        100      3,738
+Loss for the year              (269,246)  (465,238)
+""",
+    )
+    app1_pnl = (
+        "page:542",
+        """APPENDIX I                                                            ACCOUNTANT’S REPORT
+CONSOLIDATED STATEMENTS OF PROFIT OR LOSS
+                                                                                             Nine months ended
+                                                     Year ended 31 December                    30 September
+                                         Notes    2022          2023          2024            2024         2025
+                                                 USD’000       USD’000       USD’000        USD’000       USD’000
+                                                                                           (unaudited)
+REVENUE\u045e \u045e \u045e \u045e \u045e \u045e           5                –      3,460       30,523          19,454       53,437
+Cost of sales\u045e \u045e \u045e \u045e                        –     (4,314)     (26,785)        (18,944)     (40,961)
+Gross (loss)/profit \u045e \u045e                           –      (854)        3,738              510      12,476
+Operating expenses \u045e \u045e                    (73,728)   (268,392)    (468,976)       (304,852)    (524,489)
+(Loss) profit before tax \u045e                (73,728)   (269,246)    (465,238)       (304,342)    (512,013)
+Income tax expense                              –          –            –               –            –
+LOSS FOR THE YEAR/PERIOD \u045e                (73,728)   (269,246)    (465,238)       (304,342)    (512,013)
+Other
+comprehensive
+income for the year                             10         20           30              40           50
+– I-5 –
+""",
+    )
+    app1_bs_p1 = (
+        "page:544",
+        """APPENDIX I                                                                  ACCOUNTANT’S REPORT
+CONSOLIDATED STATEMENTS OF FINANCIAL POSITION
+                                                                                                              As at
+                                                                           As at 31 December              30 September
+                                                      Notes        2022          2023           2024          2025
+                                                                 USD’000       USD’000         USD’000      USD’000
+NON-CURRENT ASSETS
+Property and equipment \u045e \u045e                   13               150          500            700           800
+Intangible assets \u045e \u045e                        14                50          200            300           400
+Total non-current assets                                      200          700          1,000         1,200
+CURRENT ASSETS
+Trade receivables \u045e \u045e                        17               200          300            500           800
+Cash and cash equivalents \u045e                  18               600        1,000          1,500         2,000
+Total current assets                                          800        1,300          2,000         2,800
+Total assets                                                1,000        2,000          3,000         4,000
+CURRENT LIABILITIES
+Trade payables                                                300          500            700           900
+Total current liabilities                                     300          500            700           900
+""",
+    )
+    app1_bs_p2 = (
+        "page:545",
+        """APPENDIX I                                                                  ACCOUNTANT’S REPORT
+CONSOLIDATED STATEMENTS OF FINANCIAL POSITION (continued)
+NON-CURRENT
+LIABILITIES
+Lease liabilities                                             100          200            300           400
+Total non-current liabilities                                 100          200            300           400
+Total liabilities                                             400          700          1,000         1,300
+DEFICIT
+Share capital                                                 600        1,300          2,000         2,700
+TOTAL EQUITY - DEFICIT                                        600        1,300          2,000         2,700
+""",
+    )
+    company_bs_decoy = (
+        "page:546",
+        """APPENDIX I                                                                  ACCOUNTANT’S REPORT
+STATEMENTS OF FINANCIAL POSITION OF THE COMPANY
+                                                                           As at 31 December              30 September
+                                                      Notes        2022          2023           2024          2025
+                                                                 USD’000       USD’000         USD’000      USD’000
+Total assets                                                   10           20             30            40
+Total equity                                                   10           20             30            40
+""",
+    )
+    app1_cf = (
+        "page:550",
+        """APPENDIX I                                                                  ACCOUNTANT’S REPORT
+CONSOLIDATED STATEMENTS OF CASH FLOWS
+                                                                                                      Nine months ended
+                                                           Year ended 31 December                       30 September
+                                                Notes    2022           2023           2024            2024          2025
+                                                        USD’000        USD’000        USD’000        USD’000        USD’000
+Operating activities
+Cash used in operations                                   (110)          (210)          (310)          (160)         (260)
+Interest received                                           10             10             10             10            10
+Net cash used in operating activities                     (100)          (200)          (300)          (150)         (250)
+Investing activities
+Purchase of equipment                           21(a)(i)    -            - 114,603        50           100
+Proceeds from disposals                                     -            -       0        10            20
+Net cash from investing activities                          -            - 114,603        60           120
+""",
+    )
+    notes_page = (
+        "page:554",
+        """APPENDIX I                                                                  ACCOUNTANT’S REPORT
+II    NOTES TO THE HISTORICAL FINANCIAL INFORMATION
+1. CORPORATE INFORMATION
+""",
+    )
+
+    tree = extract_pdf_statement_tree(
+        [
+            toc_page,
+            summary_decoy,
+            app1_pnl,
+            app1_bs_p1,
+            app1_bs_p2,
+            company_bs_decoy,
+            app1_cf,
+            notes_page,
+        ],
+        document_id="doc-hkex-offering-test",
+        source_key="acme-hk",
+        form_type="Listing Documents - [Offer for Subscription]",
+        form_family="offering",
+        filing_date="2025-12-31",
+        fy_end_month=12,
+    )
+    assert tree is not None
+    assert set(tree["statements"].keys()) == {"pnl", "bs", "cf"}
+
+    # Only audited FY columns emitted (no 9M / Sep-30 stubs leaking into half-year period_scheme)
+    pnl_ends = sorted(
+        {(v["end"], v["duration"]) for r in tree["statements"]["pnl"]["rows"] for v in r["values"]}
+    )
+    assert pnl_ends == [("2022-12-31", "12M"), ("2023-12-31", "12M"), ("2024-12-31", "12M")]
+    bs_ends = sorted(
+        {(v["end"], v["duration"]) for r in tree["statements"]["bs"]["rows"] for v in r["values"]}
+    )
+    assert bs_ends == [
+        ("2022-12-31", "instant"),
+        ("2023-12-31", "instant"),
+        ("2024-12-31", "instant"),
+    ]
+
+    # Dot leaders stripped, OCI wrapped stop worked, Company BS was NOT swallowed
+    pnl_labels = [r["label"] for r in tree["statements"]["pnl"]["rows"] if not r["is_abstract"]]
+    assert all("\u045e" not in lbl for lbl in pnl_labels)
+    assert not any("comprehensive" in lbl.lower() for lbl in pnl_labels)
+    bs_total_assets = [
+        r for r in tree["statements"]["bs"]["rows"] if r["concept"] == "pdf:bs:total_assets"
+    ]
+    assert len(bs_total_assets) == 1
+
+    # Tight 5-col nil-dash on CF Investing was NOT merged into -114,603
+    cf_inv = [
+        r for r in tree["statements"]["cf"]["rows"] if r["concept"] == "pdf:cf:investing_cash_flow"
+    ]
+    assert len(cf_inv) == 1
+    assert [v["val"] for v in cf_inv[0]["values"]] == [0.0, 0.0, 114603000.0]
+
+    # Projected Standardized observations include net_income, gross_profit, total_equity, long_term_debt (NOT short_term_debt)
+    obs = project_statement_tree_observations(tree, fy_end_month=12, period_scheme="half-year")
+    fy24_metrics = {
+        o["metric_key"]: o["value"]
+        for o in obs
+        if o["fiscal_year"] == 2024 and o["fiscal_period"] == "FY"
+    }
+    assert fy24_metrics["revenue"] == 30523000.0
+    assert fy24_metrics["gross_profit"] == 3738000.0
+    assert fy24_metrics["net_income"] == -465238000.0
+    assert fy24_metrics["stockholders_equity"] == 2000000.0
+    assert fy24_metrics.get("long_term_debt") == 300000.0
+    assert "short_term_debt" not in fy24_metrics
+    assert not any(o["fiscal_year"] == 2025 for o in obs)
+
+    # As-Reported stitcher: post-IPO annual_report wins on overlapping FY2024 even if offering has more rows
+    post_ipo_ar = {
+        "schema_version": 1,
+        "source_method": "pdf_layout",
+        "document_id": "doc-ar-2025",
+        "source_key": "acme-hk",
+        "form_type": "Annual Report",
+        "form_family": "annual_report",
+        "filing_date": "2026-04-28",
+        "period_end": "2025-12-31",
+        "statements": {
+            "pnl": {
+                "title": "Consolidated Statement of Profit or Loss",
+                "unit": "USD",
+                "source_scale": 1000.0,
+                "source_decimals": 0,
+                "rows": [
+                    {
+                        "concept": "pdf:pnl:revenue",
+                        "label": "Revenue",
+                        "depth": 0,
+                        "is_abstract": False,
+                        "is_total": False,
+                        "parent_concept": "",
+                        "values": [
+                            {
+                                "end": "2025-12-31",
+                                "duration": "12M",
+                                "val": 90000000.0,
+                                "unit": "USD",
+                            },
+                            {
+                                "end": "2024-12-31",
+                                "duration": "12M",
+                                "val": 31000000.0,
+                                "unit": "USD",
+                            },
+                        ],
+                    },
+                    {
+                        "concept": "pdf:pnl:cost_of_revenue",
+                        "label": "Cost of sales",
+                        "depth": 0,
+                        "is_abstract": False,
+                        "is_total": False,
+                        "parent_concept": "",
+                        "values": [
+                            {
+                                "end": "2025-12-31",
+                                "duration": "12M",
+                                "val": -50000000.0,
+                                "unit": "USD",
+                            },
+                            {
+                                "end": "2024-12-31",
+                                "duration": "12M",
+                                "val": -27000000.0,
+                                "unit": "USD",
+                            },
+                        ],
+                    },
+                    {
+                        "concept": "pdf:pnl:gross_profit",
+                        "label": "Gross profit",
+                        "depth": 0,
+                        "is_abstract": False,
+                        "is_total": True,
+                        "parent_concept": "",
+                        "values": [
+                            {
+                                "end": "2025-12-31",
+                                "duration": "12M",
+                                "val": 40000000.0,
+                                "unit": "USD",
+                            },
+                            {
+                                "end": "2024-12-31",
+                                "duration": "12M",
+                                "val": 4000000.0,
+                                "unit": "USD",
+                            },
+                        ],
+                    },
+                    {
+                        "concept": "pdf:pnl:net_profit_loss",
+                        "label": "Loss for the year",
+                        "depth": 0,
+                        "is_abstract": False,
+                        "is_total": True,
+                        "parent_concept": "",
+                        "values": [
+                            {
+                                "end": "2025-12-31",
+                                "duration": "12M",
+                                "val": -200000000.0,
+                                "unit": "USD",
+                            },
+                            {
+                                "end": "2024-12-31",
+                                "duration": "12M",
+                                "val": -465000000.0,
+                                "unit": "USD",
+                            },
+                        ],
+                    },
+                ],
+                "calculations": [],
+            }
+        },
+    }
+    stitched = stitch_as_reported_statement(
+        [tree, post_ipo_ar], statement="pnl", periodicity="annual"
+    )
+    assert stitched["periods"] == ["FY2025", "FY2024", "FY2023", "FY2022"]
+    assert stitched["period_meta"]["FY2024"]["document_id"] == "doc-ar-2025"
+    assert stitched["period_meta"]["FY2023"]["document_id"] == "doc-hkex-offering-test"

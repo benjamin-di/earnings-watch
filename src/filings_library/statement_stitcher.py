@@ -709,6 +709,12 @@ def stitch_as_reported_statement(
             coherent = [c for c in pool if c.get("taxonomy") == anchor_taxonomy]
             if coherent:
                 pool = coherent
+        # Prevent offering prospectuses (form_family priority 0) from using the 80%
+        # row-count gate to disqualify post-IPO periodic reports (priority >= 3).
+        if any(c["rank"][0] >= 3 and len(c["cells"]) >= 4 for c in pool):
+            non_offering = [c for c in pool if c["rank"][0] > 0]
+            if non_offering:
+                pool = non_offering
         max_cells = max(len(c["cells"]) for c in pool)
         min_required = max(1, math.ceil(0.80 * max_cells))
         eligible = [c for c in pool if len(c["cells"]) >= min_required]

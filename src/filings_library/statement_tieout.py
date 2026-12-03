@@ -43,20 +43,23 @@ CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
             "pdf:pnl:cost_of_revenue",
         ),
         (
-            re.compile(r"^gross\s+(?:profit|loss)(?:\s*/\s*\(?(?:loss|profit)\)?)?$", re.I),
+            re.compile(
+                r"^gross\s+\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?$",
+                re.I,
+            ),
             "pdf:pnl:gross_profit",
         ),
         (
             re.compile(
-                r"^(?:operating\s+(?:profit|loss|income)(?:\s*/?\s*\(?(?:loss|profit)\)?)?|"
-                r"(?:profit|loss)\s+from\s+operations)$",
+                r"^(?:operating\s+\(?(?:profit|loss|income)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?|"
+                r"\(?(?:profit|loss)\)?\s+from\s+operations)$",
                 re.I,
             ),
             "pdf:pnl:operating_profit_loss",
         ),
         (
             re.compile(
-                r"^(?:(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+before\s+"
+                r"^(?:\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+before\s+"
                 r"(?:provision\s+for\s+)?(?:income\s+)?tax(?:ation|es)?|pre-?tax\s+(?:profit|loss).*|"
                 r"total\s+profit)$",
                 re.I,
@@ -73,7 +76,8 @@ CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
         ),
         (
             re.compile(
-                r"^(?:net\s+)?(?:(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+(?:year|period)"
+                r"^(?:net\s+)?(?:\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+"
+                r"(?:year(?:\s*/\s*period)?|period)"
                 r"|net\s+(?:income|loss|profit))$",
                 re.I,
             ),
@@ -114,7 +118,7 @@ CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
         (
             re.compile(
                 r"^total\s+(?:equity|deficits?|stockholders['’]?\s+(?:equity|deficit))"
-                r"(?:\s*/\s*\(?total\s+equity\s*[–—-]\s*deficit\)?)?$",
+                r"(?:\s*(?:/|[–—-])\s*\(?(?:total\s+equity\s*[–—-]\s*)?deficit\)?)?$",
                 re.I,
             ),
             "pdf:bs:total_equity",

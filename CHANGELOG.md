@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.45.0] - 2026-12-03
+
+### Added
+- `pdf_statements` (`pdf-layout-7`): Extract pre-IPO audited annual financials (`FY2022`–`FY2024`) from HKEX `GLOBAL OFFERING` Appendix I Accountant's Report PDFs via mixed-duration column detection (`12M` + `6M`/`9M`/`8M`), emitting audited FY-end columns after full-table calculation tie-out so recent HKEX IPO issuers display full historical financials alongside post-IPO filings (`Fixes #30`).
+
+### Fixed
+- Stripped HKEX printer `\u045e` dot-leader glyphs, made `_SPACE_MINUS_RE` fallback-only for tight 5-column nil dashes, extended wrapped/singular BS section headers (`NON-CURRENT LIABILITIES`, `Non-current liability`, `DEFICIT`) and canonical P&L/BS label patterns (`year/period`, `Gross (loss)/profit`, `TOTAL EQUITY - DEFICIT`), and prevented `offering` trees from vetoing post-IPO periodic reports in `statement_stitcher.py`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.44.0`.
+
 ## [0.44.0] - 2026-12-03
 
 ### Added

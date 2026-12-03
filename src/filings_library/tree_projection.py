@@ -58,7 +58,7 @@ _PNL_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(?:total\s+)?(?:revenues?|turnover|sales)$", re.I), "revenue"),
     (re.compile(r"^cost\s+of\s+(?:sales|revenues?|goods\s+sold)$", re.I), "cost_of_revenue"),
     (
-        re.compile(r"^gross\s+(?:profit|loss)(?:\s*/\s*\(?(?:loss|profit)\)?)?$", re.I),
+        re.compile(r"^gross\s+\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?$", re.I),
         "gross_profit",
     ),
     (
@@ -87,7 +87,7 @@ _PNL_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"^(?:(?:profit|loss|income)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+before\s+"
+            r"^(?:\(?(?:profit|loss|income)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+before\s+"
             r"(?:income\s+)?tax(?:es|ation)?|income\s+before\s+provision\s+for\s+income\s+tax(?:es)?)$",
             re.I,
         ),
@@ -104,8 +104,8 @@ _PNL_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"^(?:net\s+(?:income|profit|loss)(?:\s*/?\s*\(?(?:loss|profit|income)\)?)?|"
-            r"(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+(?:year|period))$",
+            r"^(?:net\s+\(?(?:income|profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit|income)\)?)?|"
+            r"\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+(?:year(?:\s*/\s*period)?|period))$",
             re.I,
         ),
         "net_income",

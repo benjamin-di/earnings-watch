@@ -38,8 +38,33 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-6"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-7"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
+_DOT_LEADER_RE = re.compile(r"(?:\s*\u045e)+")
+_STUB_MONTH_WORDS: dict[str, int] = {
+    "three": 3,
+    "3": 3,
+    "four": 4,
+    "4": 4,
+    "five": 5,
+    "5": 5,
+    "six": 6,
+    "6": 6,
+    "seven": 7,
+    "7": 7,
+    "eight": 8,
+    "8": 8,
+    "nine": 9,
+    "9": 9,
+    "ten": 10,
+    "10": 10,
+    "eleven": 11,
+    "11": 11,
+}
+_STUB_MONTHS_ENDED_RE = re.compile(
+    r"\b(three|four|five|six|seven|eight|nine|ten|eleven|3|4|5|6|7|8|9|10|11)\s+months?\s+ended\b",
+    re.I,
+)
 
 _MONTH_MAP: dict[str, int] = {
     "january": 1,
@@ -67,6 +92,11 @@ _MONTH_MAP: dict[str, int] = {
     "december": 12,
     "dec": 12,
 }
+_MONTH_NAMES_PAT = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+_DAY_MONTH_RE = re.compile(
+    rf"(?:\b(\d{{1,2}})[ \t]{{1,2}}({_MONTH_NAMES_PAT})\b|\b({_MONTH_NAMES_PAT})[ \t]{{1,2}}(\d{{1,2}})(?!\d)\b)",
+    re.I,
+)
 
 _MONTH_DAYS: dict[int, int] = {
     1: 31,
@@ -111,9 +141,11 @@ _STMT_HEADING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _OTHER_STMT_HEADING_RE = re.compile(
-    r"(?:consolidated\s+(?:condensed\s+)?statement[s]?\s+of\s+(?:changes\s+in\s+equity|comprehensive\s+income)\b"
-    r"|statement[s]?\s+of\s+consolidated\s+(?:changes\s+in\s+equity|comprehensive\s+income)\b"
-    r"|notes\s+to\s+the\s+(?:condensed\s+)?(?:consolidated\s+)?(?:interim\s+)?financial\s+(?:statements|information|report))",
+    r"(?:consolidated\s+(?:condensed\s+)?statement[s]?\s+of\s+(?:changes\s+in\s+(?:equity|deficits?)|comprehensive\s+income)\b"
+    r"|statement[s]?\s+of\s+consolidated\s+(?:changes\s+in\s+(?:equity|deficits?)|comprehensive\s+income)\b"
+    r"|statement[s]?\s+of\s+financial\s+position\s+of\s+the\s+company\b"
+    r"|company\s+balance\s+sheet[s]?\b"
+    r"|notes\s+to\s+the\s+(?:condensed\s+)?(?:consolidated\s+)?(?:interim\s+|historical\s+)?financial\s+(?:statements|information|report))",
     re.IGNORECASE,
 )
 
@@ -129,7 +161,7 @@ _STOP_PNL_SECTION_RE = re.compile(
 )
 
 _FOOTER_LINE_RE = re.compile(
-    r"^(?:<!--.*?-->|\*+\s+amount\s+is\s+less\s+than|\d{1,3}|-\s*\d{1,3}\s*-"
+    r"^(?:<!--.*?-->|\*+\s+amount\s+is\s+less\s+than|\d{1,3}|[–—-]\s*(?:[IVX]+-)?\d{1,3}\s*[–—-]"
     r"|.*(?:annual|interim|quarterly)\s+report(?:\s+\d{4})?\s+\d{1,3}$"
     r"|\d{1,3}\s+.*(?:annual|interim|quarterly)\s+report(?:\s+\d{4})?)$",
     re.IGNORECASE,
@@ -142,13 +174,16 @@ _HEADER_NOISE_RE = re.compile(
 )
 
 _SECTION_HEADERS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("non_current_assets", re.compile(r"^non-?current\s+assets$", re.I)),
-    ("current_assets", re.compile(r"^current\s+assets$", re.I)),
-    ("current_liabilities", re.compile(r"^current\s+liabilities$", re.I)),
-    ("non_current_liabilities", re.compile(r"^non-?current\s+liabilities$", re.I)),
+    ("non_current_assets", re.compile(r"^non-?current\s+assets?$", re.I)),
+    ("current_assets", re.compile(r"^current\s+assets?$", re.I)),
+    ("current_liabilities", re.compile(r"^current\s+liabilit(?:y|ies)$", re.I)),
+    ("non_current_liabilities", re.compile(r"^non-?current\s+liabilit(?:y|ies)$", re.I)),
     (
         "equity",
-        re.compile(r"^(?:capital\s+and\s+reserves|equity|shareholders['’]?\s+equity)$", re.I),
+        re.compile(
+            r"^(?:capital\s+and\s+reserves|equity|deficits?|shareholders['’]?\s+(?:equity|deficits?))$",
+            re.I,
+        ),
     ),
     ("operating", re.compile(r"^(?:cash\s+flows?\s+from\s+)?operating\s+activities$", re.I)),
     ("investing", re.compile(r"^(?:cash\s+flows?\s+from\s+)?investing\s+activities$", re.I)),
@@ -157,11 +192,11 @@ _SECTION_HEADERS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _SPACE_MINUS_RE = re.compile(r"(?<=\s)([–—−-])[ \t](?=\d)")
 _NOTE_PAREN_RE = re.compile(r"\s*\(note[s]?\s+[0-9a-z().,\s-]+\)", re.I)
-_TRAILING_NOTE_REF_RE = re.compile(r"\s+\d{1,2}(?:\([a-z0-9]+\))?(?:,\s*\d{1,2})?$")
-_BS_ASSETS_SECTION_RE = re.compile(r"^(?:(?:non-?)?current\s+)?assets$", re.I)
+_TRAILING_NOTE_REF_RE = re.compile(r"\s+\d{1,2}(?:\([a-z0-9]+\))*(?:,\s*\d{1,2})?$")
+_BS_ASSETS_SECTION_RE = re.compile(r"^(?:(?:non-?)?current\s+)?assets?$", re.I)
 _BS_LIAB_OR_EQUITY_SECTION_RE = re.compile(
-    r"^(?:(?:(?:non-?)?current\s+)?liabilities|capital\s+and\s+reserves|equity"
-    r"|shareholders['’]?\s+equity|liabilities\s+and\s+(?:shareholders['’]?\s+)?equity)$",
+    r"^(?:(?:(?:non-?)?current\s+)?liabilit(?:y|ies)|capital\s+and\s+reserves|equity|deficits?"
+    r"|shareholders['’]?\s+(?:equity|deficits?)|liabilities\s+and\s+(?:shareholders['’]?\s+)?equity)$",
     re.I,
 )
 _BS_ASSET_CONCEPTS = frozenset(
@@ -382,8 +417,9 @@ def _detect_period_columns(
     else:
         duration = "12M"
 
-    # Find the line with column years (e.g. "2026   2025" or "2026 2025 2026 2025 2026 2025")
+    # Find the line with column years (e.g. "2026   2025" or "2022  2023  2024  2024  2025")
     year_tokens: list[int] = []
+    year_matches: list[re.Match[str]] = []
     year_line_idx = -1
     for idx, ln in enumerate(header_lines):
         # Ignore title lines like "For the year ended December 31, 2025"
@@ -392,9 +428,10 @@ def _detect_period_columns(
             and len(re.findall(r"\b20\d{2}\b", ln)) == 1
         ):
             continue
-        yrs = [int(y) for y in re.findall(r"\b(20\d{2})\b", ln)]
-        if len(yrs) >= 2:
-            year_tokens = yrs
+        ms = list(re.finditer(r"\b(20\d{2})\b", ln))
+        if len(ms) >= 2:
+            year_matches = ms
+            year_tokens = [int(m.group(1)) for m in ms]
             year_line_idx = idx
             break
 
@@ -416,12 +453,62 @@ def _detect_period_columns(
 
     total_cols = len(year_tokens)
 
+    # Mixed-duration HKEX Accountant's Report / prospectus headers (e.g., 3x 12M + 2x 6M/9M/8M)
+    above_lines = (
+        header_lines[max(0, year_line_idx - 2) : year_line_idx] if year_line_idx > 0 else []
+    )
+    above_text = "\n".join(above_lines)
+    above_lower = above_text.lower()
+
+    if stmt_kind != "bs" and total_cols >= 3 and "year" in above_lower:
+        m_stub = _STUB_MONTHS_ENDED_RE.search(above_lower)
+        split_idx = next(
+            (i for i in range(1, total_cols) if year_tokens[i] <= year_tokens[i - 1]),
+            None,
+        )
+        if m_stub is not None and split_idx is not None:
+            stub_months = _STUB_MONTH_WORDS.get(m_stub.group(1).lower(), 6)
+            stub_dur = f"{stub_months}M"
+            # Extract explicit month/day for the left (FY) and right (stub) groups
+            dm_hits: list[tuple[int, int, int]] = []
+            for ln in above_lines:
+                for dm in _DAY_MONTH_RE.finditer(ln):
+                    if dm.group(1) and dm.group(2).lower() in _MONTH_MAP:
+                        mo = _MONTH_MAP[dm.group(2).lower()]
+                        dm_hits.append((dm.start(), mo, min(int(dm.group(1)), _MONTH_DAYS[mo])))
+                    elif dm.group(3) and dm.group(3).lower() in _MONTH_MAP:
+                        mo = _MONTH_MAP[dm.group(3).lower()]
+                        dm_hits.append((dm.start(), mo, min(int(dm.group(4)), _MONTH_DAYS[mo])))
+            dm_hits.sort(key=lambda t: t[0])
+            fy_mo, fy_dy = (
+                (dm_hits[0][1], dm_hits[0][2])
+                if dm_hits
+                else (fy_end_month, _MONTH_DAYS.get(fy_end_month, 31))
+            )
+            if len(dm_hits) >= 2:
+                st_mo, st_dy = dm_hits[-1][1], dm_hits[-1][2]
+            else:
+                st_mo = ((fy_mo + stub_months - 1) % 12) + 1
+                st_dy = _MONTH_DAYS.get(st_mo, 30)
+            mixed_periods: list[tuple[str, str]] = []
+            for i, yr in enumerate(year_tokens):
+                if i < split_idx:
+                    dy = min(fy_dy, _month_end_day(yr, fy_mo))
+                    mixed_periods.append((f"{yr:04d}-{fy_mo:02d}-{dy:02d}", "12M"))
+                else:
+                    dy = min(st_dy, _month_end_day(yr, st_mo))
+                    mixed_periods.append((f"{yr:04d}-{st_mo:02d}-{dy:02d}", stub_dur))
+            sel_all = list(range(total_cols))
+            return mixed_periods, total_cols, sel_all
+
     # For Balance Sheet, each column can have its own month/day ("30 June 2026", "31.12.2025")
     col_dates: list[str] = []
     if stmt_kind == "bs":
-        # Collect explicit month/day mentions from the 2 lines above or on year_line_idx
-        date_zone = " ".join(header_lines[max(0, year_line_idx - 2) : year_line_idx + 1])
+        # Collect explicit month/day mentions with horizontal start position
+        date_lines = header_lines[max(0, year_line_idx - 2) : year_line_idx + 1]
+        date_zone = " ".join(date_lines)
         day_months: list[tuple[int, int]] = []
+        day_months_x: list[tuple[int, int, int]] = []
         dotted_dates = list(re.finditer(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b", date_zone))
         if len(dotted_dates) >= 2:
             for dm in dotted_dates:
@@ -429,40 +516,73 @@ def _detect_period_columns(
                 if 1 <= mo_i <= 12:
                     day_months.append((mo_i, min(dy_i, _MONTH_DAYS[mo_i])))
         else:
-            for m in re.finditer(
-                r"(?:\b(\d{1,2})\s+([a-z]+)\b|\b([a-z]+)\s+(\d{1,2})(?!\d)\b)",
-                date_zone,
-                re.IGNORECASE,
-            ):
-                if m.group(1) and m.group(2).lower() in _MONTH_MAP:
-                    mo = _MONTH_MAP[m.group(2).lower()]
-                    day_months.append((mo, min(int(m.group(1)), _MONTH_DAYS[mo])))
-                elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
-                    mo = _MONTH_MAP[m.group(3).lower()]
-                    day_months.append((mo, min(int(m.group(4)), _MONTH_DAYS[mo])))
+            for ln in date_lines:
+                for m in _DAY_MONTH_RE.finditer(ln):
+                    if m.group(1) and m.group(2).lower() in _MONTH_MAP:
+                        mo = _MONTH_MAP[m.group(2).lower()]
+                        dy = min(int(m.group(1)), _MONTH_DAYS[mo])
+                        day_months.append((mo, dy))
+                        day_months_x.append((m.start(), mo, dy))
+                    elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
+                        mo = _MONTH_MAP[m.group(3).lower()]
+                        dy = min(int(m.group(4)), _MONTH_DAYS[mo])
+                        day_months.append((mo, dy))
+                        day_months_x.append((m.start(), mo, dy))
             if not day_months:
                 for m in re.finditer(r"\b([a-z]+)\s+(20\d{2})\b", date_zone, re.IGNORECASE):
                     if m.group(1).lower() in _MONTH_MAP:
                         mo = _MONTH_MAP[m.group(1).lower()]
                         yr_m = int(m.group(2))
                         day_months.append((mo, _month_end_day(yr_m, mo)))
-        for i, yr in enumerate(year_tokens):
-            if i < len(day_months):
-                mo, dy = day_months[i]
-                col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
-            elif day_months:
-                mo, dy = day_months[-1]
-                col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
+        # Multi-year + trailing interim BS header (e.g., 3x "As at 31 December" + 1x "As at 30 June/Sep"):
+        # compare each year's x-center against the start x-coordinate of the second date phrase.
+        if (
+            total_cols >= 3
+            and len(day_months_x) == 2
+            and (day_months_x[0][1], day_months_x[0][2]) != (day_months_x[1][1], day_months_x[1][2])
+        ):
+            day_months_x.sort(key=lambda t: t[0])
+            first_mo, first_dy = day_months_x[0][1], day_months_x[0][2]
+            second_x, second_mo, second_dy = day_months_x[1]
+            if len(year_matches) == total_cols:
+                for m_yr, yr in zip(year_matches, year_tokens, strict=True):
+                    yr_center = (m_yr.start() + m_yr.end()) / 2.0
+                    if yr_center >= second_x - 2:
+                        mo, dy = second_mo, min(second_dy, _month_end_day(yr, second_mo))
+                    else:
+                        mo, dy = first_mo, min(first_dy, _month_end_day(yr, first_mo))
+                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
             else:
-                col_dates.append(_parse_end_date_from_phrase(header_text, yr, fy_end_month))
+                for i, yr in enumerate(year_tokens):
+                    mo, dy = (
+                        (second_mo, min(second_dy, _month_end_day(yr, second_mo)))
+                        if i == total_cols - 1
+                        else (first_mo, min(first_dy, _month_end_day(yr, first_mo)))
+                    )
+                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
+        else:
+            for i, yr in enumerate(year_tokens):
+                if i < len(day_months):
+                    mo, dy = day_months[i]
+                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
+                elif day_months:
+                    mo, dy = day_months[-1]
+                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
+                else:
+                    col_dates.append(_parse_end_date_from_phrase(header_text, yr, fy_end_month))
     else:
         for yr in year_tokens:
             col_dates.append(_parse_end_date_from_phrase(header_text, yr, fy_end_month))
 
-    # Handle 6-column Continuing / Discontinued / Total tables (pick rightmost 2 = Total)
-    if total_cols == 6 and "total" in lower:
+    # Handle 6-column or 4-column Continuing / Discontinued / Total tables (pick rightmost 2 = Total).
+    # Restrict the "total" check to the column-header lines (above/on year_line_idx) so body rows
+    # like "Total assets" never trigger it on a 4-column Balance Sheet.
+    col_hdr_lower = "\n".join(
+        header_lines[: (year_line_idx + 1 if year_line_idx >= 0 else 6)]
+    ).lower()
+    if total_cols == 6 and "total" in col_hdr_lower:
         sel_idx = [4, 5]
-    elif total_cols == 4 and "total" in lower:
+    elif total_cols == 4 and "total" in col_hdr_lower:
         sel_idx = [2, 3]
     else:
         sel_idx = list(range(min(total_cols, 4)))
@@ -475,34 +595,42 @@ def _split_label_and_values(
     line: str, expected_cols: int
 ) -> tuple[str, list[tuple[str, float]] | None]:
     """Extract `(label, [(printed_tok, value), ...])` right-to-left from a table line."""
-    # Normalize space-separated negative signs like "– 554" -> "−554"
-    norm_line = _SPACE_MINUS_RE.sub(r"−", line.rstrip())
-    if not norm_line.strip():
+    raw_line = _DOT_LEADER_RE.sub("   ", line.rstrip())
+    if not raw_line.strip():
         return "", None
 
-    # Tokenize from right to left on whitespace
-    tokens = list(re.finditer(r"\S+", norm_line))
-    if not tokens:
-        return "", None
+    def _scan_right(text: str) -> tuple[list[tuple[int, str, float]], str]:
+        tokens = list(re.finditer(r"\S+", text))
+        found: list[tuple[int, str, float]] = []
+        idx = len(tokens) - 1
+        while idx >= 0 and len(found) < expected_cols:
+            tok_str = tokens[idx].group(0)
+            parsed = parse_printed_number(tok_str)
+            if parsed is None or parsed.percent:
+                break
+            found.append((tokens[idx].start(), tok_str, parsed.preferred_reading))
+            idx -= 1
+        return found, text
 
-    found_right: list[tuple[int, str, float]] = []
-    idx = len(tokens) - 1
-    while idx >= 0 and len(found_right) < expected_cols:
-        tok_str = tokens[idx].group(0)
-        parsed = parse_printed_number(tok_str)
-        if parsed is None or parsed.percent:
-            break
-        found_right.append((tokens[idx].start(), tok_str, parsed.preferred_reading))
-        idx -= 1
+    # Try exact whitespace tokenization first so tight 5-col nil dashes ("- 114,603")
+    # are not merged into a single negative number; only fall back to space-minus
+    # joining ("– 554" -> "−554") when exact tokenization yields fewer than expected_cols.
+    found_right, used_line = _scan_right(raw_line)
+    if len(found_right) < expected_cols:
+        norm_line = _SPACE_MINUS_RE.sub("−", raw_line)
+        if norm_line != raw_line:
+            found_alt, alt_line = _scan_right(norm_line)
+            if len(found_alt) >= expected_cols:
+                found_right, used_line = found_alt, alt_line
 
     if len(found_right) < expected_cols:
-        return norm_line.strip(), None
+        return raw_line.strip(), None
 
     found_right.reverse()
     first_val_pos = found_right[0][0]
-    raw_label = norm_line[:first_val_pos].strip()
+    raw_label = used_line[:first_val_pos].strip()
 
-    # Strip inline "(note 42)" and trailing Note-column token ("3", "4(a)", "14(b)")
+    # Strip inline "(note 42)" and trailing Note-column token ("3", "4(a)", "21(a)(i)")
     raw_label = _NOTE_PAREN_RE.sub("", raw_label).strip()
     raw_label = _TRAILING_NOTE_REF_RE.sub("", raw_label).strip()
 
@@ -595,7 +723,14 @@ def _parse_statement_pages(
                 pending_label = []
                 continue
             if _STOP_NOTES_RE.match(stripped) or (
-                stmt_kind == "pnl" and not pending_label and _STOP_PNL_SECTION_RE.match(stripped)
+                stmt_kind == "pnl"
+                and (
+                    (not pending_label and _STOP_PNL_SECTION_RE.match(stripped))
+                    or (
+                        pending_label
+                        and _STOP_PNL_SECTION_RE.match(" ".join(pending_label + [stripped]))
+                    )
+                )
             ):
                 stop_hit = True
                 break
@@ -673,33 +808,40 @@ def _parse_statement_pages(
                     }
                 )
             else:
-                # Check if this is a section header
+                # Check if this line (or a 2-line wrapped header like "NON-CURRENT\n LIABILITIES")
+                # is a section header
                 matched_sec = False
-                for sec_slug, sec_pat in _SECTION_HEADERS:
-                    if sec_pat.match(stripped):
-                        active_section = sec_slug
-                        active_section_label = stripped
-                        pending_label = []
-                        parsed_rows.append(
-                            {
-                                "concept": f"pdf:{stmt_kind}:{sec_slug}:header",
-                                "label": stripped,
-                                "depth": 0,
-                                "is_abstract": True,
-                                "is_total": False,
-                                "parent_concept": "",
-                                "values": [],
-                                "_section": sec_slug,
-                                "_unlabeled": False,
-                                "_nums": [],
-                            }
-                        )
-                        matched_sec = True
+                sec_candidates = [stripped]
+                if pending_label and len(pending_label) <= 2:
+                    sec_candidates.append(" ".join(pending_label + [stripped]))
+                for cand_sec in sec_candidates:
+                    for sec_slug, sec_pat in _SECTION_HEADERS:
+                        if sec_pat.match(cand_sec):
+                            active_section = sec_slug
+                            active_section_label = cand_sec
+                            pending_label = []
+                            parsed_rows.append(
+                                {
+                                    "concept": f"pdf:{stmt_kind}:{sec_slug}:header",
+                                    "label": cand_sec,
+                                    "depth": 0,
+                                    "is_abstract": True,
+                                    "is_total": False,
+                                    "parent_concept": "",
+                                    "values": [],
+                                    "_section": sec_slug,
+                                    "_unlabeled": False,
+                                    "_nums": [],
+                                }
+                            )
+                            matched_sec = True
+                            break
+                    if matched_sec:
                         break
                 if matched_sec:
                     continue
 
-                if not in_body and ln_idx < 14:
+                if page_idx == 0 and not in_body and ln_idx < 14:
                     continue
                 if _HEADER_NOISE_RE.match(stripped) or len(stripped) > 100:
                     pending_label = []
@@ -833,6 +975,55 @@ def has_any_xbrl_statement_tree(
     return False
 
 
+_OFFERING_APP1_START_RE = re.compile(
+    r"(?:appendix\s+i\b.*accountant['’]?s?['’]?\s+report"
+    r"|accountant['’]?s?['’]?\s+report\s+on\s+historical\s+financial\s+information)",
+    re.I,
+)
+_OFFERING_APP1_END_RE = re.compile(
+    r"(?:(?:^|\n)\s*(?:ii\.?\s+)?notes\s+to\s+the\s+historical\s+financial\s+information\b"
+    r"|\bappendix\s+ii\b)",
+    re.I,
+)
+
+
+def _slice_offering_appendix_i_sections(
+    sections: Sequence[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Slice an offering prospectus PDF strictly to Appendix I Accountant's Report primary pages."""
+    start_idx: int | None = None
+    for idx, (_loc, text) in enumerate(sections):
+        if not text:
+            continue
+        non_empty = [
+            ln.strip()
+            for ln in text.splitlines()[:10]
+            if ln.strip() and not ln.strip().startswith("<!--")
+        ]
+        head_top = " ".join(non_empty[:4])
+        if not head_top:
+            continue
+        # Skip Table of Contents pages ("APPENDIX I ... I-1")
+        if "...." in text[:1500] or ". . ." in text[:1500] or "contents" in head_top.lower():
+            continue
+        if _OFFERING_APP1_START_RE.search(head_top):
+            start_idx = idx
+            break
+    if start_idx is None:
+        return []
+    out: list[tuple[str, str]] = []
+    for loc, text in sections[start_idx : start_idx + 25]:
+        top_lines = "\n".join(
+            ln.strip()
+            for ln in (text or "").splitlines()[:8]
+            if ln.strip() and not ln.strip().startswith("<!--")
+        )
+        if out and _OFFERING_APP1_END_RE.search(top_lines):
+            break
+        out.append((loc, text))
+    return out
+
+
 def extract_pdf_statement_tree(
     sections: Sequence[tuple[str, str]],
     *,
@@ -856,6 +1047,12 @@ def extract_pdf_statement_tree(
     clean_filing = sanitize_filed_date(filing_date)
     if not clean_filing:
         return None
+
+    is_offering = (form_family or "").strip().lower() == "offering"
+    if is_offering:
+        sections = _slice_offering_appendix_i_sections(sections)
+        if not sections:
+            return None
 
     # Discover candidate statement page groups (explicitly preferring IFRS over PRC GAAP)
     candidates: dict[str, list[tuple[int, int, int]]] = {"pnl": [], "bs": [], "cf": []}
@@ -931,18 +1128,30 @@ def extract_pdf_statement_tree(
     if not statements:
         return None
 
-    # Drop any individual value cells whose inferred end date exceeds filing_date by > 7 days
+    # Drop any individual value cells whose inferred end date exceeds filing_date by > 7 days.
+    # For `offering` prospectuses (Accountant's Reports), full-table tie-out has already verified
+    # across all printed columns; emit audited FY-end columns only (`12M` for flow, `fy_end_month`
+    # for BS) so stub columns (`6M`/`8M`/`9M`) never collide with post-IPO H1/FY or half-year schemes.
+    fy_month_str = f"-{max(1, min(12, int(fy_end_month or 12))):02d}-"
     for kind in list(statements.keys()):
         kept_rows: list[dict[str, Any]] = []
         for r in statements[kind].get("rows") or ():
             if r.get("is_abstract"):
                 kept_rows.append(r)
                 continue
-            valid_vals = [
-                v
-                for v in (r.get("values") or ())
-                if not _exceeds_filing_date(str(v.get("end") or ""), clean_filing)
-            ]
+            valid_vals = []
+            for v in r.get("values") or ():
+                v_end = str(v.get("end") or "")
+                if _exceeds_filing_date(v_end, clean_filing):
+                    continue
+                if is_offering:
+                    v_dur = str(v.get("duration") or "")
+                    if kind == "bs":
+                        if fy_month_str not in v_end:
+                            continue
+                    elif v_dur != "12M":
+                        continue
+                valid_vals.append(v)
             if valid_vals:
                 kept_rows.append({**r, "values": valid_vals})
         if any(not r.get("is_abstract") for r in kept_rows):
@@ -993,18 +1202,46 @@ def sync_pdf_statement_trees_for_company(
     max_filings: int = 12,
 ) -> int:
     """Extract Contract A statement trees from periodic PDF filings for `company`."""
-    rows = store.conn.execute(
+    rows = list(
+        store.conn.execute(
+            """
+            SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256, warnings_json
+            FROM documents
+            WHERE source_key = ?
+              AND LOWER(source_mime) LIKE '%pdf%'
+              AND form_family IN ('annual_report', 'interim_report', 'quarterly_report', 'results_release')
+            ORDER BY filing_date DESC, document_id DESC
+            LIMIT ?
+            """,
+            (company.source_key, max(1, int(max_filings))),
+        ).fetchall()
+    )
+    # Also include up to 2 most-recent substantial offering PDFs (e.g. HKEX GLOBAL OFFERING
+    # prospectuses with Appendix I Accountant's Report) so post-IPO releases never evict them.
+    offering_rows = store.conn.execute(
         """
-        SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256
+        SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256, warnings_json
         FROM documents
         WHERE source_key = ?
           AND LOWER(source_mime) LIKE '%pdf%'
-          AND form_family IN ('annual_report', 'interim_report', 'quarterly_report', 'results_release')
-        ORDER BY filing_date DESC, document_id DESC
-        LIMIT ?
+          AND form_family = 'offering'
+          AND COALESCE(page_count, 0) >= 20
+        ORDER BY filing_date DESC, COALESCE(page_count, 0) DESC, document_id DESC
+        LIMIT 2
         """,
-        (company.source_key, max(1, int(max_filings))),
+        (company.source_key,),
     ).fetchall()
+    seen_doc_ids = {str(r["document_id"]) for r in rows}
+    for orow in offering_rows:
+        oid = str(orow["document_id"])
+        if oid in seen_doc_ids:
+            continue
+        # Avoid repeatedly re-scanning non-HKEX or unparseable offering PDFs on every sync loop
+        warn_raw = str(orow["warnings_json"] or "")
+        if "pdf_statements:quarantined_no_verified_tables" in warn_raw:
+            continue
+        rows.append(orow)
+        seen_doc_ids.add(oid)
 
     default_ccy = ""
     if company.exchange.upper() in {"XASX", "ASX"} or company.ticker.upper().endswith(".AX"):
