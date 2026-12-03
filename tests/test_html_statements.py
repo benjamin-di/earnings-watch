@@ -201,3 +201,61 @@ Years ended December 31, 2025, 2024 and 2023
     a_pnl = stitch_as_reported_statement([tree], statement="pnl", periodicity="annual")
     assert a_pnl["periods"] == ["FY2025", "FY2024", "FY2023"]
     assert a_pnl["period_meta"]["FY2025"]["tie_out"] == "pass"
+
+
+def test_html_statements_424b4_merges_annual_and_longer_interim_tables() -> None:
+    """When a 424B4 has both audited annual and a longer condensed interim table, both cadences survive."""
+    md = """
+Acme Semi Inc. and Subsidiaries
+
+Consolidated Statements of Comprehensive Income (Loss)
+
+Years ended December 31, 2025, 2024 and 2023
+
+| (In millions of Korean won, except per share information) | Notes | 2025 |  | 2024 |  | 2023 |  |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Revenue | 4 | W | 97,146,675 | W | 66,192,960 | W | 32,765,719 |
+| Cost of sales | 26 |  | 38,455,885 |  | 34,364,814 |  | 33,299,167 |
+| Gross profit (loss) |  |  | 58,690,790 |  | 31,828,146 |  | (533,448) |
+| Selling and administrative expenses | 25 |  | 5,018,834 |  | 3,924,486 |  | 3,446,158 |
+| Research and development expenses | 25 |  | 6,465,637 |  | 4,436,341 |  | 3,750,707 |
+| Operating profit (loss) |  |  | 47,206,319 |  | 23,467,319 |  | (7,730,313) |
+| Profit (loss) before income tax |  |  | 50,465,552 |  | 23,885,350 |  | (11,657,816) |
+| Income tax expense (benefits) | 29 |  | 7,517,650 |  | 4,088,448 |  | (2,520,269) |
+| Profit (loss) for the year |  | W | 42,947,902 | W | 19,796,902 | W | (9,137,547) |
+
+Acme Semi Inc. and Subsidiaries
+
+Condensed Consolidated Interim Statements of Comprehensive Income
+
+Three-month periods ended March 31, 2026 and 2025
+
+| (In millions of Korean won, except per share information) | Notes | 2026 |  | 2025 |  |
+| --- | --- | --- | --- | --- | --- |
+| (Unaudited) |  |  |  |  |  |
+| Revenue | 4 | W | 22,000,000 | W | 17,639,100 |
+| Cost of sales | 18 |  | 9,000,000 |  | 7,500,000 |
+| Gross profit |  |  | 13,000,000 |  | 10,139,100 |
+| Selling and administrative expenses | 17 |  | 1,500,000 |  | 1,200,000 |
+| Research and development expenses | 17 |  | 1,500,000 |  | 1,500,000 |
+| Operating profit |  |  | 10,000,000 |  | 7,439,100 |
+| Other operating income | 19 |  | 200,000 |  | 100,000 |
+| Profit before income tax |  |  | 10,200,000 |  | 7,539,100 |
+| Income tax expense | 20 |  | 2,200,000 |  | 1,539,100 |
+| Profit for the period |  | W | 8,000,000 | W | 6,000,000 |
+"""
+    tree = extract_html_statement_tree(
+        [("section:document", md)],
+        document_id="doc-424b4-kr-both",
+        source_key="acme-kr",
+        form_type="424B4",
+        form_family="offering",
+        filing_date="2026-07-10",
+    )
+    assert tree is not None
+    a_pnl = stitch_as_reported_statement([tree], statement="pnl", periodicity="annual")
+    q_pnl = stitch_as_reported_statement([tree], statement="pnl", periodicity="quarterly")
+    assert a_pnl["periods"] == ["FY2025", "FY2024", "FY2023"]
+    assert a_pnl["period_meta"]["FY2025"]["tie_out"] == "pass"
+    assert q_pnl["periods"] == ["2026-Q1", "2025-Q1"]
+    assert q_pnl["period_meta"]["2026-Q1"]["tie_out"] == "pass"

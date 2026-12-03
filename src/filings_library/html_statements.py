@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-HTML_TREE_EXTRACTOR_VERSION = "html-table-2"
+HTML_TREE_EXTRACTOR_VERSION = "html-table-3"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _SPACER_TOKENS = frozenset({"", "$", "w", "₩", "€", "£", "¥", "us$", "hk$", "a$", "krw", "usd"})
@@ -540,6 +540,60 @@ def _parse_html_statement_group(
     }
 
 
+_INTERIM_TITLE_RE = re.compile(r"\b(?:interim|condensed)\b", re.I)
+
+
+def _merge_html_statement_periods(
+    primary: dict[str, Any],
+    secondary: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge non-overlapping period values from a secondary statement (e.g. interim) into primary (audited annual)."""
+    if (primary.get("unit") or "").upper() != (secondary.get("unit") or "").upper():
+        return primary
+    primary_rows = primary.get("rows") or []
+    by_concept: dict[str, dict[str, Any]] = {
+        str(r.get("concept") or ""): r
+        for r in primary_rows
+        if not r.get("is_abstract") and r.get("concept")
+    }
+    existing_keys_by_concept: dict[str, set[tuple[str, str]]] = {
+        c: {(str(v.get("end") or ""), str(v.get("duration") or "")) for v in (r.get("values") or ())}
+        for c, r in by_concept.items()
+    }
+    merged_any = False
+    for srow in secondary.get("rows") or ():
+        if srow.get("is_abstract"):
+            continue
+        concept = str(srow.get("concept") or "")
+        if not concept:
+            continue
+        if concept not in by_concept:
+            cloned = dict(srow)
+            cloned["values"] = list(srow.get("values") or ())
+            primary_rows.append(cloned)
+            by_concept[concept] = cloned
+            existing_keys_by_concept[concept] = {
+                (str(v.get("end") or ""), str(v.get("duration") or ""))
+                for v in cloned["values"]
+            }
+            merged_any = True
+            continue
+        seen = existing_keys_by_concept[concept]
+        for val in srow.get("values") or ():
+            key = (str(val.get("end") or ""), str(val.get("duration") or ""))
+            if key not in seen:
+                by_concept[concept].setdefault("values", []).append(val)
+                seen.add(key)
+                merged_any = True
+    if merged_any:
+        existing_calc_parents = {str(c.get("parent") or "") for c in (primary.get("calculations") or ())}
+        for calc in secondary.get("calculations") or ():
+            if str(calc.get("parent") or "") not in existing_calc_parents:
+                primary.setdefault("calculations", []).append(calc)
+                existing_calc_parents.add(str(calc.get("parent") or ""))
+    return primary
+
+
 def extract_html_statement_tree(
     sections: Sequence[tuple[str, str]],
     *,
@@ -577,13 +631,23 @@ def extract_html_statement_tree(
 
     statements: dict[str, dict[str, Any]] = {}
     for kind in ("pnl", "bs", "cf"):
-        # Prefer the largest table group (skips brief MD&A summary snippets in 424B4)
+        # Prefer audited full-year statements over condensed/interim ones when a prospectus
+        # (424B4/F-1/S-1) contains both, then rank by table size; merge non-overlapping
+        # interim periods into the primary statement so neither cadence is lost.
         ranked = sorted(
             groups_by_kind[kind],
-            key=lambda item: sum(len(b["table_lines"]) for b in item[1]),
+            key=lambda item: (
+                not bool(_INTERIM_TITLE_RE.search(item[1][0]["title"])),
+                sum(len(b["table_lines"]) for b in item[1]),
+            ),
             reverse=True,
         )
+        primary: dict[str, Any] | None = None
+        primary_is_interim: bool | None = None
         for locator, grp in ranked:
+            is_interim = bool(_INTERIM_TITLE_RE.search(grp[0]["title"]))
+            if primary is not None and is_interim == primary_is_interim:
+                continue
             parsed = _parse_html_statement_group(
                 grp,
                 stmt_kind=kind,
@@ -591,9 +655,16 @@ def extract_html_statement_tree(
                 fy_end_month=fy_end_month,
                 default_currency=default_currency,
             )
-            if parsed is not None:
-                statements[kind] = parsed
+            if parsed is None:
+                continue
+            if primary is None:
+                primary = parsed
+                primary_is_interim = is_interim
+            else:
+                primary = _merge_html_statement_periods(primary, parsed)
                 break
+        if primary is not None:
+            statements[kind] = primary
 
     if not statements:
         return None

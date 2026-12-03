@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.43.4] - 2026-12-03
+
+### Fixed
+- `html_statements.extract_html_statement_tree()` (`html-table-3`) now prefers audited full-year tables over condensed/interim tables when an HTML prospectus (`424B4`/`F-1`/`S-1`) contains both, and merges non-overlapping interim periods into the primary statement tree so both annual (`FY2023`–`FY2025`) and interim (`Q1`) cadences survive (fixes SK hynix `424B4` Annual P&L and FY2024 BS).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.43.3`.
+
 ## [0.43.3] - 2026-12-03
 
 ### Fixed
