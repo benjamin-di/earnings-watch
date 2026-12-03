@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.46.4] - 2026-12-03
+
+### Fixed
+- `filings_library/esef_statements`: prune stale sibling `ESEF` statement trees for the same `(source_key, period_end)` once the active English tree is current so dual-package filers never retain outdated non-English sibling trees.
+- `filings_library/pdf_statements`: include existing cached PDF statement trees beyond `max_filings` in `sync_pdf_statement_trees_for_company` so extractor version bumps upgrade older annual and interim reports cleanly.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.3` (zero schema changes).
+
 ## [0.46.3] - 2026-12-03
 
 ### Fixed
