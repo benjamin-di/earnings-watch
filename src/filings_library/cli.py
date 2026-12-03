@@ -303,6 +303,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stmts.add_argument("--json", action="store_true", dest="as_json")
 
+    # backfill-capital
+    p_cap = sub.add_parser(
+        "backfill-capital",
+        help="Backfill bank regulatory capital (CET1, RWA, foreseeable distributions, MDA) from databooks & filings",
+    )
+    _add_common_data_args(p_cap)
+    p_cap.add_argument(
+        "--source-key",
+        default=None,
+        help="Optional source_key to restrict backfill to one bank",
+    )
+    p_cap.add_argument(
+        "--use-llm",
+        action="store_true",
+        help="Run bounded Tier 3 LLM extraction on results releases / annual reports for banks missing capital data",
+    )
+    p_cap.add_argument(
+        "--max-calls",
+        type=int,
+        default=15,
+        help="Maximum Tier 3 LLM calls for this run (default: 15)",
+    )
+    p_cap.add_argument(
+        "--max-docs-per-bank",
+        type=int,
+        default=2,
+        help="Maximum filings to inspect per bank in Tier 3 LLM mode (default: 2)",
+    )
+    p_cap.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-extraction even when cached",
+    )
+    p_cap.add_argument("--json", action="store_true", dest="as_json")
+
     # prune-statement-trees
     p_prune = sub.add_parser(
         "prune-statement-trees",
@@ -1034,6 +1069,117 @@ def _cmd_prune_statement_trees(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_backfill_capital(args: argparse.Namespace) -> int:
+    from filings_library.databook_extract import (
+        compute_databook_signature,
+        extract_databook_observations,
+        infer_default_databook_mapping,
+    )
+    from filings_library.financials import detect_template_kind
+    from filings_library.llm_financials import extract_bank_capital_for_company
+
+    store, cas = _open_store_and_cas(args.data_dir)
+    try:
+        sk_rows = store.conn.execute(
+            "SELECT source_key FROM companies ORDER BY source_key ASC"
+        ).fetchall()
+        companies = []
+        for r in sk_rows:
+            sk = str(r["source_key"])
+            if args.source_key and sk != args.source_key:
+                continue
+            comp = store.get_company(sk)
+            if comp is None:
+                continue
+            if not args.source_key:
+                existing_obs = store.list_financial_observations(sk)
+                if detect_template_kind(existing_obs) != "bank":
+                    continue
+            companies.append(comp)
+
+        async def _run() -> dict[str, Any]:
+            runner = None
+            if args.use_llm:
+                from earnings_watch.llm.runner import BudgetRunner, CliRunner
+
+                runner = BudgetRunner(
+                    CliRunner(["claude-code", "codex"]), limit=max(1, int(args.max_calls))
+                )
+
+            per_bank: dict[str, dict[str, Any]] = {}
+            errors: list[str] = []
+            for comp in companies:
+                db_written = 0
+                llm_summary: dict[str, Any] = {}
+                try:
+                    db_docs = store.conn.execute(
+                        """
+                        SELECT document_id, filing_date, source_sha256
+                        FROM documents
+                        WHERE source_key = ?
+                          AND LOWER(source_mime) LIKE '%spreadsheetml%'
+                        ORDER BY
+                          CASE WHEN filing_date = 'undated' OR filing_date = '' THEN '0000-00-00' ELSE filing_date END DESC,
+                          created_at DESC
+                        LIMIT 2
+                        """,
+                        (comp.source_key,),
+                    ).fetchall()
+                    for db_doc in db_docs:
+                        sha = str(db_doc["source_sha256"] or "")
+                        if not (sha and cas.has(sha)):
+                            continue
+                        raw_xlsx = cas.get_bytes(sha)
+                        if not raw_xlsx.startswith(b"PK"):
+                            continue
+                        sig = compute_databook_signature(raw_xlsx)
+                        tmpl, mapping = infer_default_databook_mapping(raw_xlsx)
+                        if mapping.get("sheets"):
+                            store.upsert_financial_mapping(
+                                comp.source_key,
+                                "databook_xlsx",
+                                signature=sig,
+                                template_kind=tmpl,
+                                mapping=mapping,
+                            )
+                            obs = extract_databook_observations(
+                                raw_xlsx,
+                                source_key=comp.source_key,
+                                mapping=mapping,
+                                document_id=str(db_doc["document_id"]),
+                                filed_date=str(db_doc["filing_date"] or ""),
+                                fy_end_month=comp.fy_end_month,
+                            )
+                            if obs:
+                                db_written += store.upsert_financial_observations(obs)
+                except Exception as exc:
+                    errors.append(f"{comp.source_key}/databook: {exc}")
+
+                if runner is not None:
+                    try:
+                        llm_summary = await extract_bank_capital_for_company(
+                            store,
+                            comp,
+                            runner=runner,
+                            max_documents=max(1, int(args.max_docs_per_bank)),
+                            force=bool(args.force),
+                        )
+                    except Exception as exc:
+                        errors.append(f"{comp.source_key}/llm: {exc}")
+
+                per_bank[comp.source_key] = {
+                    "databook_observations": db_written,
+                    **llm_summary,
+                }
+            return {"banks_scanned": len(companies), "per_bank": per_bank, "errors": errors}
+
+        payload = asyncio.run(_run())
+        _print_output(payload, as_json=args.as_json)
+        return 0
+    finally:
+        store.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1047,6 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "rebuild-fts": _cmd_rebuild_fts,
         "backfill-capital-returns": _cmd_backfill_capital_returns,
         "backfill-statements": _cmd_backfill_statements,
+        "backfill-capital": _cmd_backfill_capital,
         "prune-statement-trees": _cmd_prune_statement_trees,
         "repair-asx-html": _cmd_repair_asx_html,
         "backup": _cmd_backup,

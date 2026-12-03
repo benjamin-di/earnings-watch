@@ -1320,7 +1320,16 @@ export function renderRatiosValuationPaneHtml(
         ? { k: "Total Shareholder Yield", v: `${Number(valuation.total_shareholder_yield_pct).toFixed(2)}%`, sub: "Dividend + Buyback" }
         : null,
       valuation.cet1_ratio_pct != null
-        ? { k: "CET1 Ratio", v: `${Number(valuation.cet1_ratio_pct).toFixed(2)}%`, sub: valuation.cet1_capital != null ? `CET1 ${formatCompactMoney(valuation.cet1_capital, ccy)}` : "Reported" }
+        ? {
+            k: "CET1 Ratio",
+            v: `${Number(valuation.cet1_ratio_pct).toFixed(2)}%`,
+            sub:
+              valuation.cet1_mda_headroom_bps != null
+                ? `${valuation.cet1_mda_headroom_bps >= 0 ? "+" : ""}${Math.round(valuation.cet1_mda_headroom_bps)} bps vs MDA`
+                : valuation.cet1_capital != null
+                  ? `CET1 ${formatCompactMoney(valuation.cet1_capital, ccy)}`
+                  : "Reported",
+          }
         : null,
     ].filter(Boolean);
 
@@ -1343,8 +1352,14 @@ export function renderRatiosValuationPaneHtml(
       valuation.tangible_book_value != null
         ? { lbl: "Tangible Book Value (TBV)", val: formatCompactMoney(valuation.tangible_book_value, ccy), cls: "fin-bridge-subtotal" }
         : null,
+      valuation.foreseeable_distributions != null && valuation.foreseeable_distributions > 0
+        ? { lbl: "Less: Foreseeable Distributions (Dividends & Buybacks)", val: `(${formatCompactMoney(valuation.foreseeable_distributions, ccy)})`, cls: "" }
+        : null,
+      valuation.tangible_book_value_ex_distributions != null
+        ? { lbl: "TBV ex Foreseeable Distributions", val: formatCompactMoney(valuation.tangible_book_value_ex_distributions, ccy), cls: "fin-bridge-subtotal" }
+        : null,
       valuation.cet1_capital != null
-        ? { lbl: "± Net Regulatory Adjustments & Foreseeable Distributions", val: valuation.net_regulatory_adjustments != null ? formatCompactMoney(valuation.net_regulatory_adjustments, ccy) : "—", cls: "" }
+        ? { lbl: valuation.foreseeable_distributions != null ? "± Net Regulatory Adjustments" : "± Net Regulatory Adjustments & Foreseeable Distributions", val: valuation.net_regulatory_adjustments != null ? formatCompactMoney(valuation.net_regulatory_adjustments, ccy) : "—", cls: "" }
         : { lbl: "± Regulatory Adjustments & Foreseeable Distributions → CET1", val: "Pending Pillar 3 / Capital note", cls: "fin-bridge-muted" },
       valuation.cet1_capital != null
         ? { lbl: "CET1 Capital (Regulatory)", val: formatCompactMoney(valuation.cet1_capital, ccy), cls: "fin-bridge-subtotal" }

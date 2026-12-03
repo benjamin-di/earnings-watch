@@ -119,7 +119,25 @@ BANK_METRICS: tuple[MetricSpec, ...] = (
     MetricSpec("rwa", "Risk-Weighted Assets (RWA)", "capital", is_flow=False),
     MetricSpec("cet1_capital", "CET1 Capital", "capital", is_flow=False),
     MetricSpec("cet1_ratio", "CET1 Ratio", "capital", is_flow=False, is_ratio=True),
+    MetricSpec(
+        "foreseeable_distributions",
+        "Foreseeable Distributions (CET1 Deduction)",
+        "capital",
+        is_flow=False,
+    ),
+    MetricSpec("tier1_capital", "Tier 1 Capital", "capital", is_flow=False),
     MetricSpec("tier1_ratio", "Tier 1 Ratio", "capital", is_flow=False, is_ratio=True),
+    MetricSpec(
+        "total_capital_ratio", "Total Capital Ratio", "capital", is_flow=False, is_ratio=True
+    ),
+    MetricSpec("leverage_ratio", "Leverage Ratio", "capital", is_flow=False, is_ratio=True),
+    MetricSpec(
+        "cet1_mda_requirement",
+        "CET1 MDA Requirement (SREP)",
+        "capital",
+        is_flow=False,
+        is_ratio=True,
+    ),
     MetricSpec("cost_to_income", "Cost / Income Ratio", "capital", is_flow=True, is_ratio=True),
     MetricSpec("nim", "Net Interest Margin (NIM)", "capital", is_flow=True, is_ratio=True),
     MetricSpec("cost_of_risk", "Cost of Risk (CoR)", "capital", is_flow=True, is_ratio=True),
@@ -137,6 +155,9 @@ BANK_SIGNAL_METRICS: frozenset[str] = frozenset(
         "rwa",
         "cet1_capital",
         "cet1_ratio",
+        "tier1_capital",
+        "total_capital_ratio",
+        "leverage_ratio",
         "npl_ratio",
         "cost_of_risk",
         "nim",
@@ -579,6 +600,59 @@ def evaluate_statement_checks(
                         f"{p}: Gross Profit = Revenue - COGS"
                         if diff_pct <= tolerance_pct
                         else f"{p}: Gross Profit differs from Revenue - COGS by {diff_pct * 100:.2f}%"
+                    ),
+                }
+            )
+
+        # 3. Bank CET1 capital tie-out: CET1 Capital / RWA ≈ CET1 Ratio (within 30 bps)
+        cet1_cap = _val("cet1_capital", p)
+        rwa = _val("rwa", p)
+        cet1_rat = _val("cet1_ratio", p)
+        if (
+            cet1_cap is not None
+            and rwa is not None
+            and cet1_rat is not None
+            and rwa > 0
+            and cet1_cap > 0
+        ):
+            rat_dec = cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat
+            implied = cet1_cap / rwa
+            diff_bps = abs(implied - rat_dec) * 10_000.0
+            checks.append(
+                {
+                    "check_id": "bank_cet1_ratio_tieout",
+                    "period": p,
+                    "status": "pass" if diff_bps <= 30.0 else "warn",
+                    "expected": round(rat_dec * 100.0, 2),
+                    "actual": round(implied * 100.0, 2),
+                    "diff_pct": round(diff_bps / 100.0, 3),
+                    "message": (
+                        f"{p}: CET1 Capital / RWA ({implied * 100:.2f}%) matches CET1 Ratio ({rat_dec * 100:.2f}%)"
+                        if diff_bps <= 30.0
+                        else f"{p}: CET1 Capital / RWA ({implied * 100:.2f}%) differs from CET1 Ratio ({rat_dec * 100:.2f}%) by {diff_bps:.0f} bps"
+                    ),
+                }
+            )
+
+        # 4. Bank Tier 1 capital tie-out: Tier 1 Capital / RWA ≈ Tier 1 Ratio (within 30 bps)
+        t1_cap = _val("tier1_capital", p)
+        t1_rat = _val("tier1_ratio", p)
+        if t1_cap is not None and rwa is not None and t1_rat is not None and rwa > 0 and t1_cap > 0:
+            t1_dec = t1_rat / 100.0 if t1_rat > 1.0 else t1_rat
+            t1_implied = t1_cap / rwa
+            t1_diff_bps = abs(t1_implied - t1_dec) * 10_000.0
+            checks.append(
+                {
+                    "check_id": "bank_tier1_ratio_tieout",
+                    "period": p,
+                    "status": "pass" if t1_diff_bps <= 30.0 else "warn",
+                    "expected": round(t1_dec * 100.0, 2),
+                    "actual": round(t1_implied * 100.0, 2),
+                    "diff_pct": round(t1_diff_bps / 100.0, 3),
+                    "message": (
+                        f"{p}: Tier 1 Capital / RWA ({t1_implied * 100:.2f}%) matches Tier 1 Ratio ({t1_dec * 100:.2f}%)"
+                        if t1_diff_bps <= 30.0
+                        else f"{p}: Tier 1 Capital / RWA ({t1_implied * 100:.2f}%) differs from Tier 1 Ratio ({t1_dec * 100:.2f}%) by {t1_diff_bps:.0f} bps"
                     ),
                 }
             )
@@ -1201,6 +1275,29 @@ def build_ratios_and_valuation_inputs(
                         break
             if cet1_cap is None and cet1_rat is not None and rwa_v is not None and rwa_v > 0:
                 cet1_cap = round((cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * rwa_v, 2)
+            foreseeable_raw = _val("foreseeable_distributions", bp)
+            foreseeable_v = abs(foreseeable_raw) if foreseeable_raw is not None else None
+            mda_raw = _val("cet1_mda_requirement", bp)
+            if mda_raw is None:
+                for p_cand in ratios_periods:
+                    if _val("cet1_mda_requirement", p_cand) is not None:
+                        mda_raw = _val("cet1_mda_requirement", p_cand)
+                        break
+            cet1_pct = (
+                round(cet1_rat * 100.0, 2)
+                if (cet1_rat is not None and 0 < cet1_rat <= 1.0)
+                else (round(cet1_rat, 2) if cet1_rat is not None else None)
+            )
+            mda_pct = (
+                round(mda_raw * 100.0, 2)
+                if (mda_raw is not None and 0 < mda_raw <= 1.0)
+                else (round(mda_raw, 2) if mda_raw is not None else None)
+            )
+            mda_headroom_bps = (
+                round((cet1_pct - mda_pct) * 100.0)
+                if (cet1_pct is not None and mda_pct is not None)
+                else None
+            )
             bank_val_inputs = {
                 "template": "bank",
                 "currency": str(latest_bridge.get("currency") or ""),
@@ -1215,12 +1312,10 @@ def build_ratios_and_valuation_inputs(
                 "tangible_book_value": latest_bridge.get("tangible_book_value"),
                 "cet1_capital": cet1_cap,
                 "rwa": rwa_v,
-                "cet1_ratio_pct": (
-                    round(cet1_rat * 100.0, 2)
-                    if (cet1_rat is not None and 0 < cet1_rat <= 1.0)
-                    else (round(cet1_rat, 2) if cet1_rat is not None else None)
-                ),
-                "foreseeable_distributions": None,
+                "cet1_ratio_pct": cet1_pct,
+                "cet1_mda_requirement_pct": mda_pct,
+                "cet1_mda_headroom_bps": mda_headroom_bps,
+                "foreseeable_distributions": foreseeable_v,
                 "net_income": latest_ni,
                 "net_income_period": latest_ni_period,
             }
@@ -2094,9 +2189,13 @@ def compute_bank_valuation(
         else None
     )
 
+    tbv_ex_dist: float | None = None
+    if isinstance(tbv, (int, float)) and isinstance(foreseeable, (int, float)):
+        tbv_ex_dist = round(float(tbv) - abs(float(foreseeable)), 2)
+
     net_reg_adj: float | None = None
     if isinstance(cet1_cap, (int, float)) and isinstance(tbv, (int, float)):
-        net_reg_adj = round(float(cet1_cap) - float(tbv) + float(foreseeable or 0.0), 2)
+        net_reg_adj = round(float(cet1_cap) - float(tbv) + abs(float(foreseeable or 0.0)), 2)
 
     # Buyback yield (active 12M authorization converted to reporting currency if needed)
     bb_yield_pct: float | None = None
@@ -2144,9 +2243,12 @@ def compute_bank_valuation(
         "book_value": bv,
         "intangibles": valuation_inputs.get("intangibles"),
         "tangible_book_value": tbv,
+        "tangible_book_value_ex_distributions": tbv_ex_dist,
         "cet1_capital": cet1_cap,
         "rwa": valuation_inputs.get("rwa"),
         "cet1_ratio_pct": valuation_inputs.get("cet1_ratio_pct"),
+        "cet1_mda_requirement_pct": valuation_inputs.get("cet1_mda_requirement_pct"),
+        "cet1_mda_headroom_bps": valuation_inputs.get("cet1_mda_headroom_bps"),
         "foreseeable_distributions": foreseeable,
         "net_regulatory_adjustments": net_reg_adj,
         "p_to_bv": p_to_bv,

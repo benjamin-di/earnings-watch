@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel, Field
 
 from filings_library.financials import (
     BANK_METRICS,
@@ -17,9 +20,51 @@ from filings_library.financials import (
     sanitize_filed_date,
 )
 
+if TYPE_CHECKING:
+    from earnings_watch.llm.runner import AgentRunner
+    from filings_library.models import CompanyTarget
+    from filings_library.store import FilingsStore
+
 DEFAULT_TIER3_MAX_CALLS_PER_RUN = 15
+BANK_CAPITAL_EXTRACTOR_VERSION = "llm-bank-capital-1"
+BANK_CAPITAL_METRICS: tuple[str, ...] = (
+    "cet1_capital",
+    "rwa",
+    "cet1_ratio",
+    "foreseeable_distributions",
+    "tier1_capital",
+    "tier1_ratio",
+    "total_capital_ratio",
+    "leverage_ratio",
+    "cet1_mda_requirement",
+)
+_CAPITAL_KEYWORD_RE = re.compile(
+    r"\b(?:cet\s*1|common\s+equity\s+tier\s+[1i]|risk[\s-]+weighted|rwa|trea|"
+    r"foreseeable|dividend\s+accrual|buyback|mda|srep|tier\s+[1i]\s+capital|"
+    r"total\s+capital\s+ratio|leverage\s+ratio)\b",
+    re.IGNORECASE,
+)
 _VALID_DURATIONS = frozenset({"3M", "6M", "9M", "12M", "instant"})
 _VALID_PERIODS = frozenset({"FY", "Q1", "Q2", "Q3", "Q4", "H1", "H2"})
+
+
+class BankCapitalObservationItem(BaseModel):
+    statement: str = "capital"
+    metric_key: str
+    label: str = ""
+    fiscal_year: int
+    fiscal_period: str
+    period_end: str
+    duration: str = "instant"
+    basis: str = "reported"
+    value: float
+    currency: str = ""
+    scale: int = 1
+    locator: str
+
+
+class BankCapitalExtractionPayload(BaseModel):
+    observations: list[BankCapitalObservationItem] = Field(default_factory=list)
 
 
 def build_financials_extraction_prompt(
@@ -167,3 +212,195 @@ def parse_llm_json_response(raw_text: str) -> list[dict[str, Any]]:
         return []
     items = parsed.get("observations") if isinstance(parsed, dict) else None
     return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+
+
+def select_bank_capital_sections(
+    sections: Sequence[Mapping[str, Any]],
+    *,
+    max_sections: int = 4,
+    max_chars: int = 24_000,
+) -> list[dict[str, str]]:
+    """Score and select the highest-signal capital sections from a bank filing."""
+    scored: list[tuple[int, int, str, str, str]] = []
+    for idx, sec in enumerate(sections):
+        locator = str(sec.get("locator") or "")
+        title = str(sec.get("title") or "")
+        markdown = str(sec.get("markdown") or "")
+        if not locator or not markdown:
+            continue
+        title_hits = len(_CAPITAL_KEYWORD_RE.findall(title))
+        body_hits = len(_CAPITAL_KEYWORD_RE.findall(markdown))
+        score = title_hits * 8 + body_hits
+        if score <= 0:
+            continue
+        scored.append((score, -idx, locator, title, markdown))
+
+    scored.sort(reverse=True)
+    chosen: list[dict[str, str]] = []
+    used_chars = 0
+    for _score, _neg_idx, locator, title, markdown in scored[:max_sections]:
+        remaining = max_chars - used_chars
+        if remaining < 500:
+            break
+        trimmed = markdown[:remaining]
+        chosen.append({"locator": locator, "title": title, "markdown": trimmed})
+        used_chars += len(trimmed)
+    return chosen
+
+
+def build_bank_capital_extraction_prompt(
+    *,
+    company_name: str,
+    sections: Sequence[Mapping[str, str]],
+    target_periods: Sequence[str] = ("FY2024", "FY2025", "2026Q1", "2026Q2", "2026Q3"),
+) -> str:
+    """Build a focused JSON-only prompt for bank regulatory capital & foreseeable distributions."""
+    metric_list = ", ".join(BANK_CAPITAL_METRICS)
+    section_blocks = "\n\n".join(
+        f"### LOCATOR: {s['locator']} ({s.get('title', '')})\n{s['markdown']}" for s in sections
+    )
+    return (
+        f"Extract regulatory capital metrics and foreseeable distributions for {company_name}.\n"
+        f"Target periods: {', '.join(target_periods)}.\n"
+        f"Allowed metric_keys (all statement='capital', duration='instant'): {metric_list}.\n"
+        "Definitions:\n"
+        "- cet1_capital: Common Equity Tier 1 (CET1) regulatory capital (transitional default; base currency units).\n"
+        "- rwa: Total Risk-Weighted Assets / Total Risk Exposure Amount (TREA) in base currency units.\n"
+        "- cet1_ratio: CET1 ratio as a decimal fraction (e.g. 0.142 for 14.2%).\n"
+        "- foreseeable_distributions: Foreseeable dividends + authorised share buybacks deducted from CET1 (positive magnitude, base currency units).\n"
+        "- tier1_capital: Tier 1 regulatory capital (base currency units).\n"
+        "- tier1_ratio / total_capital_ratio / leverage_ratio / cet1_mda_requirement: decimal fractions (e.g. 0.1021 for 10.21%).\n"
+        "Rules:\n"
+        '1. Return ONLY a JSON object: {"observations": [...]}.\n'
+        "2. Every observation MUST include: statement='capital', metric_key, label, fiscal_year (int), "
+        "fiscal_period (FY|Q1|Q2|Q3|Q4|H1|H2), period_end (YYYY-MM-DD), duration='instant', "
+        "basis='reported', value (raw base currency units for monetary items; decimal 0..1 for ratios), "
+        "currency (ISO code like EUR/GBP/USD or 'ratio'), scale (table scale e.g. 1000000 for millions, 1 for ratios), "
+        "and locator (exact LOCATOR string above).\n"
+        "3. Extract ONLY numbers explicitly printed in the text/tables. Never invent or interpolate.\n"
+        "4. Verify cet1_capital / rwa matches cet1_ratio before outputting.\n\n"
+        f"{section_blocks}"
+    )
+
+
+async def extract_bank_capital_for_company(
+    store: FilingsStore,
+    company: CompanyTarget,
+    *,
+    runner: AgentRunner,
+    max_documents: int = 2,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run bounded, cached Tier 3 bank capital extraction on recent filings for one bank."""
+    from earnings_watch.llm.runner import AgentTask, NotStarted
+
+    doc_rows = store.conn.execute(
+        """
+        SELECT document_id, title, form_family, filing_date, period_end
+        FROM documents
+        WHERE source_key = ?
+          AND form_family IN ('results_release', 'quarterly_report', 'interim_report', 'annual_report', 'databook')
+        ORDER BY
+          CASE form_family
+            WHEN 'results_release' THEN 0
+            WHEN 'quarterly_report' THEN 1
+            WHEN 'interim_report' THEN 2
+            WHEN 'annual_report' THEN 3
+            ELSE 4
+          END,
+          CASE WHEN filing_date = 'undated' OR filing_date = '' THEN '0000-00-00' ELSE filing_date END DESC,
+          created_at DESC
+        LIMIT ?
+        """,
+        (company.source_key, max(1, max_documents * 3)),
+    ).fetchall()
+
+    docs_processed = 0
+    docs_cached = 0
+    obs_written = 0
+    llm_calls = 0
+
+    for row in doc_rows:
+        if docs_processed >= max_documents:
+            break
+        doc_id = str(row["document_id"])
+        if not force:
+            cached = store.get_financial_mapping(
+                company.source_key, BANK_CAPITAL_EXTRACTOR_VERSION, signature=doc_id
+            )
+            if cached is not None:
+                docs_cached += 1
+                continue
+
+        raw_sections = store.get_sections(doc_id)
+        sec_dicts = [
+            {"locator": s.locator, "title": s.title, "markdown": s.markdown} for s in raw_sections
+        ]
+        selected = select_bank_capital_sections(sec_dicts)
+        if not selected:
+            continue
+
+        prompt = build_bank_capital_extraction_prompt(
+            company_name=company.name,
+            sections=selected,
+        )
+        try:
+            res = await runner.run(
+                AgentTask(
+                    system=(
+                        "You are a precision financial analyst extracting bank regulatory capital "
+                        "figures strictly from the provided filing excerpts."
+                    ),
+                    prompt=prompt,
+                    schema=BankCapitalExtractionPayload,
+                    kind="json",
+                    max_turns=1,
+                )
+            )
+        except NotStarted:
+            break
+
+        llm_calls += 2 if res.repaired else 1
+        docs_processed += 1
+
+        raw_items: list[dict[str, Any]] = []
+        if isinstance(res.parsed, BankCapitalExtractionPayload):
+            for item in res.parsed.observations:
+                d = item.model_dump()
+                if d.get("metric_key") not in BANK_CAPITAL_METRICS:
+                    continue
+                # Normalize percentage-point ratio responses (e.g. 14.2 -> 0.142)
+                if d["metric_key"].endswith("_ratio") or d["metric_key"] == "cet1_mda_requirement":
+                    v = float(d["value"])
+                    if 1.0 < abs(v) <= 100.0:
+                        d["value"] = v / 100.0
+                    d["currency"] = "ratio"
+                    d["scale"] = 1
+                raw_items.append(d)
+
+        sections_by_loc = {s["locator"]: s["markdown"] for s in selected}
+        validated = validate_llm_extracted_observations(
+            raw_items,
+            source_key=company.source_key,
+            document_id=doc_id,
+            filed_date=str(row["filing_date"] or ""),
+            sections_by_locator=sections_by_loc,
+        )
+        if validated:
+            obs_written += store.upsert_financial_observations(validated)
+
+        store.upsert_financial_mapping(
+            company.source_key,
+            BANK_CAPITAL_EXTRACTOR_VERSION,
+            signature=doc_id,
+            template_kind="bank",
+            mapping={"document_id": doc_id, "observations_written": len(validated)},
+        )
+
+    return {
+        "source_key": company.source_key,
+        "docs_processed": docs_processed,
+        "docs_cached": docs_cached,
+        "llm_calls": llm_calls,
+        "observations_written": obs_written,
+    }

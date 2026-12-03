@@ -19,8 +19,20 @@ _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 _Q_TOKEN_RE = re.compile(r"\b(?:([1-4])Q|Q([1-4]))[\s/_-]*(20\d{2}|[12]\d)\b", re.IGNORECASE)
 _FY_TOKEN_RE = re.compile(r"\b(?:FY|FULL\s*YEAR)[\s/_-]*(20\d{2}|[12]\d)\b", re.IGNORECASE)
 _H_TOKEN_RE = re.compile(r"\b(?:([12])H|H([12]))[\s/_-]*(20\d{2}|[12]\d)\b", re.IGNORECASE)
+_MON_YY_RE = re.compile(
+    r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[\s/_-]+(20\d{2}|[12]\d)\b",
+    re.IGNORECASE,
+)
 _DOT_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(20\d{2})\b")
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
+_FOOTNOTE_SUFFIX_RE = re.compile(r"(?:\s+\d+(?:\s*,\s*\d+)*|\s*\*+|\)\s*\d+)\s*$")
+
+_MON_TO_QUARTER: dict[str, tuple[str, int, int]] = {
+    "mar": ("Q1", 3, 31),
+    "jun": ("Q2", 6, 30),
+    "sep": ("Q3", 9, 30),
+    "dec": ("FY", 12, 31),
+}
 
 _QUARTER_WORD_MAP: dict[str, str] = {
     "first quarter": "Q1",
@@ -96,8 +108,97 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     "customer deposits": ("customer_deposits", "Customer Deposits", "bs", False),
     "deposits (amortised cost)": ("customer_deposits", "Deposits (Amortised Cost)", "bs", False),
     "cet1 ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "cet1 ratio (%)": ("cet1_ratio", "CET1 Ratio", "capital", True),
     "common equity tier 1 ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "common equity tier 1 capital ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "common equity tier i capital ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "common equity tier 1 (cet1) ratio - phase in": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "common equity tier 1 (cet1) ratio - fully loaded": (
+        "cet1_ratio",
+        "CET1 Ratio",
+        "capital",
+        True,
+    ),
+    "cet 1 (transitional) ratio (regulatory)": ("cet1_ratio", "CET1 Ratio", "capital", True),
     "cet1 ratio (fully loaded)": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "cet1 ratio (transitional)": ("cet1_ratio", "CET1 Ratio", "capital", True),
+    "cet1 capital": ("cet1_capital", "CET1 Capital", "capital", False),
+    "common equity tier 1 capital": ("cet1_capital", "CET1 Capital", "capital", False),
+    "common equity tier i capital": ("cet1_capital", "CET1 Capital", "capital", False),
+    "common equity tier 1 (cet1) capital": ("cet1_capital", "CET1 Capital", "capital", False),
+    "common equity tier 1 (cet1), eop": ("cet1_capital", "CET1 Capital", "capital", False),
+    "transitional common equity tier 1 (cet1)": ("cet1_capital", "CET1 Capital", "capital", False),
+    "tier 1 capital": ("tier1_capital", "Tier 1 Capital", "capital", False),
+    "tier i capital": ("tier1_capital", "Tier 1 Capital", "capital", False),
+    "tier 1 ratio": ("tier1_ratio", "Tier 1 Ratio", "capital", True),
+    "tier 1 ratio (%)": ("tier1_ratio", "Tier 1 Ratio", "capital", True),
+    "tier 1 capital ratio": ("tier1_ratio", "Tier 1 Ratio", "capital", True),
+    "tier i capital ratio": ("tier1_ratio", "Tier 1 Ratio", "capital", True),
+    "total capital ratio": ("total_capital_ratio", "Total Capital Ratio", "capital", True),
+    "total capital ratio (%)": ("total_capital_ratio", "Total Capital Ratio", "capital", True),
+    "total capital ratio - phase in": (
+        "total_capital_ratio",
+        "Total Capital Ratio",
+        "capital",
+        True,
+    ),
+    "total capital ratio - fully loaded": (
+        "total_capital_ratio",
+        "Total Capital Ratio",
+        "capital",
+        True,
+    ),
+    "total capital (transitional) ratio (regulatory)": (
+        "total_capital_ratio",
+        "Total Capital Ratio",
+        "capital",
+        True,
+    ),
+    "leverage ratio": ("leverage_ratio", "Leverage Ratio", "capital", True),
+    "leverage ratio (%)": ("leverage_ratio", "Leverage Ratio", "capital", True),
+    "leverage ratio - transitional definition": (
+        "leverage_ratio",
+        "Leverage Ratio",
+        "capital",
+        True,
+    ),
+    "leverage ratio - fully phased": ("leverage_ratio", "Leverage Ratio", "capital", True),
+    "foreseeable distributions": (
+        "foreseeable_distributions",
+        "Foreseeable Distributions (CET1 Deduction)",
+        "capital",
+        False,
+    ),
+    "foreseeable dividend": (
+        "foreseeable_distributions",
+        "Foreseeable Distributions (CET1 Deduction)",
+        "capital",
+        False,
+    ),
+    "foreseeable dividends": (
+        "foreseeable_distributions",
+        "Foreseeable Distributions (CET1 Deduction)",
+        "capital",
+        False,
+    ),
+    "accrual for pay-out, potential at1 coupons and effects from at1 buybacks and redemptions": (
+        "foreseeable_distributions",
+        "Foreseeable Distributions (CET1 Deduction)",
+        "capital",
+        False,
+    ),
+    "cet1 mda requirement": (
+        "cet1_mda_requirement",
+        "CET1 MDA Requirement (SREP)",
+        "capital",
+        True,
+    ),
+    "mda requirement": (
+        "cet1_mda_requirement",
+        "CET1 MDA Requirement (SREP)",
+        "capital",
+        True,
+    ),
     "cost/income ratio": ("cost_to_income", "Cost / Income Ratio", "capital", True),
     "cost / income": ("cost_to_income", "Cost / Income Ratio", "capital", True),
     "cost/income ratio (excl. compulsory contributions)": (
@@ -109,10 +210,22 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     "rote": ("rote", "Return on Tangible Equity (RoTE)", "capital", True),
     "net rote": ("rote", "Return on Tangible Equity (RoTE)", "capital", True),
     "risk-weighted assets": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "risk weighted assets": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "total risk-weighted assets": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "total risk weighted assets": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "total rwa": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
+    "total risk exposure amount": ("rwa", "Risk-Weighted Assets (RWA)", "capital", False),
 }
 
 _CONSOLIDATED_SHEET_NAMES = frozenset(
     {"group", "consolidated", "group p&l", "income statement", "p&l", "total group"}
+)
+_CAPITAL_SHEET_KEYWORDS = (
+    "capital",
+    "regulatory",
+    "equity and shares",
+    "equity & te",
+    "key financials",
 )
 
 
@@ -123,7 +236,38 @@ def _slugify(name: str) -> str:
 def _norm_label(text: object) -> str:
     if text is None:
         return ""
-    return re.sub(r"\s+", " ", str(text).strip().lower())
+    cleaned = str(text).replace("–", "-").replace("—", "-")
+    return re.sub(r"\s+", " ", cleaned.strip().lower())
+
+
+def _clean_row_label(text: object) -> str:
+    """Normalize a row label and strip trailing footnote markers (e.g. 'Total RWA 2', 'CET1 ratio 1,2')."""
+    base = _norm_label(text)
+    if not base:
+        return ""
+    # Preserve closing paren when footnote is attached like "MDA buffer (CET1 ratio)3"
+    m_paren = re.search(r"\)\s*\d+(?:\s*,\s*\d+)*\s*$", base)
+    if m_paren:
+        base = base[: m_paren.start() + 1].strip()
+    else:
+        base = _FOOTNOTE_SUFFIX_RE.sub("", base).strip()
+    return base
+
+
+def _extract_row_label(row: list[object] | tuple[object, ...]) -> str:
+    """Return the first non-empty text label from columns 0..2 (supports col-B databook layouts)."""
+    for idx in range(min(3, len(row))):
+        val = row[idx]
+        if val is None or isinstance(val, (bool, int, float)):
+            continue
+        s = _clean_row_label(val)
+        if s:
+            return s
+    return ""
+
+
+def _is_capital_sheet(norm_name: str) -> bool:
+    return any(kw in norm_name for kw in _CAPITAL_SHEET_KEYWORDS)
 
 
 def _yr4(raw: str) -> int:
@@ -131,9 +275,9 @@ def _yr4(raw: str) -> int:
 
 
 def detect_sheet_scale_and_currency(grid: list[list[object]]) -> tuple[int, int | None, str]:
-    """Detect `(scale_multiplier, decimals, currency)` from the top 8 rows of a sheet."""
+    """Detect `(scale_multiplier, decimals, currency)` from the top 12 rows of a sheet."""
     header_text = " ".join(
-        _norm_label(cell) for row in grid[:8] for cell in row if cell is not None
+        _norm_label(cell) for row in grid[:12] for cell in row if cell is not None
     )
     currency = ""
     if "euro" in header_text or "eur" in header_text or "€" in header_text:
@@ -145,15 +289,24 @@ def detect_sheet_scale_and_currency(grid: list[list[object]]) -> tuple[int, int 
     elif "rmb" in header_text or "cny" in header_text:
         currency = "RMB"
 
-    if "billion" in header_text or "€bn" in header_text or "$bn" in header_text:
-        return 1_000_000_000, -9, currency
     if (
         "million" in header_text
         or "€m" in header_text
+        or "m€" in header_text
         or "$m" in header_text
+        or "£m" in header_text
         or "eur m" in header_text
+        or "in m" in header_text
     ):
         return 1_000_000, -6, currency
+    if (
+        "billion" in header_text
+        or "€bn" in header_text
+        or "$bn" in header_text
+        or "£bn" in header_text
+        or ", bn" in header_text
+    ):
+        return 1_000_000_000, -9, currency
     if "thousand" in header_text or "€k" in header_text or "$k" in header_text:
         return 1_000, -3, currency
     return 1, None, currency
@@ -171,7 +324,7 @@ def parse_period_column_header(
     sub = _norm_label(sub_header)
     combined = f"{top} {sub}".strip()
     if not combined or any(
-        tok in combined for tok in ("change", "var.", "delta", "%", "yoy", "qoq")
+        tok in combined for tok in ("change", "chg.", "var.", "delta", "%", "yoy", "qoq", " vs ")
     ):
         return None
 
@@ -248,6 +401,17 @@ def parse_period_column_header(
         else:
             dur = "3M"
         return fy, fp, dur, iso_d
+
+    # 5b. Month-Year token like "Sep-26", "Dec-25", "Jun-26"
+    mmon = _MON_YY_RE.search(combined)
+    if mmon:
+        mon = mmon.group(1).lower()
+        fy = _yr4(mmon.group(2))
+        q_info = _MON_TO_QUARTER.get(mon)
+        if q_info is not None:
+            fp, month, day = q_info
+            dur = "instant" if is_balance_sheet else ("12M" if fp == "FY" else "3M")
+            return fy, fp, dur, f"{fy:04d}-{month:02d}-{day:02d}"
 
     # 6. Plain 4-digit year column ("2024", "2025")
     if re.fullmatch(r"20\d{2}", combined):
@@ -330,7 +494,7 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
         )
         for name in wb.sheetnames:
             norm_name = _norm_label(name)
-            is_bs_sheet = "balance" in norm_name
+            is_bs_sheet = "balance" in norm_name or _is_capital_sheet(norm_name)
             if has_consolidated and not is_bs_sheet and norm_name not in _CONSOLIDATED_SHEET_NAMES:
                 continue
             ws = wb[name]
@@ -340,7 +504,7 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
                     break
                 if not row:
                     continue
-                lbl = _norm_label(row[0])
+                lbl = _extract_row_label(row)
                 if lbl in DEFAULT_DATABOOK_ROW_ALIASES:
                     mkey, mlabel, stmt, is_ratio = DEFAULT_DATABOOK_ROW_ALIASES[lbl]
                     row_map[lbl] = {
@@ -350,7 +514,13 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
                         "is_ratio": is_ratio,
                         "sign_multiplier": 1,
                     }
-                    if mkey in ("net_interest_income", "cet1_ratio", "loans_and_advances"):
+                    if mkey in (
+                        "net_interest_income",
+                        "cet1_ratio",
+                        "cet1_capital",
+                        "rwa",
+                        "loans_and_advances",
+                    ):
                         bank_hits += 1
             if row_map:
                 sheets_map[name] = {
@@ -402,6 +572,7 @@ def extract_databook_observations(
 
             # Locate column -> period mapping across header rows (top 12 rows)
             col_periods: dict[int, tuple[int, str, str, str]] = {}
+            best_score = (0, 0, 0)
             max_cols = max(len(r) for r in grid)
             for r_idx in range(min(12, len(grid))):
                 top_row = grid[r_idx]
@@ -418,24 +589,33 @@ def extract_databook_observations(
                     )
                     if parsed is not None:
                         found_in_pair[c_idx] = parsed
-                if len(found_in_pair) > len(col_periods):
+                # Count distinct periods so a forward-filled year header ("2026", "2026")
+                # never outscores the actual (year, quarter) header pair below it.
+                distinct_periods = set(found_in_pair.values())
+                specific_count = sum(1 for _fy, fp, _d, _pe in distinct_periods if fp != "FY")
+                cand_score = (1 if specific_count > 0 else 0, len(distinct_periods), specific_count)
+                if cand_score > best_score:
                     col_periods = found_in_pair
+                    best_score = cand_score
 
             if not col_periods:
                 continue
 
             # Extract mapped rows deterministically from raw numeric cells
-            norm_rows_cfg = {_norm_label(k): v for k, v in rows_cfg.items() if isinstance(v, dict)}
+            norm_rows_cfg = {
+                _clean_row_label(k): v for k, v in rows_cfg.items() if isinstance(v, dict)
+            }
+            sheet_obs: list[dict[str, Any]] = []
             for row in grid:
                 if not row:
                     continue
-                row_lbl = _norm_label(row[0])
+                row_lbl = _extract_row_label(row)
                 spec = norm_rows_cfg.get(row_lbl)
                 if spec is None:
                     continue
                 mkey = str(spec.get("metric_key") or "")
                 stmt = str(spec.get("statement") or "pnl")
-                mlabel = str(spec.get("label") or row[0] or mkey)
+                mlabel = str(spec.get("label") or row_lbl or mkey)
                 is_ratio = bool(spec.get("is_ratio"))
                 sign_mult = float(spec.get("sign_multiplier") or 1.0)
                 if not mkey:
@@ -450,8 +630,12 @@ def extract_databook_observations(
                     num = float(cell_val) * sign_mult
                     if not math.isfinite(num):
                         continue
-                    final_val = num if is_ratio else num * scale
-                    observations.append(
+                    if is_ratio:
+                        # Normalize percentage-point ratios (e.g. 16.34 -> 0.1634) to decimal
+                        final_val = num / 100.0 if 1.0 < abs(num) <= 100.0 else num
+                    else:
+                        final_val = num * scale
+                    sheet_obs.append(
                         {
                             "source_key": source_key,
                             "statement": stmt,
@@ -460,7 +644,9 @@ def extract_databook_observations(
                             "fiscal_year": fy,
                             "fiscal_period": fp,
                             "period_end": pe,
-                            "duration": "instant" if stmt == "bs" else dur,
+                            "duration": "instant"
+                            if stmt in ("bs", "capital") and not is_ratio
+                            else dur,
                             "basis": "reported",
                             "value": final_val,
                             "currency": "ratio" if is_ratio else currency,
@@ -475,7 +661,62 @@ def extract_databook_observations(
                             "filed_date": clean_filed,
                         }
                     )
+            _calibrate_capital_sheet_scales(sheet_obs, base_scale=scale)
+            observations.extend(sheet_obs)
     finally:
         wb.close()
 
     return observations
+
+
+def _calibrate_capital_sheet_scales(sheet_obs: list[dict[str, Any]], *, base_scale: int) -> None:
+    """Self-calibrate mixed monetary scales on Capital sheets (e.g. CET1 in €m, RWA in €k under a 'bn' header).
+
+    Uses the deterministic `cet1_capital / rwa ≈ cet1_ratio` identity and magnitude bounds
+    (no single bank has CET1 or RWA > 5 trillion base currency units).
+    """
+    if not sheet_obs:
+        return
+    # Group by (fiscal_year, fiscal_period)
+    by_period: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
+    for obs in sheet_obs:
+        mk = str(obs.get("metric_key") or "")
+        if mk in ("cet1_capital", "rwa", "cet1_ratio", "tier1_capital", "tier1_ratio"):
+            by_period.setdefault((int(obs["fiscal_year"]), str(obs["fiscal_period"])), {})[mk] = obs
+
+    # 1. Magnitude guard: if a 'bn' sheet header multiplied raw €m/€k cells into > 5T, step down by 1e3
+    for obs in sheet_obs:
+        mk = str(obs.get("metric_key") or "")
+        if mk not in ("cet1_capital", "rwa", "tier1_capital", "foreseeable_distributions"):
+            continue
+        val = float(obs["value"])
+        while abs(val) > 5_000_000_000_000.0 and base_scale >= 1_000:
+            val /= 1_000.0
+        obs["value"] = val
+
+    # 2. Cross-check cet1_capital / rwa against cet1_ratio and fix 10^3 / 10^6 mixed-row scale mismatch
+    for p_map in by_period.values():
+        c_obs = p_map.get("cet1_capital")
+        r_obs = p_map.get("rwa")
+        rat_obs = p_map.get("cet1_ratio")
+        if c_obs is None or r_obs is None or rat_obs is None:
+            continue
+        c_val = float(c_obs["value"])
+        r_val = float(r_obs["value"])
+        rat_val = float(rat_obs["value"])
+        if c_val <= 0 or r_val <= 0 or not (0.01 <= rat_val <= 1.0):
+            continue
+        if abs((c_val / r_val) - rat_val) <= 0.005:
+            continue
+        # Try adjusting rwa by 10^k (most common: RWA in €k while CET1 in €m -> r_val / 1000)
+        for factor in (1e-3, 1e3, 1e-6, 1e6):
+            cand_r = r_val * factor
+            if 1e7 <= cand_r <= 5e12 and abs((c_val / cand_r) - rat_val) <= 0.003:
+                r_obs["value"] = cand_r
+                break
+        else:
+            for factor in (1e-3, 1e3, 1e-6, 1e6):
+                cand_c = c_val * factor
+                if 1e6 <= cand_c <= 1e12 and abs((cand_c / r_val) - rat_val) <= 0.003:
+                    c_obs["value"] = cand_c
+                    break
