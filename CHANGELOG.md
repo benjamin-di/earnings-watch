@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.39.1] - 2026-12-03
+
+### Fixed
+- `filings_library/web`: sort financial period columns canonically via `sortFinancialPeriods()` across all Financials sub-tabs and periodicities (`FY + Q`, `Annual`, `Quarterly`), defaulting to `Old → New` with a clear `Old → New | New → Old` segmented toggle persisted in `localStorage`.
+- `filings_library/web`: load `/market` (cached) when opening `Ratios & Valuation` so the Corporate Valuation & Leverage Bridge card always renders.
+- `filings_library/web`: switch `.mkt-delta.pos/.neg` from hardcoded light-mode hex (`#15803d`/`#b91c1c`) to theme tokens (`var(--ok)`/`var(--bad)` tuned to `#4ade80`/`#f87171` in dark mode), add clear `.seg-group` / `.btn-primary` active-state styling, and increase 52-week range track/dot contrast and size.
+- `filings_library/financials`: group `Diluted Share Count YoY` under `Capital Structure` so the section header is not duplicated after `Returns`.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.39.0 (zero schema changes).
+
 ## [0.39.0] - 2026-12-03
 
 ### Added
