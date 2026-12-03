@@ -483,3 +483,87 @@ def test_extract_ixbrl_fact_anchors_fast_path_for_large_esef() -> None:
     assert anchors["by_id"]["f-py"]["context_ref"] == "PY2024"
     assert anchors["by_id"]["f-py"]["sign"] == "-"
     assert len(anchors["by_concept"]["ifrs-full:Revenue"]) == 2
+
+
+def test_locate_fact_european_dot_thousands_and_renamed_qname(tmp_path: Path) -> None:
+    """European dot-thousands (e.g. 10.183 at scale=6 -> 10,183,000,000) resolves renamed ESEF QNames."""
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.models import CompanyTarget, DocumentRecord, ExtractedSection
+    from filings_library.service import FilingsService, StaticScopeResolver
+    from filings_library.store import FilingsStore
+    from filings_library.web_api import build_web_routes
+
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path)
+    store.upsert_company(CompanyTarget(source_key="eu-bank", name="EU Bank", ticker="EUBK"))
+
+    esef_html = b"""<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"><body>
+      <div><ix:nonFraction id="f-1" name="ext:InteressiAttiviEProventiAssimilati" contextRef="c_0" scale="6">10.473</ix:nonFraction></div>
+      <div><ix:nonFraction id="f-2" name="ext:InteressiAttiviEProventiAssimilati" contextRef="c_3" scale="6">10.183</ix:nonFraction></div>
+    </body></html>"""
+    esef_sha = cas.put_bytes(esef_html)
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-eu-dot",
+            source_key="eu-bank",
+            adapter="esef_xbrl",
+            external_id="esef-2020",
+            form_type="ESEF-AR",
+            form_family="annual_report",
+            title="EU Bank ESEF Annual Report",
+            filing_date="2021-04-01",
+            period_end="2020-12-31",
+            source_url="https://example.com/eu.xhtml",
+            source_sha256=esef_sha,
+            source_mime="text/html",
+            source_bytes=len(esef_html),
+            converter_id="html",
+            converter_version="1",
+        )
+    )
+    cover = ("Annual Report cover filler.\n\n" * 2000).strip()
+    stmt = "Consolidated income statement\n\nInterest income and similar revenues 10.473 10.183"
+    store.replace_sections(
+        "doc-eu-dot",
+        [
+            ExtractedSection(
+                locator="section:document",
+                title="Document",
+                ordinal=0,
+                markdown=f"{cover}\n\n{stmt}",
+                ocr_used=False,
+            )
+        ],
+    )
+
+    service = FilingsService(store, cas, StaticScopeResolver({"alice": {"eu-bank"}}))
+    routes = build_web_routes(
+        service,
+        public_base_url="https://example.com",
+        web_auth_resolver=lambda req: (
+            {"sub": req.headers["x-test-user"]} if "x-test-user" in req.headers else None
+        ),
+    )
+    client = TestClient(Starlette(routes=routes))
+
+    r = client.get(
+        "/api/documents/doc-eu-dot/section",
+        params={
+            "locate": "1",
+            "concept": "isp:InterestIncomeAndSimilarRevenues",
+            "label": "Interest income and similar revenues",
+            "val": "10183000000",
+            "period": "FY2020",
+            "period_end": "2020-12-31",
+        },
+        headers={"x-test-user": "alice"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["confidence"] == "exact"
+    assert body["printed_text"] == "10.183"
+    assert body["locator"].startswith("section:document#p")
+    assert body["locator"] != "section:document#p1"

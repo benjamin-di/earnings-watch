@@ -497,19 +497,59 @@ def build_web_routes(
             idx += 1
         return tables
 
-    def _parse_cell_float(raw: str) -> float | None:
+    def _parse_cell_floats(raw: str) -> list[float]:
+        """Parse numeric cell text, supporting both US (`1,234.56`) and European (`1.234,56` / `10.183`) formats."""
         s = (raw or "").strip()
         if not s:
-            return None
-        neg = "(" in s and ")" in s
-        cleaned = re.sub(r"[^0-9.\-]", "", s)
-        if not cleaned or cleaned in {"-", ".", "-."}:
-            return None
-        try:
-            v = float(cleaned)
-        except ValueError:
-            return None
-        return -abs(v) if neg else v
+            return []
+        neg = ("(" in s and ")" in s) or s.startswith("-") or s.startswith("−")
+        cleaned = re.sub(r"[^0-9.,]", "", s)
+        if not cleaned or not any(ch.isdigit() for ch in cleaned):
+            return []
+        out: list[float] = []
+
+        def _add(val_str: str) -> None:
+            try:
+                v = float(val_str)
+            except ValueError:
+                return
+            signed = -abs(v) if neg else v
+            if signed not in out:
+                out.append(signed)
+
+        has_dot = "." in cleaned
+        has_comma = "," in cleaned
+        if has_dot and has_comma:
+            # Whichever separator appears last is the decimal separator
+            if cleaned.rfind(",") > cleaned.rfind("."):
+                _add(cleaned.replace(".", "").replace(",", "."))
+            else:
+                _add(cleaned.replace(",", ""))
+        elif has_dot:
+            if re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}", cleaned):
+                # Multiple dot groups (e.g. 1.234.567) are unambiguously European thousands
+                _add(cleaned.replace(".", ""))
+            elif re.fullmatch(r"\d{1,3}\.\d{3}", cleaned):
+                # Single 3-digit dot group (e.g. 10.183): accept both EU thousands and US 3-dp
+                _add(cleaned.replace(".", ""))
+                _add(cleaned)
+            else:
+                _add(cleaned)
+        elif has_comma:
+            if re.fullmatch(r"\d{1,3}(?:,\d{3})+", cleaned):
+                _add(cleaned.replace(",", ""))
+            elif cleaned.count(",") == 1:
+                _add(cleaned.replace(",", "."))
+                _add(cleaned.replace(",", ""))
+            else:
+                _add(cleaned.replace(",", ""))
+        else:
+            _add(cleaned)
+        return out
+
+    def _parse_cell_float(raw: str) -> float | None:
+        vals = _parse_cell_floats(raw)
+        return vals[0] if vals else None
 
     def _map_section_table_to_chunk(
         expanded: list[VirtualSection], section_locator: str, table_idx: int
@@ -759,13 +799,15 @@ def build_web_routes(
                             val_cands: list[dict[str, Any]] = []
                             for facts_list in by_concept.values():
                                 for a in facts_list:
-                                    pv = _parse_cell_float(str(a.get("printed_text") or ""))
-                                    if pv is None:
+                                    pvs = _parse_cell_floats(str(a.get("printed_text") or ""))
+                                    if not pvs:
                                         continue
                                     sc = a.get("scale")
                                     mult = 10.0 ** int(sc) if isinstance(sc, int) else 1.0
-                                    if abs(abs(pv * mult) - abs(target_val)) <= max(
-                                        1.0, abs(target_val) * 1e-3
+                                    if any(
+                                        abs(abs(pv * mult) - abs(target_val))
+                                        <= max(1.0, abs(target_val) * 1e-3)
+                                        for pv in pvs
                                     ):
                                         val_cands.append(a)
                             cands = val_cands
@@ -775,13 +817,15 @@ def build_web_routes(
                             if target_val is not None:
                                 num_hits = []
                                 for a in cands:
-                                    pv = _parse_cell_float(str(a.get("printed_text") or ""))
-                                    if pv is None:
+                                    pvs = _parse_cell_floats(str(a.get("printed_text") or ""))
+                                    if not pvs:
                                         continue
                                     sc = a.get("scale")
                                     mult = 10.0 ** int(sc) if isinstance(sc, int) else 1.0
-                                    if abs(abs(pv * mult) - abs(target_val)) <= max(
-                                        1.0, abs(target_val) * 1e-3
+                                    if any(
+                                        abs(abs(pv * mult) - abs(target_val))
+                                        <= max(1.0, abs(target_val) * 1e-3)
+                                        for pv in pvs
                                     ):
                                         num_hits.append(a)
                                 if num_hits:

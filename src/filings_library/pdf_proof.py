@@ -149,11 +149,27 @@ def _parse_num_token(raw: str) -> float | None:
     if not s or not any(ch.isdigit() for ch in s):
         return None
     neg = ("(" in s and ")" in s) or s.startswith("-") or s.startswith("−")
-    cleaned = re.sub(r"[^0-9.]", "", s)
-    if not cleaned or cleaned.count(".") > 1 or cleaned == ".":
+    cleaned = re.sub(r"[^0-9.,]", "", s)
+    if not cleaned or not any(ch.isdigit() for ch in cleaned):
+        return None
+    if "." in cleaned and "," in cleaned:
+        norm = (
+            cleaned.replace(".", "").replace(",", ".")
+            if cleaned.rfind(",") > cleaned.rfind(".")
+            else cleaned.replace(",", "")
+        )
+    elif "." in cleaned and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", cleaned):
+        norm = cleaned.replace(".", "")
+    elif "," in cleaned and re.fullmatch(r"\d{1,3}(?:,\d{3})+", cleaned):
+        norm = cleaned.replace(",", "")
+    elif cleaned.count(",") == 1 and "." not in cleaned:
+        norm = cleaned.replace(",", ".")
+    else:
+        norm = cleaned.replace(",", "")
+    if norm.count(".") > 1 or norm == ".":
         return None
     try:
-        v = float(cleaned)
+        v = float(norm)
     except ValueError:
         return None
     return -abs(v) if neg else v

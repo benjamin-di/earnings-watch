@@ -526,14 +526,20 @@ function buildCandidateNumberTokens({ printedValue = "", val = null, sourceScale
       const decList = isInt ? [0] : [1, 2];
       for (const dec of decList) {
         const core = formatWithCommas(scaled, dec);
+        const euCore = core.includes(",") ? core.replace(/,/g, ".") : "";
         const plain = Math.abs(scaled).toFixed(dec);
         if (isNeg) {
           add(`(${core})`);
           add(`-${core}`);
+          if (euCore) {
+            add(`(${euCore})`);
+            add(`-${euCore}`);
+          }
           add(`(${plain})`);
           add(`-${plain}`);
         }
         add(core);
+        if (euCore) add(euCore);
         add(plain);
       }
     }
