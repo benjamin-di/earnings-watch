@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.43.2] - 2026-12-03
+
+### Fixed
+- `filings_library/pdf_statements`: match `Condensed Consolidated Interim Statement of ...` headings (`pdf-layout-6`) so ASX/IFRS half-year interim financial reports (e.g. Emeco 1H25/1H26) extract P&L, Balance Sheet, and Cash Flow cleanly.
+- `filings_library/html_statements`: match `Consolidated Statements of Comprehensive Income (Loss)` headings (`html-table-2`) so K-IFRS 424B4 annual P&L statements (e.g. SK hynix FY23–FY25) extract cleanly.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.43.1 (zero schema changes).
+
 ## [0.43.1] - 2026-12-03
 
 ### Fixed
