@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.44.0] - 2026-12-03
+
+### Added
+- `filings_library/web_static`: resizable bottom-dock Source Proof drawer on the Financials tab (with `?proof=...` URL sync, printed-vs-displayed reconciliation strip, provenance chip, comparative-filing badge, clickable derived operand chips, and arrow-key + `Esc` keyboard audit navigation).
+- `filings_library/web_static`: render `pdftotext -layout` PDF pages in `<pre class="pdf-layout-pre">` with exact printed-token row highlighting (no comma-splitting) and Markdown pipe-table row/cell highlighting; append `#page=N` to raw PDF iframe URLs and `Open PDF p. N ↗` links.
+- `filings_library/statement_stitcher`: preserve `printed_value`, `source_scale`, `form_type`, `filing_date`, and `filing_period_end` on stitched cells, and retain `locator` + derived `components` on standalone quarterly cash-flow cells.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.43.4` (zero schema changes).
+
 ## [0.43.4] - 2026-12-03
 
 ### Fixed
