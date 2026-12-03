@@ -247,7 +247,7 @@ def test_databook_bs_tree_bawag_top_down_and_indent_normalization() -> None:
     )
     assert tree is not None
     assert tree["extractor_version"] == DATABOOK_TREE_EXTRACTOR_VERSION
-    assert DATABOOK_TREE_EXTRACTOR_VERSION == "databook-bs-2"
+    assert DATABOOK_TREE_EXTRACTOR_VERSION == "databook-stmts-3"
 
     bs = tree["statements"]["bs"]
     rows_by_label = {r["label"]: r for r in bs["rows"]}
