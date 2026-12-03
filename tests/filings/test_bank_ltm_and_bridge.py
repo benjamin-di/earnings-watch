@@ -374,8 +374,8 @@ def test_service_statements_combined_bank_interim_bridge_and_ltm_ratios(tmp_path
         ]
         store.upsert_financial_observations(pnl_obs)
 
-        service = FilingsService(store, cas, StaticScopeResolver({"ben": ["synth-bawag"]}))
-        payload = asyncio.run(service.statements("ben", "synth-bawag", periodicity="combined"))
+        service = FilingsService(store, cas, StaticScopeResolver({"alice": ["synth-bawag"]}))
+        payload = asyncio.run(service.statements("alice", "synth-bawag", periodicity="combined"))
 
         assert payload["template"] == "bank"
         assert payload["ltm_meta"] is not None
