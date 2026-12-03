@@ -472,7 +472,7 @@ def _seed_doc(store: FilingsStore, company: CompanyTarget, doc_id: str) -> None:
             filing_date="2026-03-25",
             period_end="2025-12-31",
             language="en",
-            source_url=f"https://www1.hkexnews.hk/listedco/{doc_id}.pdf",
+            source_url=f"https://example.invalid/listedco/{doc_id}.pdf",
             source_sha256="a" * 64,
             source_mime="application/pdf",
             source_bytes=1024,
@@ -525,7 +525,7 @@ def test_sync_atomic_reprojection_orphan_cleanup_and_tier1_precedence(tmp_path: 
     cas = ContentAddressedStore(tmp_path)
     company = CompanyTarget(
         source_key="hkex_corp",
-        ticker="9999.HK",
+        ticker="09999",
         exchange="XHKG",
         name="HKEX Corp",
         fy_end_month=12,
