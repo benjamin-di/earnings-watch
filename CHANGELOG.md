@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.43.1] - 2026-12-03
+
+### Fixed
+- `filings_library/databook_statements`: extract consolidated Income Statement (`pnl`) trees alongside Balance Sheet (`bs`) from `.xlsx` investor databooks (`databook-stmts-3`), supporting Col-B labels, horizontal `Group` block scoping, standalone `3M` quarter filtering, and running-subtotal calculation checks. Unlocks `Income Statement -> Quarterly` for EU banks while keeping `Annual` anchored on statutory ESEF XBRL via taxonomy coherence.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.43.0 (zero schema changes).
+
 ## [0.43.0] - 2026-12-03
 
 ### Added
