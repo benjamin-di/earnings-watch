@@ -8,6 +8,10 @@
 - `filings_library/llm_financials` & `cli`: wire bounded, cached Tier 3 bank capital extraction (`extract_bank_capital_for_company`) and add `filings-library backfill-capital` CLI subcommand.
 - `earnings_watch/ir_harvest`: explicitly classify Pillar 3 regulatory capital disclosures and SREP / Pillar 2 (P2R) announcements.
 
+### Fixed
+- `filings_library/databook_extract` & `financials`: parse two-row `Q1-3`/`9M`/`Q1-2`/`6M` and `Mar`/`Jun`/`Sep`/`Dec` databook headers cleanly without falling through to bare-year `FY20xx`; skip segment-only databook sheets (`*segment*` without `group`/`consolidated`) during default mapping so divisional figures never overwrite Group totals; drop future-dated `databook_xlsx`/`pdf_layout` observations (`period_end > min(today, filed_date) + 15d`) at both extraction and read time.
+- `filings_library/web_static`: trigger cached market/valuation fetch when entering the Financials tab on any sub-tab so bank (`P/TBV`, `P/BV`, `TBV`, `Div Yield`) and corporate (`EV`, `Net Debt`, `LTM EBITDA`, `EV/EBITDA`) header chips render immediately on initial load.
+
 ### Upgrade
 - Action required: none (run `filings-library backfill-capital` to populate bank capital rows across existing databooks/filings).
 - Rollback: compatible with 0.39.1 (zero schema changes).
