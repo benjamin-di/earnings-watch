@@ -384,18 +384,25 @@ function currencyPrefix(ccy) {
   return ccy ? `${ccy} ` : "";
 }
 
-function formatNumber(val, unit = "") {
+export function formatNumber(val, unit = "") {
   if (typeof val !== "number" || Number.isNaN(val)) return "—";
   const sign = val < 0 ? "-" : "";
   const abs = Math.abs(val);
-  if (unit.includes("/shares")) {
-    const ccy = unit.split("/")[0].trim();
+  const normUnit = String(unit || "").trim();
+  if (normUnit === "ratio") {
+    return `${sign}${(abs * 100).toFixed(2)}%`;
+  }
+  if (normUnit === "%") {
+    return `${sign}${abs.toFixed(2)}%`;
+  }
+  if (normUnit.includes("/shares")) {
+    const ccy = normUnit.split("/")[0].trim();
     return `${sign}${currencyPrefix(ccy)}${abs.toFixed(2)}`;
   }
-  if (unit === "shares") {
+  if (normUnit === "shares") {
     return val.toLocaleString("en-US", { maximumFractionDigits: 0 });
   }
-  const prefix = currencyPrefix(unit.trim());
+  const prefix = currencyPrefix(normUnit);
   if (abs >= 1e9) return `${sign}${prefix}${(abs / 1e9).toFixed(2)}B`;
   if (abs >= 1e6) return `${sign}${prefix}${(abs / 1e6).toFixed(1)}M`;
   if (abs >= 1e3) return `${sign}${prefix}${(abs / 1e3).toFixed(1)}K`;
@@ -1267,6 +1274,7 @@ export function renderFinancialsChartSvg(rows, periods, selectedKeys, { scaleLab
   const firstUnit = activeSeries[0].row.unit || "";
 
   const fmtAxis = (v) => {
+    if (firstUnit === "ratio") return `${(v * 100).toFixed(2)}%`;
     if (firstFmt === "pct" || firstUnit === "%") return `${v.toFixed(0)}%`;
     if (firstFmt === "multiple" || firstUnit === "x") return `${v.toFixed(1)}x`;
     return formatCompactMoney(v, firstUnit);
@@ -1476,7 +1484,11 @@ export function renderRatiosValuationPaneHtml(
                 ? `${valuation.cet1_mda_headroom_bps >= 0 ? "+" : ""}${Math.round(valuation.cet1_mda_headroom_bps)} bps vs MDA`
                 : valuation.cet1_capital != null
                   ? `CET1 ${formatCompactMoney(valuation.cet1_capital, ccy)}`
-                  : "Reported",
+                  : valuation.latest_cet1_capital != null
+                    ? `${valuation.latest_cet1_period ? `${valuation.latest_cet1_period} · ` : ""}CET1 ${formatCompactMoney(valuation.latest_cet1_capital, ccy)}`
+                    : valuation.latest_cet1_period
+                      ? `${valuation.latest_cet1_period}`
+                      : "Reported",
           }
         : null,
       valuation.npl_ratio_pct != null
@@ -1525,7 +1537,9 @@ export function renderRatiosValuationPaneHtml(
         : null,
       valuation.cet1_capital != null
         ? { lbl: valuation.foreseeable_distributions != null ? "± Net Regulatory Adjustments" : "± Net Regulatory Adjustments & Foreseeable Distributions", val: valuation.net_regulatory_adjustments != null ? formatCompactMoney(valuation.net_regulatory_adjustments, ccy) : "—", cls: "" }
-        : { lbl: "± Regulatory Adjustments & Foreseeable Distributions → CET1", val: "Pending Pillar 3 / Capital note", cls: "fin-bridge-muted" },
+        : valuation.latest_cet1_capital != null
+          ? { lbl: `CET1 Capital (${valuation.latest_cet1_period || "Latest"}; BS is ${valuation.bs_period || "earlier"})`, val: formatCompactMoney(valuation.latest_cet1_capital, ccy), cls: "fin-bridge-muted" }
+          : { lbl: "± Regulatory Adjustments & Foreseeable Distributions → CET1", val: "Pending Pillar 3 / Capital note", cls: "fin-bridge-muted" },
       valuation.cet1_capital != null
         ? { lbl: "CET1 Capital (Regulatory)", val: formatCompactMoney(valuation.cet1_capital, ccy), cls: "fin-bridge-subtotal" }
         : null,

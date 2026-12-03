@@ -605,21 +605,23 @@ class FilingsService:
                 "checks": [],
             }
 
-        tmpl_override = template
-        if tmpl_override == "auto":
-            saved_map = self._store.get_financial_mapping(resolved, "databook_xlsx")
-            if saved_map and saved_map.get("template_kind") in ("bank", "corporate"):
-                tmpl_override = saved_map["template_kind"]
-
         from filings_library.financials import (
             detect_template_kind,
             extract_bank_equity_bridge_from_bs_tree,
         )
 
+        detected_template = detect_template_kind(all_obs)
+        tmpl_override = template
+        if tmpl_override == "auto":
+            if detected_template == "bank":
+                tmpl_override = "bank"
+            else:
+                saved_map = self._store.get_financial_mapping(resolved, "databook_xlsx")
+                if saved_map and saved_map.get("template_kind") in ("bank", "corporate"):
+                    tmpl_override = saved_map["template_kind"]
+
         eff_template = (
-            tmpl_override
-            if tmpl_override in ("bank", "corporate")
-            else detect_template_kind(all_obs)
+            tmpl_override if tmpl_override in ("bank", "corporate") else detected_template
         )
         bank_bs_bridge: dict[str, dict[str, Any]] | None = None
         if eff_template == "bank":

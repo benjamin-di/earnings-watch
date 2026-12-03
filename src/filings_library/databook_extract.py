@@ -794,6 +794,21 @@ def extract_databook_observations(
     observations: list[dict[str, Any]] = []
 
     try:
+        # Detect a workbook-level fallback currency so sheets that omit 'EUR'/'€'
+        # in their top rows (e.g. a dedicated Capital/RWA tab) inherit it.
+        workbook_ccy = ""
+        for cand_name, cand_cfg in sheets_cfg.items():
+            if isinstance(cand_cfg, dict) and cand_cfg.get("currency"):
+                workbook_ccy = str(cand_cfg["currency"])
+                break
+            if cand_name in wb.sheetnames:
+                _, _, cand_ccy = detect_sheet_scale_and_currency(
+                    _read_sheet_grid_with_merged_fill(wb[cand_name])
+                )
+                if cand_ccy:
+                    workbook_ccy = cand_ccy
+                    break
+
         for sheet_name, cfg in sheets_cfg.items():
             if sheet_name not in wb.sheetnames or not isinstance(cfg, dict):
                 continue
@@ -809,7 +824,7 @@ def extract_databook_observations(
             auto_scale, auto_dec, auto_ccy = detect_sheet_scale_and_currency(grid)
             scale = int(cfg.get("scale") or auto_scale)
             decimals = cfg.get("decimals", auto_dec)
-            currency = str(cfg.get("currency") or auto_ccy)
+            currency = str(cfg.get("currency") or auto_ccy or workbook_ccy)
             locator = f"section:sheet-{_slugify(sheet_name)}"
 
             # Locate column -> period mapping across header rows (top 12 rows)

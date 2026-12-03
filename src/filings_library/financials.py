@@ -871,6 +871,16 @@ def build_financial_statements(
     selected_set = set(selected_periods)
     template_specs = BANK_METRICS if resolved_template == "bank" else CORPORATE_METRICS
 
+    # Detect issuer's dominant reporting currency so blank-currency monetary cells
+    # (e.g. capital sheets that omit 'EUR' in their header) still render with a symbol.
+    ccy_counts: dict[str, int] = {}
+    for _slot, obs in collapsed.items():
+        c = str(obs.get("currency") or "").strip()
+        if c and c not in ("ratio", "shares", "%"):
+            ccy_counts[c] = ccy_counts.get(c, 0) + 1
+    dominant_ccy = max(ccy_counts.items(), key=lambda kv: kv[1])[0] if ccy_counts else ""
+    spec_by_key = BANK_SPEC_BY_KEY if resolved_template == "bank" else CORPORATE_SPEC_BY_KEY
+
     # Group observations by (statement, metric_key)
     by_metric: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     kpi_labels: dict[str, str] = {}
@@ -884,9 +894,16 @@ def build_financial_statements(
             continue
         if stmt == "kpi" and obs.get("label"):
             kpi_labels.setdefault(mkey, str(obs["label"]))
+        raw_unit = str(obs.get("currency") or "").strip()
+        if not raw_unit and dominant_ccy:
+            mspec = spec_by_key.get(mkey)
+            if mspec is None or (
+                not mspec.is_ratio and mkey not in ("shares_basic", "shares_diluted")
+            ):
+                raw_unit = dominant_ccy
         by_metric.setdefault((stmt, mkey), {})[pkey] = {
             "val": float(obs["value"]),
-            "unit": str(obs.get("currency") or ""),
+            "unit": raw_unit,
             "end": str(obs.get("period_end") or ""),
             "filed": str(obs.get("filed_date") or ""),
             "document_id": str(obs.get("document_id") or "") or None,
@@ -1532,24 +1549,73 @@ def build_ratios_and_valuation_inputs(
                     latest_ni = _val("net_income", p_cand)
                     latest_ni_period = p_cand
                     break
-            cet1_cap = _val("cet1_capital", bp)
-            rwa_v = _val("rwa", bp)
-            cet1_rat = _val("cet1_ratio", bp)
+
+            def _same_date_capital(mkey: str) -> float | None:
+                v = _val(mkey, bp)
+                if v is not None:
+                    return v
+                bp_parsed = _parse_period_label(bp)
+                if bp_parsed is not None and bp_parsed[1] == "FY":
+                    q4_obs = collapsed.get(("capital", mkey, bp_parsed[0], "Q4"))
+                    if q4_obs is not None:
+                        return float(q4_obs["value"])
+                return None
+
+            def _newest_collapsed_capital(mkey: str) -> tuple[float | None, str | None]:
+                cands = [
+                    (fy, fp, float(obs["value"]))
+                    for (stmt, mk, fy, fp), obs in collapsed.items()
+                    if stmt == "capital" and mk == mkey
+                ]
+                if not cands:
+                    return None, None
+                best_fy, best_fp, best_val = max(
+                    cands,
+                    key=lambda x: (x[0], _PERIOD_SORT_ORDINAL.get(x[1], 0)),
+                )
+                return best_val, format_period_key(best_fy, best_fp)
+
+            cet1_cap = _same_date_capital("cet1_capital")
+            rwa_v = _same_date_capital("rwa")
+            cet1_rat = _same_date_capital("cet1_ratio")
+            latest_cet1_cap: float | None = None
+            latest_cet1_period: str | None = None
+            if cet1_cap is None and cet1_rat is not None and rwa_v is not None and rwa_v > 0:
+                cet1_cap = round((cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * rwa_v, 2)
             if cet1_rat is None:
                 for p_cand in ratios_periods:
                     if _val("cet1_ratio", p_cand) is not None:
                         cet1_rat = _val("cet1_ratio", p_cand)
+                        latest_cet1_period = p_cand
                         break
-            if cet1_cap is None and cet1_rat is not None and rwa_v is not None and rwa_v > 0:
-                cet1_cap = round((cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * rwa_v, 2)
-            foreseeable_raw = _val("foreseeable_distributions", bp)
+            if cet1_rat is None:
+                cet1_rat, latest_cet1_period = _newest_collapsed_capital("cet1_ratio")
+            if cet1_cap is None:
+                latest_cet1_cap, cap_period = _newest_collapsed_capital("cet1_capital")
+                if latest_cet1_cap is None:
+                    latest_rwa, rwa_period = _newest_collapsed_capital("rwa")
+                    if (
+                        cet1_rat is not None
+                        and latest_rwa is not None
+                        and latest_rwa > 0
+                        and (latest_cet1_period is None or rwa_period == latest_cet1_period)
+                    ):
+                        latest_cet1_cap = round(
+                            (cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * latest_rwa, 2
+                        )
+                        cap_period = rwa_period
+                if cap_period is not None:
+                    latest_cet1_period = cap_period
+            foreseeable_raw = _same_date_capital("foreseeable_distributions")
             foreseeable_v = abs(foreseeable_raw) if foreseeable_raw is not None else None
-            mda_raw = _val("cet1_mda_requirement", bp)
+            mda_raw = _same_date_capital("cet1_mda_requirement")
             if mda_raw is None:
                 for p_cand in ratios_periods:
                     if _val("cet1_mda_requirement", p_cand) is not None:
                         mda_raw = _val("cet1_mda_requirement", p_cand)
                         break
+            if mda_raw is None:
+                mda_raw, _ = _newest_collapsed_capital("cet1_mda_requirement")
             cet1_pct = (
                 round(cet1_rat * 100.0, 2)
                 if (cet1_rat is not None and 0 < cet1_rat <= 1.0)
@@ -1591,6 +1657,8 @@ def build_ratios_and_valuation_inputs(
                 "intangibles": latest_bridge.get("intangibles"),
                 "tangible_book_value": latest_bridge.get("tangible_book_value"),
                 "cet1_capital": cet1_cap,
+                "latest_cet1_capital": latest_cet1_cap,
+                "latest_cet1_period": latest_cet1_period,
                 "rwa": rwa_v,
                 "cet1_ratio_pct": cet1_pct,
                 "cet1_mda_requirement_pct": mda_pct,
@@ -2557,6 +2625,8 @@ def compute_bank_valuation(
         "tangible_book_value": tbv,
         "tangible_book_value_ex_distributions": tbv_ex_dist,
         "cet1_capital": cet1_cap,
+        "latest_cet1_capital": valuation_inputs.get("latest_cet1_capital"),
+        "latest_cet1_period": valuation_inputs.get("latest_cet1_period"),
         "rwa": valuation_inputs.get("rwa"),
         "cet1_ratio_pct": valuation_inputs.get("cet1_ratio_pct"),
         "cet1_mda_requirement_pct": valuation_inputs.get("cet1_mda_requirement_pct"),
