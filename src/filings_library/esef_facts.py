@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from filings_library.adapters.esef_xbrl import _detect_esef_language, _parse_esef_revision
 from filings_library.cas import ContentAddressedStore
 from filings_library.financials import sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
@@ -364,9 +365,8 @@ async def sync_esef_json_for_company(
         if not isinstance(items, list):
             return 0
 
-        # Newest period_end first; deduplicate by period_end
-        seen_periods: set[str] = set()
-        candidates: list[tuple[str, str, str, str]] = []
+        # Newest period_end first; deduplicate by period_end preferring English packages
+        best_by_period: dict[str, tuple[tuple[int, str, int, str], tuple[str, str, str, str]]] = {}
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -381,16 +381,21 @@ async def sync_esef_json_for_company(
             filed = sanitize_filed_date(
                 str(attrs.get("date_added") or attrs.get("processed") or "")
             )
-            if not fxo_id or not period_end or period_end in seen_periods:
+            if not fxo_id or not period_end:
                 continue
-            seen_periods.add(period_end)
+            report_url = str(attrs.get("report_url") or "").strip()
+            is_en = 1 if _detect_esef_language(report_url, attrs) == "en" else 0
             full_url = (
                 json_url
                 if json_url.startswith(("http://", "https://"))
                 else f"{ESEF_API_BASE}{json_url if json_url.startswith('/') else '/' + json_url}"
             )
-            candidates.append((period_end, fxo_id, full_url, filed))
+            rank = (is_en, filed, _parse_esef_revision(fxo_id), fxo_id)
+            prev = best_by_period.get(period_end)
+            if prev is None or rank > prev[0]:
+                best_by_period[period_end] = (rank, (period_end, fxo_id, full_url, filed))
 
+        candidates = [pair[1] for pair in best_by_period.values()]
         candidates.sort(key=lambda c: c[0], reverse=True)
         for period_end, fxo_id, full_url, filed in candidates[:max_filings]:
             cached = store.get_esef_json_cache(fxo_id)

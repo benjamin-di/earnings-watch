@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from filings_library.adapters.esef_xbrl import _detect_esef_language
 from filings_library.esef_facts import (
     DEFAULT_MIN_INTERVAL_SECONDS,
     ESEF_API_BASE,
@@ -51,17 +52,33 @@ IFRS_STANDARD_LABELS: dict[str, str] = {
     "ifrs-full:RevenueFromContractsWithCustomers": "Revenue from contracts with customers",
     "ifrs-full:CostOfSales": "Cost of sales",
     "ifrs-full:GrossProfit": "Gross profit",
+    "ifrs-full:RevenueFromInterest": "Interest income",
     "ifrs-full:InterestRevenueCalculatedUsingEffectiveInterestMethod": "Interest income (effective interest)",
     "ifrs-full:InterestIncome": "Interest income",
     "ifrs-full:InterestExpense": "Interest expense",
+    "ifrs-full:InterestRevenueExpense": "Net interest income",
     "ifrs-full:NetInterestIncome": "Net interest income",
     "ifrs-full:FeeAndCommissionIncome": "Fee and commission income",
     "ifrs-full:FeeAndCommissionExpense": "Fee and commission expense",
+    "ifrs-full:FeeAndCommissionIncomeExpense": "Net fee and commission income",
     "ifrs-full:NetFeeAndCommissionIncome": "Net fee and commission income",
+    "ifrs-full:RevenueFromDividends": "Dividend income",
     "ifrs-full:DividendIncome": "Dividend income",
     "ifrs-full:GainsLossesOnFinancialAssetsAtFairValueThroughProfitOrLoss": "Net trading / FVTPL income",
+    "ifrs-full:GainsArisingFromDerecognitionOfFinancialAssetsMeasuredAtAmortisedCost": "Gains on derecognition of financial assets at amortised cost",
+    "ifrs-full:LossesArisingFromDerecognitionOfFinancialAssetsMeasuredAtAmortisedCost": "Losses on derecognition of financial assets at amortised cost",
+    "ifrs-full:NetForeignExchangeGain": "Net foreign exchange gain",
+    "ifrs-full:NetForeignExchangeLoss": "Net foreign exchange loss",
+    "ifrs-full:OtherIncome": "Other income",
+    "ifrs-full:OtherOperatingIncome": "Other operating income",
+    "ifrs-full:OtherOperatingExpense": "Other operating expenses",
+    "ifrs-full:OtherOperatingIncomeExpense": "Other operating income (expense)",
+    "ifrs-full:OtherExpenseByNature": "Other expenses",
     "ifrs-full:OperatingIncome": "Operating income",
+    "ifrs-full:OperatingExpense": "Operating expenses",
     "ifrs-full:AdministrativeExpense": "Administrative expenses",
+    "ifrs-full:SellingGeneralAndAdministrativeExpense": "Selling, general and administrative expenses",
+    "ifrs-full:ResearchAndDevelopmentExpense": "Research and development expenses",
     "ifrs-full:EmployeeBenefitsExpense": "Staff costs",
     "ifrs-full:DepreciationAndAmortisationExpense": "Depreciation and amortisation",
     "ifrs-full:ImpairmentLossImpairmentGainAndReversalOfImpairmentLossDeterminedInAccordanceWithIFRS9": "Impairment losses (IFRS 9)",
@@ -82,18 +99,40 @@ IFRS_STANDARD_LABELS: dict[str, str] = {
     "ifrs-full:CashAndBalancesWithCentralBanks": "Cash and balances with central banks",
     "ifrs-full:LoansAndAdvancesToCustomers": "Loans and advances to customers",
     "ifrs-full:LoansAndAdvancesToBanks": "Loans and advances to banks",
+    "ifrs-full:FinancialAssetsAtFairValueThroughProfitOrLoss": "Financial assets at FVTPL",
+    "ifrs-full:FinancialAssetsAtFairValueThroughOtherComprehensiveIncome": "Financial assets at FVOCI",
+    "ifrs-full:FinancialAssetsAtAmortisedCost": "Financial assets at amortised cost",
+    "ifrs-full:DerivativeFinancialAssets": "Derivative financial assets",
+    "ifrs-full:InvestmentProperty": "Investment property",
+    "ifrs-full:InvestmentsInSubsidiariesJointVenturesAndAssociates": "Investments in associates & JVs",
     "ifrs-full:PropertyPlantAndEquipment": "Property, plant and equipment",
     "ifrs-full:IntangibleAssetsAndGoodwill": "Intangible assets and goodwill",
     "ifrs-full:Goodwill": "Goodwill",
+    "ifrs-full:DeferredTaxAssets": "Deferred tax assets",
+    "ifrs-full:CurrentTaxAssets": "Current tax assets",
+    "ifrs-full:OtherAssets": "Other assets",
     "ifrs-full:CurrentAssets": "Total current assets",
     "ifrs-full:NoncurrentAssets": "Total non-current assets",
     "ifrs-full:Assets": "Total assets",
     "ifrs-full:DepositsFromCustomers": "Deposits from customers",
     "ifrs-full:DepositsFromBanks": "Deposits from banks",
+    "ifrs-full:FinancialLiabilitiesAtFairValueThroughProfitOrLoss": "Financial liabilities at FVTPL",
+    "ifrs-full:FinancialLiabilitiesAtAmortisedCost": "Financial liabilities at amortised cost",
+    "ifrs-full:DerivativeFinancialLiabilities": "Derivative financial liabilities",
     "ifrs-full:DebtSecuritiesIssued": "Debt securities issued",
+    "ifrs-full:SubordinatedLiabilities": "Subordinated liabilities",
+    "ifrs-full:Provisions": "Provisions",
+    "ifrs-full:DeferredTaxLiabilities": "Deferred tax liabilities",
+    "ifrs-full:CurrentTaxLiabilities": "Current tax liabilities",
+    "ifrs-full:OtherLiabilities": "Other liabilities",
     "ifrs-full:CurrentLiabilities": "Total current liabilities",
     "ifrs-full:NoncurrentLiabilities": "Total non-current liabilities",
     "ifrs-full:Liabilities": "Total liabilities",
+    "ifrs-full:IssuedCapital": "Share capital",
+    "ifrs-full:SharePremium": "Share premium",
+    "ifrs-full:RetainedEarnings": "Retained earnings",
+    "ifrs-full:OtherReserves": "Other reserves",
+    "ifrs-full:TreasuryShares": "Treasury shares",
     "ifrs-full:EquityAttributableToOwnersOfParent": "Equity attributable to owners of parent",
     "ifrs-full:NoncontrollingInterests": "Non-controlling interests",
     "ifrs-full:Equity": "Total equity",
@@ -102,9 +141,14 @@ IFRS_STANDARD_LABELS: dict[str, str] = {
     "ifrs-full:CashFlowsFromUsedInInvestingActivities": "Net cash from investing activities",
     "ifrs-full:CashFlowsFromUsedInFinancingActivities": "Net cash from financing activities",
     "ifrs-full:IncreaseDecreaseInCashAndCashEquivalents": "Net change in cash and cash equivalents",
+    "ifrs-full:DividendsPaid": "Dividends paid",
+    "ifrs-full:IncomeTaxesPaidRefundClassifiedAsOperatingActivities": "Income taxes paid (refunded)",
+    "ifrs-full:InterestReceivedClassifiedAsOperatingActivities": "Interest received",
+    "ifrs-full:InterestPaidClassifiedAsOperatingActivities": "Interest paid",
+    "ifrs-full:DividendsReceivedClassifiedAsOperatingActivities": "Dividends received",
 }
 
-ESEF_TREE_EXTRACTOR_VERSION = "2.0.1"
+ESEF_TREE_EXTRACTOR_VERSION = "2.1.0"
 
 _ESEF_TITLES: dict[str, str] = {
     "pnl": "Consolidated Income Statement",
@@ -263,6 +307,113 @@ def discover_esef_primary_statement_roles(pre_xml: bytes) -> dict[str, dict[str,
     return roles_out
 
 
+_GLUED_FINANCE_WORDS = frozenset(
+    {
+        "after",
+        "amortised",
+        "amortized",
+        "and",
+        "assets",
+        "at",
+        "before",
+        "between",
+        "by",
+        "calculated",
+        "cost",
+        "costs",
+        "effective",
+        "expense",
+        "expenses",
+        "fair",
+        "financial",
+        "for",
+        "from",
+        "gain",
+        "gains",
+        "in",
+        "income",
+        "interest",
+        "into",
+        "liabilities",
+        "loss",
+        "losses",
+        "measured",
+        "method",
+        "net",
+        "of",
+        "on",
+        "operating",
+        "or",
+        "other",
+        "over",
+        "profit",
+        "recognised",
+        "recognized",
+        "revenue",
+        "tax",
+        "the",
+        "through",
+        "to",
+        "under",
+        "using",
+        "value",
+        "with",
+    }
+)
+
+
+def _split_glued_lowercase_token(token: str) -> str:
+    """Split occasional un-CamelCased lowercase runs in issuer extension QNames.
+
+    Only splits when the entire token (>=16 alpha chars) partitions cleanly into
+    3+ known financial words, so ordinary long words (e.g. Administrative) are untouched.
+    """
+    if len(token) < 16 or not token.isalpha():
+        return token
+    low = token.lower()
+    if low != token and not (token[0].isupper() and token[1:].islower()):
+        return token
+    n = len(low)
+    dp: list[list[str] | None] = [None] * (n + 1)
+    dp[0] = []
+    for i in range(n):
+        cur = dp[i]
+        if cur is None:
+            continue
+        for j in range(i + 2, n + 1):
+            w = low[i:j]
+            if w in _GLUED_FINANCE_WORDS:
+                cand = [*cur, w]
+                prev = dp[j]
+                if prev is None or len(cand) < len(prev):
+                    dp[j] = cand
+    parts = dp[n]
+    if not parts or len(parts) < 3:
+        return token
+    if token[0].isupper():
+        parts[0] = parts[0][:1].upper() + parts[0][1:]
+    return " ".join(parts)
+
+
+def _esef_humanize_concept(concept: str) -> str:
+    raw = _humanize_concept(concept)
+    words = [_split_glued_lowercase_token(w) for w in raw.split()]
+    text = " ".join(words).strip()
+    if not text:
+        return concept
+    # Sentence-case normal words while preserving acronyms (IFRS, EPS, AT1, FVOCI, etc.)
+    tokens = text.split()
+    out: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if idx == 0:
+            out.append(tok if (tok.isupper() and len(tok) > 1) else tok[:1].upper() + tok[1:].lower())
+        elif tok.isupper() or any(ch.isdigit() for ch in tok):
+            out.append(tok)
+        else:
+            out.append(tok.lower())
+    return " ".join(out)
+
+
 def _esef_display_label(
     concept: str,
     preferred_label: str,
@@ -276,7 +427,7 @@ def _esef_display_label(
         return str(next(iter(c_labels.values())))
     if concept in IFRS_STANDARD_LABELS:
         return IFRS_STANDARD_LABELS[concept]
-    return _humanize_concept(concept)
+    return _esef_humanize_concept(concept)
 
 
 def _index_oim_compact_facts(
@@ -358,7 +509,7 @@ def build_esef_statement_tree(
             role_uris.add(str(extra))
     pre_by_role = parse_presentation_linkbase(pre_xml, role_uris)
     cal_by_role = parse_calculation_linkbase(cal_xml, role_uris)
-    labels_map = parse_label_linkbase(lab_xml) if lab_xml else {}
+    labels_map = parse_label_linkbase(lab_xml, lang="en") if lab_xml else {}
     facts_by_concept = _index_oim_compact_facts(compact_facts)
 
     # Also build local-name fallback map for extension concepts whose prefix differs
@@ -436,22 +587,28 @@ def build_esef_statement_tree(
     }
 
 
+def _is_en_label_filename(fname: str) -> bool:
+    """True for English (`*_lab-en.xml`, `*_lab_en.xml`) or language-neutral (`*_lab.xml`) label files."""
+    low = fname.lower()
+    return low.endswith(("_lab-en.xml", "_lab_en.xml", "-lab-en.xml", "_lab.xml", "-lab.xml"))
+
+
 def _pick_esef_linkbases(entries: Mapping[str, bytes]) -> tuple[bytes, bytes, bytes]:
     pre_xml = b""
     cal_xml = b""
     lab_en = b""
-    lab_any = b""
+    lab_neutral = b""
     for fname, data in entries.items():
         lower = fname.lower()
         if lower.endswith("_pre.xml") and not pre_xml:
             pre_xml = data
         elif lower.endswith("_cal.xml") and not cal_xml:
             cal_xml = data
-        elif lower.endswith("_lab-en.xml") and not lab_en:
+        elif lower.endswith(("_lab-en.xml", "_lab_en.xml", "-lab-en.xml")) and not lab_en:
             lab_en = data
-        elif ("_lab" in lower and lower.endswith(".xml")) and not lab_any:
-            lab_any = data
-    return pre_xml, cal_xml, lab_en or lab_any
+        elif lower.endswith(("_lab.xml", "-lab.xml")) and not lab_neutral:
+            lab_neutral = data
+    return pre_xml, cal_xml, lab_en or lab_neutral
 
 
 async def sync_esef_statement_trees_for_company(
@@ -551,6 +708,7 @@ async def sync_esef_statement_trees_for_company(
 
         pkg_by_fxo: dict[str, str] = {}
         pkg_by_period: dict[str, str] = {}
+        pkgs_by_period: dict[str, list[tuple[int, str]]] = defaultdict(list)
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -565,16 +723,19 @@ async def sync_esef_statement_trees_for_company(
             )
             fxo = str(attrs.get("fxo_id") or item.get("id") or "").strip()
             pe = str(attrs.get("period_end") or "").strip()[:10]
+            report_url = str(attrs.get("report_url") or "").strip()
+            is_en = 1 if _detect_esef_language(report_url, attrs) == "en" else 0
             if fxo:
                 pkg_by_fxo[fxo] = full_pkg
-            if pe and pe not in pkg_by_period:
-                pkg_by_period[pe] = full_pkg
+            if pe:
+                if pe not in pkg_by_period or is_en:
+                    pkg_by_period[pe] = full_pkg
+                if all(existing_url != full_pkg for _, existing_url in pkgs_by_period[pe]):
+                    pkgs_by_period[pe].append((is_en, full_pkg))
 
         def _is_linkbase(fname: str) -> bool:
             low = fname.lower()
-            return low.endswith(("_pre.xml", "_cal.xml", "_lab-en.xml", "_lab.xml")) or (
-                "_lab-" in low and low.endswith(".xml")
-            )
+            return low.endswith(("_pre.xml", "_cal.xml")) or _is_en_label_filename(low)
 
         for fxo_id, period_end, facts_sha, doc_id, filed in pending:
             pkg_url = pkg_by_fxo.get(fxo_id) or pkg_by_period.get(period_end)
@@ -595,6 +756,31 @@ async def sync_esef_statement_trees_for_company(
             pre_xml, cal_xml, lab_xml = _pick_esef_linkbases(entries)
             if not pre_xml:
                 continue
+
+            # If primary package lacks an English label linkbase (e.g. dual-language filers
+            # publishing separate PT/EN or IT/EN packages), probe sibling packages for _lab-en.xml.
+            if not lab_xml and period_end in pkgs_by_period:
+                sibling_urls = [
+                    u
+                    for _, u in sorted(pkgs_by_period[period_end], key=lambda p: p[0], reverse=True)
+                    if u != pkg_url
+                ]
+                for sib_url in sibling_urls:
+                    try:
+                        await _throttle()
+                        sib_entries = await fetch_remote_zip_entries(
+                            client,
+                            sib_url,
+                            _is_en_label_filename,
+                            allowed_hosts=ESEF_ALLOWED_HOSTS,
+                            resolver=resolver,
+                        )
+                    except Exception:
+                        continue
+                    _, _, sib_lab = _pick_esef_linkbases(sib_entries)
+                    if sib_lab:
+                        lab_xml = sib_lab
+                        break
 
             compact_facts = json.loads(cas.get_bytes(facts_sha).decode("utf-8"))
             tree = build_esef_statement_tree(

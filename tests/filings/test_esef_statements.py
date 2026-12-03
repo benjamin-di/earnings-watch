@@ -364,3 +364,218 @@ def test_sec_embedded_xsd_fallback_for_oracle_style_filings(tmp_path: Path) -> N
     assert written == 1
     listed = store.list_filing_statement_trees("synth-db")
     assert listed[0]["statement_kinds"] == ["pnl"]
+
+
+def test_esef_non_english_label_linkbase_filtered_and_clean_english_fallback() -> None:
+    """German-only _lab-de.xml must not leak German labels into English statements."""
+    from filings_library.esef_statements import _esef_humanize_concept, _pick_esef_linkbases
+    from filings_library.sec_statements import parse_label_linkbase
+
+    pre_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:presentationLink xlink:type="extended" xlink:role="https://example.com/xbrl/role/all/ias_1_role-310000">
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_IncomeStatementAbstract" xlink:label="root"/>
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_RevenueFromInterest" xlink:label="rev"/>
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_InterestExpense" xlink:label="iexp"/>
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_InterestExpensecalculatedatamortisedcost" xlink:label="ieff"/>
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_NetInterestIncome" xlink:label="nii"/>
+    <link:loc xlink:type="locator" xlink:href="ifrs-full.xsd#ifrs-full_FeeAndCommissionIncomeExpense" xlink:label="nfci"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="rev" order="1"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="iexp" order="2"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="ieff" order="3"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="nii" order="4"/>
+    <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="nfci" order="5"/>
+  </link:presentationLink>
+</link:linkbase>
+"""
+    lab_de_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:labelLink xlink:type="extended" xlink:role="http://www.xbrl.org/2003/role/link">
+    <link:loc xlink:type="locator" xlink:href="ifrs.xsd#ifrs-full_InterestExpense" xlink:label="l_ie"/>
+    <link:label xlink:type="resource" xlink:label="r_ie" xlink:role="http://www.xbrl.org/2003/role/label" xml:lang="de">Zinsaufwendungen</link:label>
+    <link:labelArc xlink:type="arc" xlink:from="l_ie" xlink:to="r_ie"/>
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_NetInterestIncome" xlink:label="l_nii"/>
+    <link:label xlink:type="resource" xlink:label="r_nii" xlink:role="http://www.xbrl.org/2003/role/label" xml:lang="de">Nettozinsertrag</link:label>
+    <link:labelArc xlink:type="arc" xlink:from="l_nii" xlink:to="r_nii"/>
+  </link:labelLink>
+</link:linkbase>
+"""
+    # _pick_esef_linkbases ignores non-English _lab-de.xml
+    picked_pre, _, picked_lab = _pick_esef_linkbases(
+        {"pkg/bank_pre.xml": pre_xml, "pkg/bank_lab-de.xml": lab_de_xml}
+    )
+    assert picked_pre == pre_xml
+    assert picked_lab == b""
+
+    # Even if a German linkbase is passed directly, lang="en" strips German labels
+    assert parse_label_linkbase(lab_de_xml, lang="en") == {}
+
+    facts = [
+        {"concept": c, "period": "2025-01-01T00:00:00/2026-01-01T00:00:00", "unit": "iso4217:EUR", "value": float(i * 100_000_000), "decimals": -6}
+        for i, c in enumerate(
+            [
+                "ifrs-full:RevenueFromInterest",
+                "ifrs-full:InterestExpense",
+                "ext:InterestExpensecalculatedatamortisedcost",
+                "ext:NetInterestIncome",
+                "ifrs-full:FeeAndCommissionIncomeExpense",
+            ],
+            start=1,
+        )
+    ]
+    tree = build_esef_statement_tree(
+        fxo_id="529900SYNTH-2025-12-31-ESEF-AT-0",
+        document_id="doc-de-2025",
+        filing_date="2026-03-10",
+        period_end="2025-12-31",
+        pre_xml=pre_xml,
+        cal_xml=b"",
+        lab_xml=lab_de_xml,
+        compact_facts=facts,
+    )
+    labels = {r["concept"]: r["label"] for r in tree["statements"]["pnl"]["rows"]}
+    assert labels["ifrs-full:RevenueFromInterest"] == "Interest income"
+    assert labels["ifrs-full:InterestExpense"] == "Interest expense"
+    assert labels["ext:InterestExpensecalculatedatamortisedcost"] == "Interest expense calculated at amortised cost"
+    assert labels["ext:NetInterestIncome"] == "Net interest income"
+    assert labels["ifrs-full:FeeAndCommissionIncomeExpense"] == "Net fee and commission income"
+    assert _esef_humanize_concept("ext:AdministrativeExpenses") == "Administrative expenses"
+    assert _esef_humanize_concept("ext:TotalChangesOfAT1Capital") == "Total changes of AT1 capital"
+
+
+def test_parse_label_linkbase_prefers_english_in_multilingual_xml() -> None:
+    """When a single *_lab.xml declares German before English, lang='en' picks English."""
+    from filings_library.sec_statements import parse_label_linkbase
+
+    mixed_lab = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:labelLink xlink:type="extended" xlink:role="http://www.xbrl.org/2003/role/link">
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_RiskCosts" xlink:label="l_rc"/>
+    <link:label xlink:type="resource" xlink:label="r_rc_de" xlink:role="http://www.xbrl.org/2003/role/label" xml:lang="de">Risikokosten</link:label>
+    <link:label xlink:type="resource" xlink:label="r_rc_en" xlink:role="http://www.xbrl.org/2003/role/label" xml:lang="en-GB">Risk costs</link:label>
+    <link:labelArc xlink:type="arc" xlink:from="l_rc" xlink:to="r_rc_de"/>
+    <link:labelArc xlink:type="arc" xlink:from="l_rc" xlink:to="r_rc_en"/>
+  </link:labelLink>
+</link:linkbase>
+"""
+    parsed = parse_label_linkbase(mixed_lab, lang="en")
+    assert parsed == {"ext:RiskCosts": {"label": "Risk costs"}}
+
+
+def test_sync_esef_probes_sibling_package_for_english_labels(tmp_path: Path) -> None:
+    """Dual-package filers (e.g. PT-0 with _lab-pt.xml, PT-1 with _lab-en.xml) pull _lab-en.xml."""
+    store = FilingsStore(tmp_path / "filings.sqlite")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    comp = CompanyTarget(
+        source_key="synth-dual-bank",
+        ticker="SDBK",
+        name="Synthetic Dual-Lang Bank",
+        lei="JU1U6S0SYNTH00000000",
+    )
+    store.upsert_company(comp)
+    facts_bytes = json.dumps(_ESEF_COMPACT_FACTS).encode("utf-8")
+    facts_sha = cas.put_bytes(facts_bytes)
+    store.put_artifact(
+        source_sha256=facts_sha,
+        kind=ArtifactKind.FACTS_JSON,
+        converter_id="esef-xbrl-json",
+        converter_version="1.0.0",
+        artifact_sha256=facts_sha,
+        byte_size=len(facts_bytes),
+    )
+    fxo_pt = "JU1U6S0SYNTH00000000-2025-12-31-ESEF-PT-0"
+    fxo_en = "JU1U6S0SYNTH00000000-2025-12-31-ESEF-PT-1"
+    store.upsert_esef_json_cache(
+        fxo_pt, "synth-dual-bank", period_end="2025-12-31", facts_sha256=facts_sha, fact_count=3
+    )
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc-dual-2025",
+            source_key="synth-dual-bank",
+            adapter=SourceAdapter.ESEF_XBRL,
+            external_id=fxo_pt,
+            form_type="ESEF",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="2025 Annual Report",
+            filing_date="2026-03-10",
+            period_end="2025-12-31",
+            language="pt",
+            source_url="https://filings.xbrl.org/JU1U6S0SYNTH/2025-12-31/report-pt.xhtml",
+            source_sha256=facts_sha,
+            source_mime="application/xhtml+xml",
+            source_bytes=len(facts_bytes),
+            refetchable=True,
+        )
+    )
+    lab_pt_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+<link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <link:labelLink xlink:type="extended" xlink:role="http://www.xbrl.org/2003/role/link">
+    <link:loc xlink:type="locator" xlink:href="ext.xsd#ext_NetTradingIncome" xlink:label="l_tr"/>
+    <link:label xlink:type="resource" xlink:label="r_tr" xlink:role="http://www.xbrl.org/2003/role/label" xml:lang="pt">Resultados de negociacao</link:label>
+    <link:labelArc xlink:type="arc" xlink:from="l_tr" xlink:to="r_tr"/>
+  </link:labelLink>
+</link:linkbase>
+"""
+    lab_en_custom = _ESEF_LAB_EN_XML.replace(b"Net trading income", b"Net trading and FX result")
+    zip_pt = _make_zip_bytes(
+        {
+            "pkg/bank_pre.xml": _ESEF_PRE_XML,
+            "pkg/bank_cal.xml": _ESEF_CAL_XML,
+            "pkg/bank_lab-pt.xml": lab_pt_xml,
+        }
+    )
+    zip_en = _make_zip_bytes(
+        {
+            "pkg/bank_pre.xml": _ESEF_PRE_XML,
+            "pkg/bank_cal.xml": _ESEF_CAL_XML,
+            "pkg/bank_lab-en.xml": lab_en_custom,
+        }
+    )
+    h_pt = _range_zip_handler(zip_pt)
+    h_en = _range_zip_handler(zip_en)
+    api_listing = {
+        "data": [
+            {
+                "id": fxo_pt,
+                "attributes": {
+                    "fxo_id": fxo_pt,
+                    "period_end": "2025-12-31",
+                    "report_url": "/JU1U6S0SYNTH/2025-12-31/pt/report-pt.xhtml",
+                    "package_url": "/JU1U6S0SYNTH/2025-12-31/pkg-pt.zip",
+                },
+            },
+            {
+                "id": fxo_en,
+                "attributes": {
+                    "fxo_id": fxo_en,
+                    "period_end": "2025-12-31",
+                    "report_url": "/JU1U6S0SYNTH/2025-12-31/en/report-en.xhtml",
+                    "package_url": "/JU1U6S0SYNTH/2025-12-31/pkg-en.zip",
+                },
+            },
+        ]
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/filings":
+            return httpx.Response(200, json=api_listing)
+        if request.url.path.endswith("pkg-en.zip"):
+            return h_en(request)
+        return h_pt(request)
+
+    written = asyncio.run(
+        sync_esef_statement_trees_for_company(
+            comp,
+            store,
+            cas,
+            transport=httpx.MockTransport(_handler),
+            resolver=lambda _h, _p: ["93.184.216.34"],
+            min_interval_seconds=0.0,
+        )
+    )
+    assert written == 1
+    meta = store.get_filing_statement_tree("doc-dual-2025")
+    assert meta is not None
+    tree = json.loads(cas.get_bytes(str(meta["tree_sha256"])).decode("utf-8"))
+    labels = {r["concept"]: r["label"] for r in tree["statements"]["pnl"]["rows"]}
+    assert labels["ext:NetTradingIncome"] == "Net trading and FX result"

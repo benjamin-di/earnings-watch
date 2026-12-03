@@ -166,8 +166,26 @@ def discover_primary_statement_roles(filing_summary_xml: bytes) -> dict[str, dic
     return {k: v[1] for k, v in found.items()}
 
 
-def parse_label_linkbase(lab_xml: bytes) -> dict[str, dict[str, str]]:
-    """Parse XBRL `*_lab.xml` into `{concept: {role_suffix: label_text}}`."""
+_XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
+
+
+def _matches_xml_lang(raw_lang: str, target_lang: str) -> bool:
+    """Return True if an XBRL `xml:lang` attribute matches `target_lang` (or is omitted)."""
+    cleaned = raw_lang.strip().lower()
+    if not cleaned:
+        return True
+    target = target_lang.strip().lower()
+    return cleaned == target or cleaned.startswith((f"{target}-", f"{target}_"))
+
+
+def parse_label_linkbase(
+    lab_xml: bytes, *, lang: str | None = None
+) -> dict[str, dict[str, str]]:
+    """Parse XBRL `*_lab.xml` into `{concept: {role_suffix: label_text}}`.
+
+    When `lang` is set (e.g. `"en"`), `<link:label>` elements declaring a different
+    `xml:lang` (such as `"de"`, `"it"`, `"fr"`) are skipped.
+    """
     try:
         root = ET.fromstring(lab_xml)
     except ET.ParseError:
@@ -184,6 +202,10 @@ def parse_label_linkbase(lab_xml: bytes) -> dict[str, dict[str, str]]:
 
         res_by_id: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for lbl in link.findall(f"{_LINK_NS}label"):
+            if lang is not None:
+                xml_lang = lbl.attrib.get(_XML_LANG, "")
+                if not _matches_xml_lang(xml_lang, lang):
+                    continue
             lbl_id = lbl.attrib.get(f"{_XLINK_NS}label", "")
             role = (lbl.attrib.get(f"{_XLINK_NS}role", "") or "").rsplit("/", 1)[-1] or "label"
             text = re.sub(r"\s+", " ", (lbl.text or "").strip())
