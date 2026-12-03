@@ -4,6 +4,10 @@
 
 ### Added
 - `pdf_statements` (`pdf-layout-7`): Extract pre-IPO audited annual financials (`FY2022`–`FY2024`) from HKEX `GLOBAL OFFERING` Appendix I Accountant's Report PDFs via mixed-duration column detection (`12M` + `6M`/`9M`/`8M`), emitting audited FY-end columns after full-table calculation tie-out so recent HKEX IPO issuers display full historical financials alongside post-IPO filings (`Fixes #30`).
+- `filings_library/extractor/html_ixbrl` & `web_api`: deterministic per-document iXBRL fact-anchor index (`extract_ixbrl_fact_anchors`) and `GET /api/documents/{document_id}/locate-fact` resolving SEC/ESEF facts to exact chunk-relative `(table_idx, row_idx, col_idx)` coordinates and matching Databook Excel floats with rounding tolerance.
+- `filings_library/statement_stitcher` & `sec_statements`: preserve `fact_id`/`context_ref` from SEC XBRL instances and emit `sources[]` provenance entries on stitched cells (including `is_comparative` and derived operands).
+- `filings_library/xlsx_export`: embed deep-link viewer hyperlinks (`build_viewer_url`) on numeric cells in exported Standardized and As-Reported `.xlsx` workbooks.
+- `filings_library/extractor/xlsx_extract`: align sheet column cap from 50 to 80 to match `databook_statements.py`.
 
 ### Fixed
 - Stripped HKEX printer `\u045e` dot-leader glyphs, made `_SPACE_MINUS_RE` fallback-only for tight 5-column nil dashes, extended wrapped/singular BS section headers (`NON-CURRENT LIABILITIES`, `Non-current liability`, `DEFICIT`) and canonical P&L/BS label patterns (`year/period`, `Gross (loss)/profit`, `TOTAL EQUITY - DEFICIT`), and prevented `offering` trees from vetoing post-IPO periodic reports in `statement_stitcher.py`.
