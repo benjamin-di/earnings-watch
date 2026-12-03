@@ -55,12 +55,24 @@ export function normalizeCompanyTab(rawTab) {
   return "filings";
 }
 
+export function hasCompanyFinancials(company) {
+  return Boolean(company?.has_company_facts || company?.has_as_reported);
+}
+
+export function renderCompanyFinancialsBadgeHtml(company) {
+  if (!hasCompanyFinancials(company)) return "";
+  if (company?.financials_source === "xbrl" || (company?.has_company_facts && !company?.financials_source)) {
+    return '<span class="badge badge-green">XBRL</span>';
+  }
+  return '<span class="badge badge-muted">FIN</span>';
+}
+
 export function defaultCompanyTab(company, explicitTab = "") {
   const raw = String(explicitTab || "").trim();
   const hasDocs = Number(company?.document_count || 0) > 0;
   if (raw) {
     const normalized = normalizeCompanyTab(raw);
-    if (normalized === "financials" && !company?.has_company_facts) {
+    if (normalized === "financials" && !hasCompanyFinancials(company)) {
       return hasDocs ? "filings" : "events";
     }
     return normalized;
@@ -785,7 +797,7 @@ async function selectCompany(
     if (switchingCompany || state.companyTab === "filings" || state.companyTab === "financials") {
       state.companyTab = "events";
     }
-  } else if (state.companyTab === "financials" && !activeComp?.has_company_facts) {
+  } else if (state.companyTab === "financials" && !hasCompanyFinancials(activeComp)) {
     state.companyTab = "filings";
   }
 
@@ -894,7 +906,7 @@ function renderCompanyListItems(filterVal) {
             ? `<span class="badge badge-blue">${c.document_count}</span>`
             : `<span class="badge badge-muted">Events</span>`
         }
-        ${c.has_company_facts ? '<span class="badge badge-green">XBRL</span>' : ""}
+        ${renderCompanyFinancialsBadgeHtml(c)}
       </div>
     </div>
   `
@@ -1624,21 +1636,38 @@ export function renderAsReportedErrorBannerHtml(errorMsg) {
   return `<div class="xbrl-inline-bar" role="alert"><div class="doc-sub" style="color:var(--warn, #d97706);">As-reported statements unavailable (${esc(errorMsg)}) — showing standardized summary</div><div class="toolbar-actions"><button type="button" class="btn btn-xs" id="retry-as-reported-btn">Retry</button></div></div>`;
 }
 
-function renderCompanyFinancialsPane() {
-  const subtab = state.companyFinSubtab || "pnl";
-  const ar =
-    state.companyAsReportedSourceKey === state.selectedCompany ? state.companyAsReported : null;
-  const arErrorBanner = renderAsReportedErrorBannerHtml(state.companyAsReportedError);
+export function renderCompanyFinancialsPaneHtml({
+  activeComp = null,
+  selectedCompany = "",
+  subtab = "pnl",
+  ar = null,
+  arLoading = false,
+  arError = null,
+  arPeriodicity = "annual",
+  arCfMode = "ytd",
+  arMetricMode = "values",
+  facts = null,
+  factsLoading = false,
+  factsPeriodicity = "annual",
+  valuation = null,
+  order = "asc",
+  inlineYoy = false,
+  chartKeys = [],
+} = {}) {
+  const arErrorBanner = renderAsReportedErrorBannerHtml(arError);
   const availStmts = Array.isArray(ar?.available_statements) ? ar.available_statements : [];
-  const hasAsReported = Boolean(ar?.has_as_reported || availStmts.length);
+  const hasAsReported = Boolean(ar?.has_as_reported || availStmts.length || activeComp?.has_as_reported);
+  const hasCompanyFacts = Boolean(activeComp?.has_company_facts);
+  const isHalfYear = activeComp?.period_scheme === "half-year";
+  const interimLabel = isHalfYear ? "Interim" : "Quarterly";
 
-  const order = state.companyFinOrder === "desc" ? "desc" : "asc";
-  const inlineYoy = Boolean(state.companyFinInlineYoy);
-  const chartKeys = Array.isArray(state.companyFinChartKeys) ? state.companyFinChartKeys : [];
+  const normOrder = order === "desc" ? "desc" : "asc";
+  const normInlineYoy = Boolean(inlineYoy);
+  const normChartKeys = Array.isArray(chartKeys) ? chartKeys : [];
   const orderToggleHtml = `
     <div class="seg-group" role="group" aria-label="Column order">
-      <button type="button" class="btn btn-xs${order === "asc" ? " btn-primary" : ""}" data-fin-order="asc" title="Oldest to newest (left to right)">Old → New</button>
-      <button type="button" class="btn btn-xs${order === "desc" ? " btn-primary" : ""}" data-fin-order="desc" title="Newest to oldest (left to right)">New → Old</button>
+      <button type="button" class="btn btn-xs${normOrder === "asc" ? " btn-primary" : ""}" data-fin-order="asc" title="Oldest to newest (left to right)">Old → New</button>
+      <button type="button" class="btn btn-xs${normOrder === "desc" ? " btn-primary" : ""}" data-fin-order="desc" title="Newest to oldest (left to right)">New → Old</button>
     </div>
   `;
 
@@ -1653,25 +1682,37 @@ function renderCompanyFinancialsPane() {
           `
           : ""
       }
-      <button type="button" class="pill ${subtab === "ratios" ? "active" : ""}" data-fin-subtab="ratios">Ratios &amp; Valuation</button>
-      <button type="button" class="pill ${subtab === "standardized" ? "active" : ""}" data-fin-subtab="standardized">Standardized</button>
+      ${
+        hasCompanyFacts
+          ? `
+            <button type="button" class="pill ${subtab === "ratios" ? "active" : ""}" data-fin-subtab="ratios">Ratios &amp; Valuation</button>
+            <button type="button" class="pill ${subtab === "standardized" ? "active" : ""}" data-fin-subtab="standardized">Standardized</button>
+          `
+          : ""
+      }
     </div>
   `;
 
   if (subtab !== "standardized" && subtab !== "ratios") {
-    if (state.companyAsReportedLoading) {
+    if (arLoading) {
       return `${subtabsHtml}<div class="empty-state">Loading financial statements…</div>`;
     }
+    const periodicity = arPeriodicity || "annual";
+    const periodicityToggleHtml = `
+      <div class="seg-group" role="group" aria-label="Statement periodicity">
+        <button type="button" class="btn btn-xs${periodicity === "annual" ? " btn-primary" : ""}" data-ar-periodicity="annual">Annual</button>
+        <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-ar-periodicity="quarterly">${interimLabel}</button>
+      </div>
+    `;
     if (ar && ar.has_as_reported) {
-      const periodicity = state.companyAsReportedPeriodicity || "annual";
-      const cfMode = state.companyAsReportedCfMode || "ytd";
+      const cfMode = arCfMode || "ytd";
       const metricMode =
-        subtab !== "pnl" && state.companyAsReportedMetricMode === "pct_rev"
+        subtab !== "pnl" && arMetricMode === "pct_rev"
           ? "values"
-          : state.companyAsReportedMetricMode || "values";
-      const xlsxUrl = `/api/companies/${encodeURIComponent(state.selectedCompany)}/as-reported.xlsx?periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
+          : arMetricMode || "values";
+      const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/as-reported.xlsx?periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
       const cfToggleHtml =
-        subtab === "cf" && periodicity === "quarterly"
+        subtab === "cf" && periodicity === "quarterly" && !isHalfYear
           ? `
             <div class="seg-group" role="group" aria-label="Cash flow mode">
               <button type="button" class="btn btn-xs${cfMode === "ytd" ? " btn-primary" : ""}" data-cf-mode="ytd">YTD (As Filed)</button>
@@ -1685,7 +1726,7 @@ function renderCompanyFinancialsPane() {
           ${subtab === "pnl" ? `<button type="button" class="btn btn-xs${metricMode === "pct_rev" ? " btn-primary" : ""}" data-metric-mode="pct_rev">% Rev</button>` : ""}
           <button type="button" class="btn btn-xs${metricMode === "yoy" ? " btn-primary" : ""}" data-metric-mode="yoy">YoY %</button>
         </div>
-        ${metricMode === "values" ? `<button type="button" class="btn btn-xs${inlineYoy ? " btn-primary" : ""}" data-inline-yoy="1" title="Show YoY % inline below values">+ YoY</button>` : ""}
+        ${metricMode === "values" ? `<button type="button" class="btn btn-xs${normInlineYoy ? " btn-primary" : ""}" data-inline-yoy="1" title="Show YoY % inline below values">+ YoY</button>` : ""}
       `;
       const subtitleParts = [ar.title || "As-Reported Statement"];
       if (ar.scale_label) subtitleParts.push(ar.scale_label);
@@ -1695,10 +1736,7 @@ function renderCompanyFinancialsPane() {
         <div class="xbrl-inline-bar">
           <div class="doc-sub">${esc(subtitleParts.join(" · "))}</div>
           <div class="toolbar-actions">
-            <div class="seg-group" role="group" aria-label="Statement periodicity">
-              <button type="button" class="btn btn-xs${periodicity === "annual" ? " btn-primary" : ""}" data-ar-periodicity="annual">Annual</button>
-              <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-ar-periodicity="quarterly">Quarterly</button>
-            </div>
+            ${periodicityToggleHtml}
             ${cfToggleHtml}
             ${metricToggleHtml}
             ${orderToggleHtml}
@@ -1707,19 +1745,33 @@ function renderCompanyFinancialsPane() {
             <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
           </div>
         </div>
-        ${renderAsReportedTableHtml(ar, { metricMode, order, inlineYoy, chartKeys })}
+        ${renderAsReportedTableHtml(ar, { metricMode, order: normOrder, inlineYoy: normInlineYoy, chartKeys: normChartKeys })}
+      `;
+    }
+    if (availStmts.length > 0 || !hasCompanyFacts) {
+      const emptyPeriodLabel =
+        periodicity === "quarterly" ? (isHalfYear ? "interim" : "quarterly") : "annual";
+      return `
+        ${subtabsHtml}
+        ${arErrorBanner}
+        <div class="xbrl-inline-bar">
+          <div class="doc-sub">As-Reported Statement</div>
+          <div class="toolbar-actions">
+            ${periodicityToggleHtml}
+          </div>
+        </div>
+        <div class="empty-state">No as-reported ${esc(emptyPeriodLabel)} data for this statement yet.</div>
       `;
     }
   }
 
-  if (state.companyFactsLoading) {
+  if (factsLoading) {
     return `${subtabsHtml}<div class="empty-state">Loading financial statements…</div>`;
   }
-  const periodicity = normalizeFactsPeriodicity(state.companyFactsPeriodicity);
+  const periodicity = normalizeFactsPeriodicity(factsPeriodicity);
   const f =
-    state.companyFactsSourceKey === state.selectedCompany &&
-    normalizeFactsPeriodicity(state.companyFacts?.periodicity) === periodicity
-      ? state.companyFacts
+    facts && normalizeFactsPeriodicity(facts?.periodicity) === periodicity
+      ? facts
       : null;
   const toggleHtml = `
     <div class="seg-group" role="group" aria-label="Financials periodicity">
@@ -1729,8 +1781,7 @@ function renderCompanyFinancialsPane() {
     </div>
   `;
   if (subtab === "ratios") {
-    const valuation = state.companyMarket?.valuation || null;
-    const xlsxUrl = `/api/companies/${encodeURIComponent(state.selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
+    const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
     return `
       ${subtabsHtml}
       ${arErrorBanner}
@@ -1744,14 +1795,14 @@ function renderCompanyFinancialsPane() {
           <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
         </div>
       </div>
-      ${renderRatiosValuationPaneHtml(f, valuation, { order, chartKeys })}
+      ${renderRatiosValuationPaneHtml(f, valuation, { order: normOrder, chartKeys: normChartKeys })}
     `;
   }
   if (!f || !f.has_facts) {
     return `${subtabsHtml}${arErrorBanner}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const rawPeriods = f.periods || [];
-  const periods = sortFinancialPeriods(rawPeriods, f.period_meta, order);
+  const periods = sortFinancialPeriods(rawPeriods, f.period_meta, normOrder);
   const periodMeta = f.period_meta || {};
   const rows = f.rows || [];
   const checks = f.checks || [];
@@ -1763,12 +1814,12 @@ function renderCompanyFinancialsPane() {
       : periodicity === "quarterly"
         ? "Quarterly"
         : "Annual";
-  const xlsxUrl = `/api/companies/${encodeURIComponent(state.selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
+  const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
   const warnBanner = warnChecks.length
     ? `<div class="doc-sub" style="color:var(--warn, #d97706);margin-bottom:8px;">Check warning: ${esc(warnChecks.map((c) => c.message).join(" · "))}</div>`
     : "";
-  const chartHtml = renderFinancialsChartSvg(rows, periods, chartKeys);
-  const chartSet = new Set(chartKeys);
+  const chartHtml = renderFinancialsChartSvg(rows, periods, normChartKeys);
+  const chartSet = new Set(normChartKeys);
   return `
     ${subtabsHtml}
     ${arErrorBanner}
@@ -1849,6 +1900,34 @@ function renderCompanyFinancialsPane() {
           }</div>`
     }
   `;
+}
+
+function renderCompanyFinancialsPane() {
+  const activeComp = state.selectedCompany
+    ? state.companies.find((c) => c.source_key === state.selectedCompany)
+    : null;
+  const ar =
+    state.companyAsReportedSourceKey === state.selectedCompany ? state.companyAsReported : null;
+  const facts =
+    state.companyFactsSourceKey === state.selectedCompany ? state.companyFacts : null;
+  return renderCompanyFinancialsPaneHtml({
+    activeComp,
+    selectedCompany: state.selectedCompany || "",
+    subtab: state.companyFinSubtab || "pnl",
+    ar,
+    arLoading: Boolean(state.companyAsReportedLoading),
+    arError: state.companyAsReportedError,
+    arPeriodicity: state.companyAsReportedPeriodicity || "annual",
+    arCfMode: state.companyAsReportedCfMode || "ytd",
+    arMetricMode: state.companyAsReportedMetricMode || "values",
+    facts,
+    factsLoading: Boolean(state.companyFactsLoading),
+    factsPeriodicity: state.companyFactsPeriodicity,
+    valuation: state.companyMarket?.valuation || null,
+    order: state.companyFinOrder,
+    inlineYoy: state.companyFinInlineYoy,
+    chartKeys: state.companyFinChartKeys,
+  });
 }
 
 export function renderCompanyHeaderHtml(activeComp, { nextEvent = null, embedded = false } = {}) {
@@ -2354,7 +2433,7 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
       <div class="dossier-tabs" role="tablist" aria-label="Company sections">
         <button type="button" role="tab" aria-selected="${state.companyTab === "filings" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "filings" ? "active" : ""}" data-company-tab="filings">Filings</button>
         ${
-          activeComp.has_company_facts
+          hasCompanyFinancials(activeComp)
             ? `<button type="button" role="tab" aria-selected="${state.companyTab === "financials" ? "true" : "false"}" class="dossier-tab ${state.companyTab === "financials" ? "active" : ""}" data-company-tab="financials">Financials</button>`
             : ""
         }
@@ -3228,7 +3307,13 @@ async function loadCompanyFinancialsForTab(
   sourceKey,
   { signal, bypassCache = false, resetMatrixScroll = false } = {}
 ) {
-  const subtab = state.companyFinSubtab || "pnl";
+  const activeComp = state.companies.find((c) => c.source_key === sourceKey) || null;
+  const hasCompanyFacts = Boolean(activeComp?.has_company_facts);
+  let subtab = state.companyFinSubtab || "pnl";
+  if ((subtab === "standardized" || subtab === "ratios") && !hasCompanyFacts) {
+    subtab = "pnl";
+    state.companyFinSubtab = "pnl";
+  }
   const effectiveSignal = signal ?? state.companyAbortController?.signal;
   if (!state.companyMarket?.valuation) {
     loadCompanyMarketRange(sourceKey, state.marketRange, {
@@ -3257,7 +3342,7 @@ async function loadCompanyFinancialsForTab(
       state.companyAsReportedError = null;
       state.companyAsReportedLoading = false;
       const avail = Array.isArray(cached?.available_statements) ? cached.available_statements : [];
-      if (!cached?.has_as_reported && !avail.length) {
+      if (!cached?.has_as_reported && !avail.length && hasCompanyFacts) {
         state.companyFinSubtab = "standardized";
         await loadCompanyFactsForTab(sourceKey, {
           signal: effectiveSignal,
@@ -3280,7 +3365,7 @@ async function loadCompanyFinancialsForTab(
     state.companyAsReported = data;
     state.companyAsReportedSourceKey = sourceKey;
     const avail = Array.isArray(data?.available_statements) ? data.available_statements : [];
-    if (!data?.has_as_reported && !avail.length) {
+    if (!data?.has_as_reported && !avail.length && hasCompanyFacts) {
       state.companyFinSubtab = "standardized";
       state.companyAsReportedLoading = false;
       await loadCompanyFactsForTab(sourceKey, { signal: effectiveSignal, bypassCache });
@@ -3290,10 +3375,12 @@ async function loadCompanyFinancialsForTab(
     if (isAbortError(err) || reqId !== state.asReportedSeq || state.selectedCompany !== sourceKey) return;
     state.companyAsReported = null;
     state.companyAsReportedError = err?.message || "Request failed";
-    state.companyFinSubtab = "standardized";
-    state.companyAsReportedLoading = false;
-    await loadCompanyFactsForTab(sourceKey, { signal: effectiveSignal, bypassCache });
-    return;
+    if (hasCompanyFacts) {
+      state.companyFinSubtab = "standardized";
+      state.companyAsReportedLoading = false;
+      await loadCompanyFactsForTab(sourceKey, { signal: effectiveSignal, bypassCache });
+      return;
+    }
   } finally {
     if (reqId === state.asReportedSeq && state.selectedCompany === sourceKey) {
       state.companyAsReportedLoading = false;

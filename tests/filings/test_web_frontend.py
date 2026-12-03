@@ -989,3 +989,150 @@ def test_market_strip_uses_theme_contrast_tokens_not_hardcoded_dark_reds() -> No
     assert "color: #15803d;" not in css
     assert "color: #b91c1c;" not in css
     assert ".mkt-range-track {" in css and "height: 6px;" in css
+
+
+def test_financials_tab_gating_and_rail_badges_for_non_xbrl_issuers() -> None:
+    _run_node(
+        """
+        const pdfComp = {
+          source_key: "beta",
+          document_count: 5,
+          has_company_facts: false,
+          has_as_reported: true,
+          financials_source: "pdf",
+          period_scheme: "half-year",
+        };
+        const xbrlComp = {
+          source_key: "alpha",
+          document_count: 10,
+          has_company_facts: true,
+          has_as_reported: true,
+          financials_source: "xbrl",
+          period_scheme: "calendar-q",
+        };
+        const legacyXbrlComp = {
+          source_key: "legacy",
+          document_count: 4,
+          has_company_facts: true,
+        };
+        const noFinComp = {
+          source_key: "empty",
+          document_count: 3,
+          has_company_facts: false,
+          has_as_reported: false,
+          financials_source: null,
+        };
+
+        assert.equal(app.hasCompanyFinancials(pdfComp), true);
+        assert.equal(app.hasCompanyFinancials(xbrlComp), true);
+        assert.equal(app.hasCompanyFinancials(noFinComp), false);
+
+        // defaultCompanyTab allows "financials" when has_as_reported=true & has_company_facts=false
+        assert.equal(app.defaultCompanyTab(pdfComp, "financials"), "financials");
+        assert.equal(app.defaultCompanyTab(noFinComp, "financials"), "filings");
+
+        // Rail badges: FIN for pdf, XBRL for xbrl and legacy has_company_facts
+        const pdfBadge = app.renderCompanyFinancialsBadgeHtml(pdfComp);
+        assert.equal(pdfBadge, '<span class="badge badge-muted">FIN</span>');
+        assert.ok(!pdfBadge.includes("XBRL"));
+
+        assert.equal(
+          app.renderCompanyFinancialsBadgeHtml(xbrlComp),
+          '<span class="badge badge-green">XBRL</span>'
+        );
+        assert.equal(
+          app.renderCompanyFinancialsBadgeHtml(legacyXbrlComp),
+          '<span class="badge badge-green">XBRL</span>'
+        );
+        assert.equal(app.renderCompanyFinancialsBadgeHtml(noFinComp), "");
+        """
+    )
+
+
+def test_half_year_interim_label_and_empty_periodicity_preserves_toolbar() -> None:
+    _run_node(
+        """
+        const halfYearComp = {
+          source_key: "hkex-co",
+          has_company_facts: false,
+          has_as_reported: true,
+          financials_source: "pdf",
+          period_scheme: "half-year",
+        };
+        const quarterlyComp = {
+          source_key: "us-co",
+          has_company_facts: true,
+          has_as_reported: true,
+          financials_source: "xbrl",
+          period_scheme: "calendar-q",
+        };
+        const sampleAr = {
+          has_as_reported: true,
+          available_statements: ["pnl", "bs", "cf"],
+          statement: "cf",
+          title: "Cash Flows",
+          periodicity: "quarterly",
+          unit: "HKD",
+          periods: ["2026-H1"],
+          period_meta: { "2026-H1": { period_end: "2026-06-30" } },
+          rows: [],
+          checks: [],
+        };
+
+        // Half-year issuer renders "Interim" instead of "Quarterly", hides "Standalone Q", and omits XBRL-only subtabs
+        const hyCfHtml = app.renderCompanyFinancialsPaneHtml({
+          activeComp: halfYearComp,
+          selectedCompany: "hkex-co",
+          subtab: "cf",
+          ar: sampleAr,
+          arPeriodicity: "quarterly",
+          arCfMode: "ytd",
+        });
+        assert.ok(hyCfHtml.includes('data-ar-periodicity="quarterly">Interim</button>'));
+        assert.ok(!hyCfHtml.includes('data-ar-periodicity="quarterly">Quarterly</button>'));
+        assert.ok(!hyCfHtml.includes("Standalone Q"));
+        assert.ok(!hyCfHtml.includes('data-fin-subtab="ratios"'));
+        assert.ok(!hyCfHtml.includes('data-fin-subtab="standardized"'));
+
+        // Quarterly issuer still renders "Quarterly" and "Standalone Q" on CF
+        const qCfHtml = app.renderCompanyFinancialsPaneHtml({
+          activeComp: quarterlyComp,
+          selectedCompany: "us-co",
+          subtab: "cf",
+          ar: sampleAr,
+          arPeriodicity: "quarterly",
+          arCfMode: "ytd",
+        });
+        assert.ok(qCfHtml.includes('data-ar-periodicity="quarterly">Quarterly</button>'));
+        assert.ok(qCfHtml.includes("Standalone Q"));
+        assert.ok(qCfHtml.includes('data-fin-subtab="ratios"'));
+        assert.ok(qCfHtml.includes('data-fin-subtab="standardized"'));
+
+        // Empty periodicity with available_statements keeps the periodicity toolbar visible instead of falling through to Standardized
+        const emptyPeriodHtml = app.renderCompanyFinancialsPaneHtml({
+          activeComp: halfYearComp,
+          selectedCompany: "hkex-co",
+          subtab: "pnl",
+          ar: { has_as_reported: false, available_statements: ["pnl", "bs"] },
+          arPeriodicity: "quarterly",
+        });
+        assert.ok(emptyPeriodHtml.includes('data-ar-periodicity="annual">Annual</button>'));
+        assert.ok(emptyPeriodHtml.includes('data-ar-periodicity="quarterly">Interim</button>'));
+        assert.ok(emptyPeriodHtml.includes("No as-reported interim data for this statement yet."));
+        assert.ok(!emptyPeriodHtml.includes("No standardized"));
+
+        // Even for an XBRL issuer with available_statements, empty periodicity must NOT fall through to Standardized
+        const xbrlEmptyPeriodHtml = app.renderCompanyFinancialsPaneHtml({
+          activeComp: quarterlyComp,
+          selectedCompany: "us-co",
+          subtab: "pnl",
+          ar: { has_as_reported: false, available_statements: ["pnl"] },
+          arPeriodicity: "quarterly",
+          facts: { has_facts: true, periodicity: "annual", rows: [], periods: [] },
+        });
+        assert.ok(xbrlEmptyPeriodHtml.includes('data-ar-periodicity="annual">Annual</button>'));
+        assert.ok(xbrlEmptyPeriodHtml.includes('data-ar-periodicity="quarterly">Quarterly</button>'));
+        assert.ok(xbrlEmptyPeriodHtml.includes("No as-reported quarterly data for this statement yet."));
+        assert.ok(!xbrlEmptyPeriodHtml.includes("No standardized"));
+        """
+    )

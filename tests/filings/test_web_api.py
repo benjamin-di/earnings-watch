@@ -913,3 +913,48 @@ async def test_ffd_only_company_facts_does_not_claim_xbrl_financials(tmp_path: P
     status_alice = await svc.status("sub-alice")
     alpha_entry = next(c for c in status_alice["companies"] if c["source_key"] == "alpha")
     assert alpha_entry["has_company_facts"] is True
+
+
+@pytest.mark.asyncio
+async def test_status_provenance_and_cadence_for_statement_tree_only_issuer(
+    tmp_path: Path,
+) -> None:
+    svc, _, _, doc_beta_id = _seed_service(tmp_path)
+    # Mark beta as half-year and seed ONLY a pdf_layout filing_statement_trees row (no financial_observations).
+    svc._store.upsert_company(
+        CompanyTarget(
+            source_key="beta",
+            ticker="BETA",
+            exchange="HKEX",
+            name="Beta Bio",
+            period_scheme="half-year",
+        )
+    )
+    pdf_tree_sha = svc._cas.put_bytes(
+        json.dumps({"source_method": "pdf_layout", "statements": {}}).encode("utf-8")
+    )
+    svc._store.upsert_filing_statement_tree(
+        document_id=doc_beta_id,
+        source_key="beta",
+        accession="hkex-99",
+        form_type="Annual Report",
+        filing_date="2026-04-10",
+        period_end="2025-12-31",
+        tree_sha256=pdf_tree_sha,
+        statement_kinds=["pnl", "bs"],
+    )
+
+    status_bob = await svc.status("sub-bob")
+    beta_entry = next(c for c in status_bob["companies"] if c["source_key"] == "beta")
+    assert beta_entry["has_company_facts"] is False
+    assert beta_entry["has_as_reported"] is True
+    assert beta_entry["financials_source"] == "pdf"
+    assert beta_entry["period_scheme"] == "half-year"
+
+    # Existing us-gaap issuer (alpha) reports xbrl + calendar-q.
+    status_alice = await svc.status("sub-alice")
+    alpha_entry = next(c for c in status_alice["companies"] if c["source_key"] == "alpha")
+    assert alpha_entry["has_company_facts"] is True
+    assert alpha_entry["has_as_reported"] is False
+    assert alpha_entry["financials_source"] == "xbrl"
+    assert alpha_entry["period_scheme"] == "calendar-q"

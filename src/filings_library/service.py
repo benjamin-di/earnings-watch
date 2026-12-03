@@ -923,17 +923,66 @@ class FilingsService:
                 else:
                     latest_filing_date = None
 
-                has_facts = self._store.has_financial_observations(sk)
-                if not has_facts:
+                obs_methods = {
+                    str(r["source_method"])
+                    for r in self._store.conn.execute(
+                        "SELECT DISTINCT source_method FROM financial_observations WHERE source_key = ?",
+                        (sk,),
+                    ).fetchall()
+                    if r["source_method"]
+                }
+                has_facts = bool(obs_methods)
+                has_sec_facts = False
+                if not has_facts or not (obs_methods & {"sec_xbrl", "esef_json"}):
                     facts_meta = self._store.get_company_facts(sk)
                     if facts_meta is not None:
                         fsha = str(facts_meta["facts_sha256"])
                         if self._cas.has(fsha):
                             try:
                                 facts_json = json.loads(self._cas.get_bytes(fsha).decode("utf-8"))
-                                has_facts = bool(companyfacts_financial_accessions(facts_json))
+                                has_sec_facts = bool(companyfacts_financial_accessions(facts_json))
                             except Exception:
-                                has_facts = False
+                                has_sec_facts = False
+                if not has_facts:
+                    has_facts = has_sec_facts
+
+                has_as_reported = (
+                    self._store.conn.execute(
+                        "SELECT 1 FROM filing_statement_trees WHERE source_key = ? LIMIT 1",
+                        (sk,),
+                    ).fetchone()
+                    is not None
+                )
+                financials_source: str | None = None
+                if has_sec_facts or (obs_methods & {"sec_xbrl", "esef_json"}):
+                    financials_source = "xbrl"
+                elif "databook_xlsx" in obs_methods:
+                    financials_source = "databook"
+                else:
+                    has_pdf_tree = "pdf_tree" in obs_methods
+                    if not has_pdf_tree and has_as_reported:
+                        tree_rows = self._store.conn.execute(
+                            "SELECT tree_sha256 FROM filing_statement_trees WHERE source_key = ? ORDER BY period_end DESC, filing_date DESC LIMIT 20",
+                            (sk,),
+                        ).fetchall()
+                        for tr in tree_rows:
+                            tsha = str(tr["tree_sha256"] or "")
+                            if tsha and self._cas.has(tsha):
+                                try:
+                                    if (
+                                        json.loads(self._cas.get_bytes(tsha).decode("utf-8")).get(
+                                            "source_method"
+                                        )
+                                        == "pdf_layout"
+                                    ):
+                                        has_pdf_tree = True
+                                        break
+                                except Exception:
+                                    pass
+                    if has_pdf_tree:
+                        financials_source = "pdf"
+                    elif "html_tree" in obs_methods or has_as_reported:
+                        financials_source = "html"
                 webcast_rows = self._store.conn.execute(
                     """
                     SELECT source_url
@@ -993,6 +1042,9 @@ class FilingsService:
                         "adapters": adapters,
                         "latest_filing_date": latest_filing_date,
                         "has_company_facts": has_facts,
+                        "has_as_reported": has_as_reported,
+                        "financials_source": financials_source,
+                        "period_scheme": company.period_scheme,
                         "pack_coverage": pack,
                         "period_coverage": reported_period_coverage,
                         "webcast_vendors": pack["webcast_vendors"],
