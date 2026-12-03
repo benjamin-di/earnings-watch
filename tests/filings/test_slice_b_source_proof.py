@@ -465,3 +465,21 @@ def test_locate_fact_div_based_esef_resolves_chunk_and_period_year(tmp_path: Pat
     )
     assert proc.returncode == 0, f"node failed: {proc.stderr}"
     assert "OK" in proc.stdout
+
+
+def test_extract_ixbrl_fact_anchors_fast_path_for_large_esef() -> None:
+    """Large ESEF XHTML uses regex fast-path without BeautifulSoup DOM bloat and skips ix:hidden."""
+    html = b"""<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"><body>
+      <ix:hidden>
+        <ix:nonFraction id="f-hidden" name="ifrs-full:Revenue" contextRef="CY2025">999</ix:nonFraction>
+      </ix:hidden>
+      <div><ix:nonFraction id="f-cy" name="ifrs-full:Revenue" contextRef="CY2025" scale="6"><span>12,345</span></ix:nonFraction></div>
+      <div><ix:nonFraction id="f-py" name="ifrs-full:Revenue" contextRef="PY2024" scale="6" sign="-">11,000</ix:nonFraction></div>
+    </body></html>"""
+    anchors = extract_ixbrl_fact_anchors(html, fast_threshold_bytes=1)
+    assert "f-hidden" not in anchors["by_id"]
+    assert anchors["by_id"]["f-cy"]["printed_text"] == "12,345"
+    assert anchors["by_id"]["f-cy"]["scale"] == 6
+    assert anchors["by_id"]["f-py"]["context_ref"] == "PY2024"
+    assert anchors["by_id"]["f-py"]["sign"] == "-"
+    assert len(anchors["by_concept"]["ifrs-full:Revenue"]) == 2

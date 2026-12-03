@@ -534,9 +534,79 @@ def _table_ixbrl_anchors(table: Tag) -> tuple[str, list[dict[str, object]]]:
     return "table", anchors
 
 
-def extract_ixbrl_fact_anchors(data: bytes | str) -> dict[str, Any]:
+_LARGE_IXBRL_FASTPATH_BYTES = 16 * 1024 * 1024
+_IX_NONFRACTION_RE = re.compile(
+    r"<(?:[a-zA-Z0-9_-]+:)?nonFraction\b([^>]*)>(.*?)</(?:[a-zA-Z0-9_-]+:)?nonFraction>",
+    re.I | re.S,
+)
+_XML_ATTR_RE = re.compile(r'([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _extract_ixbrl_fact_anchors_fast(html_text: str) -> dict[str, Any]:
+    """Low-memory regex anchor extractor for large (>=16 MiB) ESEF/20-F XHTML filings.
+
+    Avoids building a multi-hundred-megabyte BeautifulSoup DOM on 40-120 MiB ESEF
+    documents while still capturing exact `id`, `name`, `context_ref`, `printed_text`,
+    `scale`, and `sign` so `/section?locate=1` resolves the exact chunk and value.
+    """
+    by_id: dict[str, dict[str, object]] = {}
+    by_concept: dict[str, list[dict[str, object]]] = {}
+    # Strip <ix:hidden> blocks so hidden duplicate facts do not pollute matches
+    cleaned = re.sub(
+        r"<(?:[a-zA-Z0-9_-]+:)?hidden\b[^>]*>.*?</(?:[a-zA-Z0-9_-]+:)?hidden>",
+        "",
+        html_text,
+        flags=re.I | re.S,
+    )
+    for m in _IX_NONFRACTION_RE.finditer(cleaned):
+        attrs_raw, inner_raw = m.group(1), m.group(2)
+        attrs: dict[str, str] = {}
+        for am in _XML_ATTR_RE.finditer(attrs_raw):
+            attrs[am.group(1).lower()] = am.group(2) if am.group(2) is not None else am.group(3)
+        name = (attrs.get("name") or "").strip()
+        if not name:
+            continue
+        printed_text = re.sub(r"\s+", " ", _TAG_STRIP_RE.sub("", inner_raw)).strip()
+        if not printed_text:
+            continue
+        raw_scale = (attrs.get("scale") or "").strip()
+        scale_val: int | None = None
+        if raw_scale:
+            try:
+                scale_val = int(raw_scale)
+            except ValueError:
+                scale_val = None
+        fid = (attrs.get("id") or "").strip() or None
+        anchor: dict[str, object] = {
+            "id": fid,
+            "name": name,
+            "context_ref": (attrs.get("contextref") or "").strip() or None,
+            "printed_text": printed_text,
+            "scale": scale_val,
+            "sign": (attrs.get("sign") or "").strip() or None,
+            "section_locator": "section:document",
+            "table_idx": None,
+            "row_idx": None,
+            "col_idx": None,
+            "occurrence_idx": 0,
+        }
+        if isinstance(fid, str) and fid and fid not in by_id:
+            by_id[fid] = anchor
+        by_concept.setdefault(name, []).append(anchor)
+    return {"by_id": by_id, "by_concept": by_concept}
+
+
+def extract_ixbrl_fact_anchors(
+    data: bytes | str,
+    *,
+    fast_threshold_bytes: int = _LARGE_IXBRL_FASTPATH_BYTES,
+) -> dict[str, Any]:
     """Build a deterministic per-document iXBRL anchor index (`by_id` and `by_concept`)."""
+    raw_len = len(data)
     html_text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    if raw_len >= fast_threshold_bytes:
+        return _extract_ixbrl_fact_anchors_fast(html_text)
     soup = BeautifulSoup(html_text, "lxml")
     _strip_hidden_and_ix_headers(soup)
     body = soup.body if soup.body is not None else soup

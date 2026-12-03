@@ -543,6 +543,8 @@ def build_web_routes(
             if s.parent_locator == section_locator or s.locator == section_locator
         ]
         if not chunks:
+            chunks = expanded
+        if not chunks:
             return section_locator
         if len(chunks) == 1:
             return chunks[0].locator
