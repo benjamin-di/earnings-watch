@@ -1343,6 +1343,23 @@ export function renderRatiosValuationPaneHtml(
                   : "Reported",
           }
         : null,
+      valuation.npl_ratio_pct != null
+        ? {
+            k: "NPL / NPE Ratio",
+            v: `${Number(valuation.npl_ratio_pct).toFixed(2)}%`,
+            sub:
+              valuation.npl_coverage_pct != null
+                ? `Coverage ${Number(valuation.npl_coverage_pct).toFixed(1)}%`
+                : "Gross",
+          }
+        : null,
+      valuation.cost_of_risk_bps != null
+        ? {
+            k: "Cost of Risk",
+            v: `${Math.round(valuation.cost_of_risk_bps)} bps`,
+            sub: "Annualised",
+          }
+        : null,
     ].filter(Boolean);
 
     const bridgeRows = [

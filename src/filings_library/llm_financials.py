@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 DEFAULT_TIER3_MAX_CALLS_PER_RUN = 15
 BANK_CAPITAL_EXTRACTOR_VERSION = "llm-bank-capital-1"
+BANK_AQ_EXTRACTOR_VERSION = "llm-bank-aq-1"
 BANK_CAPITAL_METRICS: tuple[str, ...] = (
     "cet1_capital",
     "rwa",
@@ -38,10 +39,25 @@ BANK_CAPITAL_METRICS: tuple[str, ...] = (
     "leverage_ratio",
     "cet1_mda_requirement",
 )
+BANK_ASSET_QUALITY_METRICS: tuple[str, ...] = (
+    "cost_of_risk",
+    "npl_ratio",
+    "npl_coverage_ratio",
+    "npl_gross",
+    "npl_ratio_net",
+    "stage2_loans",
+    "loan_loss_allowances",
+)
 _CAPITAL_KEYWORD_RE = re.compile(
     r"\b(?:cet\s*1|common\s+equity\s+tier\s+[1i]|risk[\s-]+weighted|rwa|trea|"
     r"foreseeable|dividend\s+accrual|buyback|mda|srep|tier\s+[1i]\s+capital|"
     r"total\s+capital\s+ratio|leverage\s+ratio)\b",
+    re.IGNORECASE,
+)
+_AQ_KEYWORD_RE = re.compile(
+    r"\b(?:asset\s+quality|npl|npe|non[\s-]+performing|stage\s*2|stage\s*3|"
+    r"cost\s+of\s+risk|coverage\s+ratio|provision\s+coverage|impairment\s+allowance|"
+    r"loan\s+loss\s+allowance|ecl|90\+\s*dpd|90\+\s*npl|bad\s+loans|unlikely\s+to\s+pay)\b",
     re.IGNORECASE,
 )
 _VALID_DURATIONS = frozenset({"3M", "6M", "9M", "12M", "instant"})
@@ -392,6 +408,222 @@ async def extract_bank_capital_for_company(
         store.upsert_financial_mapping(
             company.source_key,
             BANK_CAPITAL_EXTRACTOR_VERSION,
+            signature=doc_id,
+            template_kind="bank",
+            mapping={"document_id": doc_id, "observations_written": len(validated)},
+        )
+
+    return {
+        "source_key": company.source_key,
+        "docs_processed": docs_processed,
+        "docs_cached": docs_cached,
+        "llm_calls": llm_calls,
+        "observations_written": obs_written,
+    }
+
+
+def select_bank_asset_quality_sections(
+    sections: Sequence[Mapping[str, Any]],
+    *,
+    max_sections: int = 4,
+    max_chars: int = 24_000,
+) -> list[dict[str, str]]:
+    """Score and select the highest-signal asset-quality sections from a bank filing or databook."""
+    scored: list[tuple[int, int, str, str, str]] = []
+    for idx, sec in enumerate(sections):
+        locator = str(sec.get("locator") or "")
+        title = str(sec.get("title") or "")
+        markdown = str(sec.get("markdown") or "")
+        if not locator or not markdown:
+            continue
+        title_hits = len(_AQ_KEYWORD_RE.findall(title))
+        body_hits = len(_AQ_KEYWORD_RE.findall(markdown))
+        score = title_hits * 10 + body_hits
+        if score <= 0:
+            continue
+        scored.append((score, -idx, locator, title, markdown))
+
+    scored.sort(reverse=True)
+    chosen: list[dict[str, str]] = []
+    used_chars = 0
+    for _score, _neg_idx, locator, title, markdown in scored[:max_sections]:
+        remaining = max_chars - used_chars
+        if remaining < 500:
+            break
+        trimmed = markdown[:remaining]
+        chosen.append({"locator": locator, "title": title, "markdown": trimmed})
+        used_chars += len(trimmed)
+    return chosen
+
+
+def build_bank_asset_quality_extraction_prompt(
+    *,
+    company_name: str,
+    sections: Sequence[Mapping[str, str]],
+    target_periods: Sequence[str] = ("FY2024", "FY2025", "2026Q1", "2026Q2", "2026Q3"),
+) -> str:
+    """Build a focused JSON-only prompt for bank asset quality (EU NPE, UK IFRS 9 Stage 2/3, 90+ NPL)."""
+    metric_list = ", ".join(BANK_ASSET_QUALITY_METRICS)
+    section_blocks = "\n\n".join(
+        f"### LOCATOR: {s['locator']} ({s.get('title', '')})\n{s['markdown']}" for s in sections
+    )
+    return (
+        f"Extract consolidated Group-level asset quality metrics for {company_name}.\n"
+        f"Target periods: {', '.join(target_periods)}.\n"
+        f"Allowed metric_keys (all statement='capital'): {metric_list}.\n"
+        "Definitions:\n"
+        "- cost_of_risk: Annualised cost of risk (loan loss provisions / average customer loans) as a decimal fraction "
+        "(e.g. 0.0035 for 35 bps or 0.35%; duration='3M'/'6M'/'9M'/'12M').\n"
+        "- npl_ratio: Gross NPL / NPE / Stage 3 ratio (for Nu Holdings: 90+ NPL ratio) as a decimal fraction "
+        "(e.g. 0.0254 for 2.54%; duration='instant').\n"
+        "- npl_coverage_ratio: Cash provision coverage of gross NPLs / NPEs / Stage 3 as a decimal fraction "
+        "(NOTE: coverage CAN exceed 100%, e.g. 1.444 for 144.4% or 1.070 for 107.0%; duration='instant').\n"
+        "- npl_gross: Total consolidated Gross NPLs / Gross Non-Performing Exposures / Stage 3 gross customer loans "
+        "in base currency units (duration='instant'). Do NOT extract sub-buckets like Bad Loans or UTP alone.\n"
+        "- npl_ratio_net: Net NPL / NPE ratio after allowances as a decimal fraction (duration='instant').\n"
+        "- stage2_loans: Consolidated IFRS 9 Stage 2 gross customer loans in base currency units (duration='instant').\n"
+        "- loan_loss_allowances: Total consolidated ECL / accumulated impairment allowance on customer loans "
+        "(positive magnitude, base currency units; duration='instant').\n"
+        "Rules:\n"
+        '1. Return ONLY a JSON object: {"observations": [...]}.\n'
+        "2. Always pick consolidated GROUP totals (never Domestic-only or divisional sub-tables).\n"
+        "3. Watch for tables printed in thousands (€k) even if the sheet title says 'm' (verify npl_gross / loans ≈ npl_ratio).\n"
+        "4. Every observation MUST include: statement='capital', metric_key, label, fiscal_year (int), "
+        "fiscal_period (FY|Q1|Q2|Q3|Q4|H1|H2), period_end (YYYY-MM-DD), duration, basis='reported', "
+        "value (raw base currency units for monetary items; decimal fraction for ratios), "
+        "currency (ISO code or 'ratio'), scale (table scale e.g. 1000000 for millions, 1 for ratios), "
+        "and locator (exact LOCATOR string above).\n"
+        "5. Extract ONLY numbers explicitly printed in the text/tables. Never invent or interpolate.\n\n"
+        f"{section_blocks}"
+    )
+
+
+def normalize_asset_quality_ratio(metric_key: str, raw_val: float) -> float:
+    """Normalize percentage-point ratios to decimal while safely preserving >100% coverage ratios."""
+    if metric_key == "npl_coverage_ratio":
+        # Coverage can legitimately be 1.07 (107%) or 1.444 (144.4%) in decimal, or 45.3 / 144.4 in %.
+        return raw_val / 100.0 if abs(raw_val) > 5.0 else raw_val
+    if metric_key == "cost_of_risk":
+        # CoR in bps (e.g. 35) vs % (e.g. 0.35 or 1.2) vs decimal (0.0035):
+        # if > 1.0 and <= 500, treat > 5.0 as bps (35 bps -> 0.0035) and 1..5 as % (1.2% -> 0.012).
+        if abs(raw_val) > 5.0:
+            return raw_val / 10_000.0
+        if abs(raw_val) > 1.0:
+            return raw_val / 100.0
+        return raw_val
+    # npl_ratio / npl_ratio_net: always < 100%
+    return raw_val / 100.0 if 1.0 < abs(raw_val) <= 100.0 else raw_val
+
+
+async def extract_bank_asset_quality_for_company(
+    store: FilingsStore,
+    company: CompanyTarget,
+    *,
+    runner: AgentRunner,
+    max_documents: int = 2,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run bounded, cached Tier 3 bank asset-quality extraction over databooks & recent filings."""
+    from earnings_watch.llm.runner import AgentTask, NotStarted
+
+    doc_rows = store.conn.execute(
+        """
+        SELECT document_id, title, form_family, filing_date, period_end
+        FROM documents
+        WHERE source_key = ?
+          AND form_family IN ('databook', 'results_release', 'quarterly_report', 'interim_report', 'annual_report')
+        ORDER BY
+          CASE form_family
+            WHEN 'databook' THEN 0
+            WHEN 'results_release' THEN 1
+            WHEN 'quarterly_report' THEN 2
+            WHEN 'interim_report' THEN 3
+            ELSE 4
+          END,
+          CASE WHEN filing_date = 'undated' OR filing_date = '' THEN '0000-00-00' ELSE filing_date END DESC,
+          created_at DESC
+        LIMIT ?
+        """,
+        (company.source_key, max(1, max_documents * 3)),
+    ).fetchall()
+
+    docs_processed = 0
+    docs_cached = 0
+    obs_written = 0
+    llm_calls = 0
+
+    for row in doc_rows:
+        if docs_processed >= max_documents:
+            break
+        doc_id = str(row["document_id"])
+        if not force:
+            cached = store.get_financial_mapping(
+                company.source_key, BANK_AQ_EXTRACTOR_VERSION, signature=doc_id
+            )
+            if cached is not None:
+                docs_cached += 1
+                continue
+
+        raw_sections = store.get_sections(doc_id)
+        sec_dicts = [
+            {"locator": s.locator, "title": s.title, "markdown": s.markdown} for s in raw_sections
+        ]
+        selected = select_bank_asset_quality_sections(sec_dicts)
+        if not selected:
+            continue
+
+        prompt = build_bank_asset_quality_extraction_prompt(
+            company_name=company.name,
+            sections=selected,
+        )
+        try:
+            res = await runner.run(
+                AgentTask(
+                    system=(
+                        "You are a precision bank credit analyst extracting consolidated Group "
+                        "asset-quality figures strictly from the provided filing excerpts."
+                    ),
+                    prompt=prompt,
+                    schema=BankCapitalExtractionPayload,
+                    kind="json",
+                    max_turns=1,
+                )
+            )
+        except NotStarted:
+            break
+
+        llm_calls += 2 if res.repaired else 1
+        docs_processed += 1
+
+        raw_items: list[dict[str, Any]] = []
+        if isinstance(res.parsed, BankCapitalExtractionPayload):
+            for item in res.parsed.observations:
+                d = item.model_dump()
+                mk = str(d.get("metric_key") or "")
+                if mk not in BANK_ASSET_QUALITY_METRICS:
+                    continue
+                if mk in ("npl_ratio", "npl_ratio_net", "npl_coverage_ratio", "cost_of_risk"):
+                    d["value"] = normalize_asset_quality_ratio(mk, float(d["value"]))
+                    d["currency"] = "ratio"
+                    d["scale"] = 1
+                elif mk == "loan_loss_allowances":
+                    d["value"] = abs(float(d["value"]))
+                raw_items.append(d)
+
+        sections_by_loc = {s["locator"]: s["markdown"] for s in selected}
+        validated = validate_llm_extracted_observations(
+            raw_items,
+            source_key=company.source_key,
+            document_id=doc_id,
+            filed_date=str(row["filing_date"] or ""),
+            sections_by_locator=sections_by_loc,
+        )
+        if validated:
+            obs_written += store.upsert_financial_observations(validated)
+
+        store.upsert_financial_mapping(
+            company.source_key,
+            BANK_AQ_EXTRACTOR_VERSION,
             signature=doc_id,
             template_kind="bank",
             mapping={"document_id": doc_id, "observations_written": len(validated)},

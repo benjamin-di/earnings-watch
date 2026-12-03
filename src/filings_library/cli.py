@@ -338,6 +338,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cap.add_argument("--json", action="store_true", dest="as_json")
 
+    # backfill-asset-quality
+    p_aq = sub.add_parser(
+        "backfill-asset-quality",
+        help="Backfill bank asset quality (Cost of Risk, NPL/NPE ratio & coverage, Stage 2, ECL) from databooks & filings",
+    )
+    _add_common_data_args(p_aq)
+    p_aq.add_argument(
+        "--source-key",
+        default=None,
+        help="Optional source_key to restrict backfill to one bank",
+    )
+    p_aq.add_argument(
+        "--max-calls",
+        type=int,
+        default=20,
+        help="Maximum Tier 3 LLM calls for this run (default: 20)",
+    )
+    p_aq.add_argument(
+        "--max-docs-per-bank",
+        type=int,
+        default=2,
+        help="Maximum filings/databooks to inspect per bank (default: 2)",
+    )
+    p_aq.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-extraction even when cached",
+    )
+    p_aq.add_argument("--json", action="store_true", dest="as_json")
+
     # prune-statement-trees
     p_prune = sub.add_parser(
         "prune-statement-trees",
@@ -1080,6 +1110,19 @@ def _cmd_prune_statement_trees(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _build_tier3_runner(max_calls: int) -> Any:
+    """Construct a bounded Tier 3 runner, auto-wiring EARNINGS_MODEL_HUB_URL / KEY_FILE when set."""
+    from earnings_watch.llm.runner import BudgetRunner, CliRunner
+
+    hub_url = os.environ.get("EARNINGS_MODEL_HUB_URL", "").strip()
+    key_file = os.environ.get("EARNINGS_MODEL_KEY_FILE", "").strip()
+    if hub_url and key_file and Path(key_file).is_file():
+        os.environ["EARNINGS_HUB_KEY"] = Path(key_file).read_text(encoding="utf-8").strip()
+        ep = (hub_url.rstrip("/") + "/v1", "EARNINGS_HUB_KEY")
+        return BudgetRunner(CliRunner(["codex"], codex_endpoint=ep), limit=max(1, max_calls))
+    return BudgetRunner(CliRunner(["claude-code", "codex"]), limit=max(1, max_calls))
+
+
 def _cmd_backfill_capital(args: argparse.Namespace) -> int:
     from filings_library.databook_extract import (
         compute_databook_signature,
@@ -1109,13 +1152,7 @@ def _cmd_backfill_capital(args: argparse.Namespace) -> int:
             companies.append(comp)
 
         async def _run() -> dict[str, Any]:
-            runner = None
-            if args.use_llm:
-                from earnings_watch.llm.runner import BudgetRunner, CliRunner
-
-                runner = BudgetRunner(
-                    CliRunner(["claude-code", "codex"]), limit=max(1, int(args.max_calls))
-                )
+            runner = _build_tier3_runner(int(args.max_calls)) if args.use_llm else None
 
             per_bank: dict[str, dict[str, Any]] = {}
             errors: list[str] = []
@@ -1195,6 +1232,53 @@ def _cmd_backfill_capital(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _cmd_backfill_asset_quality(args: argparse.Namespace) -> int:
+    from filings_library.financials import detect_template_kind
+    from filings_library.llm_financials import extract_bank_asset_quality_for_company
+
+    store, _cas = _open_store_and_cas(args.data_dir)
+    try:
+        sk_rows = store.conn.execute(
+            "SELECT source_key FROM companies ORDER BY source_key ASC"
+        ).fetchall()
+        companies = []
+        for r in sk_rows:
+            sk = str(r["source_key"])
+            if args.source_key and sk != args.source_key:
+                continue
+            comp = store.get_company(sk)
+            if comp is None:
+                continue
+            if not args.source_key:
+                existing_obs = store.list_financial_observations(sk)
+                if detect_template_kind(existing_obs) != "bank":
+                    continue
+            companies.append(comp)
+
+        async def _run() -> dict[str, Any]:
+            runner = _build_tier3_runner(int(args.max_calls))
+            per_bank: dict[str, dict[str, Any]] = {}
+            errors: list[str] = []
+            for comp in companies:
+                try:
+                    per_bank[comp.source_key] = await extract_bank_asset_quality_for_company(
+                        store,
+                        comp,
+                        runner=runner,
+                        max_documents=max(1, int(args.max_docs_per_bank)),
+                        force=bool(args.force),
+                    )
+                except Exception as exc:
+                    errors.append(f"{comp.source_key}/aq: {exc}")
+            return {"banks_scanned": len(companies), "per_bank": per_bank, "errors": errors}
+
+        payload = asyncio.run(_run())
+        _print_output(payload, as_json=args.as_json)
+        return 0
+    finally:
+        store.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1209,6 +1293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "backfill-capital-returns": _cmd_backfill_capital_returns,
         "backfill-statements": _cmd_backfill_statements,
         "backfill-capital": _cmd_backfill_capital,
+        "backfill-asset-quality": _cmd_backfill_asset_quality,
         "prune-statement-trees": _cmd_prune_statement_trees,
         "repair-asx-html": _cmd_repair_asx_html,
         "backup": _cmd_backup,

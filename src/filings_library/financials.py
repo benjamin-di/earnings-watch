@@ -141,7 +141,18 @@ BANK_METRICS: tuple[MetricSpec, ...] = (
     MetricSpec("cost_to_income", "Cost / Income Ratio", "capital", is_flow=True, is_ratio=True),
     MetricSpec("nim", "Net Interest Margin (NIM)", "capital", is_flow=True, is_ratio=True),
     MetricSpec("cost_of_risk", "Cost of Risk (CoR)", "capital", is_flow=True, is_ratio=True),
-    MetricSpec("npl_ratio", "NPL Ratio", "capital", is_flow=False, is_ratio=True),
+    MetricSpec("npl_ratio", "NPL / NPE Ratio (Gross)", "capital", is_flow=False, is_ratio=True),
+    MetricSpec(
+        "npl_coverage_ratio",
+        "NPL / NPE Coverage Ratio",
+        "capital",
+        is_flow=False,
+        is_ratio=True,
+    ),
+    MetricSpec("npl_gross", "Gross NPLs / NPEs (Stage 3)", "capital", is_flow=False),
+    MetricSpec("npl_ratio_net", "Net NPL / NPE Ratio", "capital", is_flow=False, is_ratio=True),
+    MetricSpec("stage2_loans", "Stage 2 Gross Loans (IFRS 9)", "capital", is_flow=False),
+    MetricSpec("loan_loss_allowances", "Loan Loss Allowances (ECL)", "capital", is_flow=False),
     MetricSpec("rote", "Return on Tangible Equity (RoTE)", "capital", is_flow=True, is_ratio=True),
 )
 
@@ -677,6 +688,56 @@ def evaluate_statement_checks(
                 }
             )
 
+        # 5. Bank NPL ratio tie-out: Gross NPLs / Loans ≈ NPL Ratio (within 100 bps, net vs gross tolerance)
+        npl_gross = _val("npl_gross", p)
+        loans = _val("loans_and_advances", p)
+        npl_rat = _val("npl_ratio", p)
+        if (
+            npl_gross is not None
+            and loans is not None
+            and npl_rat is not None
+            and loans > 0
+            and npl_gross > 0
+        ):
+            npl_dec = npl_rat / 100.0 if npl_rat > 1.0 else npl_rat
+            npl_implied = npl_gross / loans
+            npl_diff_bps = abs(npl_implied - npl_dec) * 10_000.0
+            checks.append(
+                {
+                    "check_id": "bank_npl_ratio_tieout",
+                    "period": p,
+                    "status": "pass" if npl_diff_bps <= 100.0 else "warn",
+                    "expected": round(npl_dec * 100.0, 2),
+                    "actual": round(npl_implied * 100.0, 2),
+                    "diff_pct": round(npl_diff_bps / 100.0, 3),
+                    "message": (
+                        f"{p}: Gross NPLs / Loans ({npl_implied * 100:.2f}%) matches NPL Ratio ({npl_dec * 100:.2f}%)"
+                        if npl_diff_bps <= 100.0
+                        else f"{p}: Gross NPLs / Loans ({npl_implied * 100:.2f}%) differs from NPL Ratio ({npl_dec * 100:.2f}%) by {npl_diff_bps:.0f} bps"
+                    ),
+                }
+            )
+
+        # 6. Bank NPL coverage sanity: decimal ratio should be in [5%, 350%] (catches 100x scale errors)
+        npl_cov = _val("npl_coverage_ratio", p)
+        if npl_cov is not None:
+            cov_ok = 0.05 <= npl_cov <= 3.50
+            checks.append(
+                {
+                    "check_id": "bank_npl_coverage_sanity",
+                    "period": p,
+                    "status": "pass" if cov_ok else "warn",
+                    "expected": 100.0,
+                    "actual": round(npl_cov * 100.0, 2),
+                    "diff_pct": 0.0 if cov_ok else round(abs(npl_cov - 1.0) * 100.0, 2),
+                    "message": (
+                        f"{p}: NPL Coverage ({npl_cov * 100:.1f}%) within plausible range"
+                        if cov_ok
+                        else f"{p}: NPL Coverage ({npl_cov * 100:.2f}%) outside plausible 5%–350% range"
+                    ),
+                }
+            )
+
     return checks
 
 
@@ -1205,6 +1266,11 @@ def build_ratios_and_valuation_inputs(
         cet1_vals: dict[str, dict[str, Any]] = {}
         roe_vals: dict[str, dict[str, Any]] = {}
         rotbv_vals: dict[str, dict[str, Any]] = {}
+        npl_rat_vals: dict[str, dict[str, Any]] = {}
+        npl_cov_vals: dict[str, dict[str, Any]] = {}
+        cor_vals: dict[str, dict[str, Any]] = {}
+        stage2_rat_vals: dict[str, dict[str, Any]] = {}
+        ecl_loans_vals: dict[str, dict[str, Any]] = {}
 
         for p in ratios_periods:
             if p == "LTM":
@@ -1244,6 +1310,42 @@ def build_ratios_and_valuation_inputs(
             cet1 = _val("cet1_capital", p)
             if cet1 is not None:
                 cet1_vals[p] = {"val": float(cet1), "unit": b_ccy, "end": b_end}
+
+            # Asset Quality ratios per period
+            npl_r = _val("npl_ratio", p)
+            if npl_r is not None:
+                npl_rat_vals[p] = {
+                    "val": round(npl_r * 100.0 if 0 < npl_r <= 1.0 else npl_r, 2),
+                    "unit": "%",
+                    "end": b_end,
+                }
+            npl_c = _val("npl_coverage_ratio", p)
+            if npl_c is not None:
+                # Preserve >100% decimal coverage (e.g. 1.444 -> 144.4%); only treat >5.0 as already %
+                npl_cov_vals[p] = {
+                    "val": round(npl_c if abs(npl_c) > 5.0 else npl_c * 100.0, 1),
+                    "unit": "%",
+                    "end": b_end,
+                }
+            cor_v = _val("cost_of_risk", p)
+            if cor_v is not None:
+                cor_pct = cor_v * 100.0 if abs(cor_v) <= 1.0 else cor_v
+                cor_vals[p] = {"val": round(cor_pct, 2), "unit": "%", "end": b_end}
+            loans_p = _val("loans_and_advances", p)
+            s2_p = _val("stage2_loans", p)
+            if s2_p is not None and loans_p is not None and loans_p > 0:
+                stage2_rat_vals[p] = {
+                    "val": round(s2_p / loans_p * 100.0, 2),
+                    "unit": "%",
+                    "end": b_end,
+                }
+            ecl_p = _val("loan_loss_allowances", p)
+            if ecl_p is not None and loans_p is not None and loans_p > 0:
+                ecl_loans_vals[p] = {
+                    "val": round(abs(ecl_p) / loans_p * 100.0, 2),
+                    "unit": "%",
+                    "end": b_end,
+                }
 
             if _is_annual_or_ltm(p):
                 ni = _val("net_income", p)
@@ -1328,6 +1430,46 @@ def build_ratios_and_valuation_inputs(
             "Net Profit / Tangible Book Value",
             rotbv_vals,
         )
+        _add_ratio_row(
+            "npl_ratio_pct",
+            "NPL / NPE Ratio (Gross)",
+            "Asset Quality",
+            "pct",
+            "Gross NPLs or NPEs / Gross Customer Loans",
+            npl_rat_vals,
+        )
+        _add_ratio_row(
+            "npl_coverage_pct",
+            "NPL / NPE Coverage Ratio",
+            "Asset Quality",
+            "pct",
+            "Cash Loan Loss Allowances / Gross NPLs or NPEs",
+            npl_cov_vals,
+        )
+        _add_ratio_row(
+            "cost_of_risk_pct",
+            "Cost of Risk (CoR)",
+            "Asset Quality",
+            "pct",
+            "Annualised Loan Loss Provisions / Average Loans",
+            cor_vals,
+        )
+        _add_ratio_row(
+            "stage2_ratio_pct",
+            "Stage 2 Loans Ratio (IFRS 9)",
+            "Asset Quality",
+            "pct",
+            "Stage 2 Gross Loans / Customer Loans",
+            stage2_rat_vals,
+        )
+        _add_ratio_row(
+            "allowance_to_loans_pct",
+            "Total Allowance / Loans",
+            "Asset Quality",
+            "pct",
+            "Total ECL Allowances / Customer Loans",
+            ecl_loans_vals,
+        )
 
         latest_bridge: dict[str, Any] | None = None
         if bridge_map:
@@ -1392,6 +1534,19 @@ def build_ratios_and_valuation_inputs(
                 if (cet1_pct is not None and mda_pct is not None)
                 else None
             )
+
+            def _latest_aq(m_dict: dict[str, dict[str, Any]]) -> float | None:
+                if bp in m_dict:
+                    return float(m_dict[bp]["val"])
+                for p_cand in ratios_periods:
+                    if p_cand in m_dict:
+                        return float(m_dict[p_cand]["val"])
+                return None
+
+            npl_ratio_latest = _latest_aq(npl_rat_vals)
+            npl_cov_latest = _latest_aq(npl_cov_vals)
+            cor_pct_latest = _latest_aq(cor_vals)
+            cor_bps_latest = round(cor_pct_latest * 100.0) if cor_pct_latest is not None else None
             bank_val_inputs = {
                 "template": "bank",
                 "currency": str(latest_bridge.get("currency") or ""),
@@ -1410,6 +1565,9 @@ def build_ratios_and_valuation_inputs(
                 "cet1_mda_requirement_pct": mda_pct,
                 "cet1_mda_headroom_bps": mda_headroom_bps,
                 "foreseeable_distributions": foreseeable_v,
+                "npl_ratio_pct": npl_ratio_latest,
+                "npl_coverage_pct": npl_cov_latest,
+                "cost_of_risk_bps": cor_bps_latest,
                 "net_income": latest_ni,
                 "net_income_period": latest_ni_period,
             }
@@ -2374,6 +2532,9 @@ def compute_bank_valuation(
         "cet1_mda_headroom_bps": valuation_inputs.get("cet1_mda_headroom_bps"),
         "foreseeable_distributions": foreseeable,
         "net_regulatory_adjustments": net_reg_adj,
+        "npl_ratio_pct": valuation_inputs.get("npl_ratio_pct"),
+        "npl_coverage_pct": valuation_inputs.get("npl_coverage_pct"),
+        "cost_of_risk_bps": valuation_inputs.get("cost_of_risk_bps"),
         "p_to_bv": p_to_bv,
         "p_to_tbv": p_to_tbv,
         "roe_pct": roe_pct,
