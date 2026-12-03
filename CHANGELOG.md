@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.46.3] - 2026-12-03
+
+### Fixed
+- `filings_library/web_static`: preserve exact `rowKey` when hydrating `?proof=...` deep links so a direct proof link never snaps to the first row of the same filing.
+- `filings_library/web_api`: fall back to scaled numeric + period-year matching across iXBRL anchors when an ESEF issuer renamed an extension QName in a historical filing.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.2` (zero schema changes).
+
 ## [0.46.2] - 2026-12-03
 
 ### Fixed
