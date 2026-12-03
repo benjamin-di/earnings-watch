@@ -727,6 +727,14 @@ def _parse_statement_pages(
         has_liab_or_equity = any(
             r["concept"] in _BS_LIAB_EQUITY_CONCEPTS
             or r.get("_section") in {"current_liabilities", "non_current_liabilities", "equity"}
+            or bool(
+                re.search(
+                    r"\b(?:total\s+liabilities|liabilities\s+and\s+(?:shareholders['’]?\s+)?equity|"
+                    r"shareholders['’]?\s+equity|financial\s+liabilities)\b",
+                    str(r.get("label") or ""),
+                    re.I,
+                )
+            )
             for r in data_rows
         )
         if not (has_assets and has_liab_or_equity):
