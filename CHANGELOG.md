@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.42.0] - 2026-12-03
+
+### Added
+- `filings_library/financials` & `web_static`: add Bank Asset Quality metrics (`npl_coverage_ratio`, `npl_gross`, `npl_ratio_net`, `stage2_loans`, `loan_loss_allowances`), derived `Asset Quality` ratios (`npl_ratio_pct`, `npl_coverage_pct`, `cost_of_risk_pct`, `stage2_ratio_pct`, `allowance_to_loans_pct`), Bank Valuation card tiles (`NPL / NPE Ratio`, `Cost of Risk`), and deterministic `bank_npl_ratio_tieout` / `bank_npl_coverage_sanity` checks with safe >100% coverage handling.
+- `filings_library/llm_financials` & `cli`: add bounded, cached Tier 3 `extract_bank_asset_quality_for_company()`, `filings-library backfill-asset-quality` CLI subcommand, and automatic `EARNINGS_MODEL_HUB_URL` / `EARNINGS_MODEL_KEY_FILE` runner wiring for Tier 3 CLI backfills.
+
+### Upgrade
+- Action required: none (run `filings-library backfill-asset-quality` to populate bank asset quality rows across existing databooks/filings).
+- Rollback: compatible with 0.41.0 (zero schema changes).
+
 ## [0.41.0] - 2026-12-03
 
 ### Added
