@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.38.0] - 2026-12-03
+
+### Added
+- `filings_library/web_static`: upgrade Financials table UX with sticky line-item column + sticky header, compact analyst row density, hover-only source-filing links, chronological column order toggle (`Oldest → Newest` / `Newest → Oldest`), optional inline YoY % display, multi-series click-to-chart SVG, and a dedicated **Ratios & Valuation** sub-tab.
+- `filings_library/financials` & `xbrl`: add split D&A (`Depreciation` + `AmortizationOfIntangibleAssets`), expanded financial debt (`LongTermNotesAndLoans`, `NotesPayableCurrent`, `LongTermDebtAndCapitalLeaseObligations`, `CommercialPaper`), `minority_interest`, `preferred_stock`, and operating lease memo extraction; add LTM calculation, analytical ratios/margins, and FX-safe Corporate Enterprise Value, Net Debt / Net Cash, EBITDA, EV/EBITDA, EV/Sales, EV/FCF, and Net Debt/EBITDA (strictly suppressed for bank templates).
+- `earnings_watch/store/market` & `market_sync`: add daily FX pair storage (`upsert_fx_rate` / `read_fx_rate` with direct/inverse/USD-cross lookup) and attach corporate `valuation` to `/api/companies/{source_key}/market` and header chips.
+- `filings_library/xlsx_export`: add `Ratios & Valuation` sheet to `.xlsx` exports.
+
+### Fixed
+- `filings_library/web_static`: surface `/api/companies/*/as-reported` fetch failures with a visible alert banner and Retry button instead of silently hiding statement sub-tabs.
+- `tests/test_dividend_id_and_market_yield.py`: update mock for `eod_market_data.sources.yfinance.YFinanceSource`.
+
+### Upgrade
+- Action required: none (re-sync market data and SEC XBRL facts as needed for split D&A / FX rates).
+- Rollback: compatible with 0.37.0 (zero schema changes).
+
 ## [0.37.0] - 2026-12-01
 
 ### Fixed
