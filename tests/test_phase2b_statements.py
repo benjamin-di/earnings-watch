@@ -432,7 +432,7 @@ ACME GROUP INC. Annual Report 2025     104
         period_end="2025-12-31",
     )
     assert tree is not None
-    assert tree["extractor_version"] == "pdf-layout-7"
+    assert tree["extractor_version"] == "pdf-layout-8"
     bs = tree["statements"]["bs"]
     by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
 
