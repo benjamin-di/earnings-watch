@@ -31,13 +31,73 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-DATABOOK_TREE_EXTRACTOR_VERSION = "databook-bs-1"
+DATABOOK_TREE_EXTRACTOR_VERSION = "databook-bs-2"
 
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _BS_TOTAL_RE = re.compile(
     r"^(?:total\s+assets|total\s+liabilities|total\s+equity|total\s+liabilities\s*(?:and|&)\s*equity|equity)$",
     re.IGNORECASE,
 )
+_REPEATED_HEADER_TOKEN_RE = re.compile(
+    r"^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|q[1-4]|[1-4]q|h[12]|fy)\b",
+    re.IGNORECASE,
+)
+_SECTION_HEADER_MAP: dict[str, str] = {
+    "assets": "assets",
+    "liabilities & equity": "liabilities-equity",
+    "liabilities and equity": "liabilities-equity",
+    "total liabilities & equity": "liabilities-equity",
+    "total liabilities and equity": "liabilities-equity",
+    "liabilities": "liabilities",
+    "total liabilities": "liabilities",
+    "equity": "equity",
+    "total equity": "equity",
+}
+
+
+def _is_repeated_period_header_row(
+    row: list[Any],
+    next_row: list[Any],
+    sorted_cols: list[int],
+    *,
+    fy_end_month: int,
+) -> bool:
+    """Return True when a row inside the sheet body repeats period/month/year headers."""
+    parsed_hits = 0
+    token_hits = 0
+    numeric_vals: list[float] = []
+    for c_idx in sorted_cols:
+        if c_idx >= len(row):
+            continue
+        cell_v = row[c_idx]
+        if cell_v is None:
+            continue
+        if isinstance(cell_v, (int, float)) and not isinstance(cell_v, bool):
+            fv = float(cell_v)
+            if math.isfinite(fv):
+                numeric_vals.append(fv)
+        top_val = str(cell_v).strip()
+        sub_val = str(next_row[c_idx] or "").strip() if c_idx < len(next_row) else ""
+        if top_val and _REPEATED_HEADER_TOKEN_RE.match(top_val):
+            token_hits += 1
+        if (
+            top_val
+            and parse_period_column_header(
+                top_val,
+                sub_val,
+                is_balance_sheet=True,
+                fy_end_month=fy_end_month,
+            )
+            is not None
+        ):
+            parsed_hits += 1
+    if parsed_hits >= 2 or token_hits >= 2:
+        return True
+    if len(numeric_vals) >= 2 and all(
+        v.is_integer() and 1990 <= int(v) <= 2100 for v in numeric_vals
+    ):
+        return True
+    return False
 
 
 def _find_balance_sheet_name(sheetnames: list[str]) -> str | None:
@@ -116,23 +176,40 @@ def extract_databook_balance_sheet_tree(
         sorted_cols = sorted(col_periods.keys())
         latest_pe = max(col_periods[c][3] for c in sorted_cols)
 
-        # Pass 1: Read rows with indent/bold hierarchy and disambiguated concept keys
+        # Pass 1: Read rows with raw indent/bold metadata and handle repeated header blocks
         raw_rows: list[dict[str, Any]] = []
         active_section = "bs"
-        active_parent_label = ""
         seen_concepts: dict[str, int] = {}
 
         for r_idx in range(header_end_row, len(grid)):
             row = grid[r_idx]
             if not row:
                 continue
+            next_row = grid[r_idx + 1] if r_idx + 1 < len(grid) else []
             label_raw = row[0]
-            if label_raw is None:
+            label = re.sub(r"\s+", " ", str(label_raw).strip()) if label_raw is not None else ""
+            norm_lbl = _norm_label(label) if label else ""
+
+            if _is_repeated_period_header_row(
+                row, next_row, sorted_cols, fy_end_month=fy_end_month
+            ):
+                if norm_lbl in _SECTION_HEADER_MAP:
+                    active_section = _SECTION_HEADER_MAP[norm_lbl]
+                    raw_rows.append(
+                        {
+                            "label": label,
+                            "is_abstract": True,
+                            "is_total": False,
+                            "values": [],
+                            "_indent": 0,
+                            "_section": active_section,
+                            "_vals": {},
+                        }
+                    )
                 continue
-            label = re.sub(r"\s+", " ", str(label_raw).strip())
+
             if not label:
                 continue
-            norm_lbl = _norm_label(label)
             if norm_lbl in {"€m", "$m", "£m", "in €m", "in eur m"}:
                 continue
 
@@ -163,24 +240,14 @@ def extract_databook_balance_sheet_tree(
                 )
 
             if not values_list:
-                # Section header (e.g. "Assets", "Liabilities & Equity")
-                if norm_lbl in {
-                    "assets",
-                    "liabilities & equity",
-                    "liabilities and equity",
-                    "liabilities",
-                    "equity",
-                }:
-                    active_section = _slugify(norm_lbl)
-                    active_parent_label = ""
+                # Section header (e.g. "Assets", "Liabilities & Equity", "Total liabilities and equity")
+                if norm_lbl in _SECTION_HEADER_MAP:
+                    active_section = _SECTION_HEADER_MAP[norm_lbl]
                     raw_rows.append(
                         {
-                            "concept": f"databook:bs:{active_section}:header",
                             "label": label,
-                            "depth": 0,
                             "is_abstract": True,
                             "is_total": False,
-                            "parent_concept": "",
                             "values": [],
                             "_indent": 0,
                             "_section": active_section,
@@ -190,33 +257,33 @@ def extract_databook_balance_sheet_tree(
                 continue
 
             is_total = bool(_BS_TOTAL_RE.match(label)) or (is_bold and "total" in norm_lbl)
-            depth = 1 if (indent == 0 or is_total) else min(3, 1 + indent)
-
-            if depth == 1 and not is_total:
-                active_parent_label = _slugify(label)
-                base_concept = f"databook:bs:{active_section}:{active_parent_label}"
-                parent_concept = f"databook:bs:{active_section}:header"
-            elif depth > 1 and active_parent_label:
-                base_concept = (
-                    f"databook:bs:{active_section}:{active_parent_label}__{_slugify(label)}"
-                )
-                parent_concept = f"databook:bs:{active_section}:{active_parent_label}"
-            else:
-                base_concept = f"databook:bs:{active_section}:{_slugify(label)}"
-                parent_concept = f"databook:bs:{active_section}:header"
-
-            count = seen_concepts.get(base_concept, 0) + 1
-            seen_concepts[base_concept] = count
-            concept = base_concept if count == 1 else f"{base_concept}_{count}"
+            if is_total:
+                if norm_lbl in {"total liabilities and equity", "total liabilities & equity"} and (
+                    active_section == "assets"
+                ):
+                    active_section = "liabilities-equity"
+                elif norm_lbl == "total liabilities" and active_section in {
+                    "assets",
+                    "liabilities-equity",
+                }:
+                    # Top-down Total liabilities starts the liabilities section when no preceding
+                    # non-total items exist in the current section
+                    has_prior_items = any(
+                        not prev["is_abstract"]
+                        and not prev["is_total"]
+                        and prev["_section"] == active_section
+                        for prev in raw_rows
+                    )
+                    if not has_prior_items or active_section == "assets":
+                        active_section = "liabilities"
+                elif norm_lbl == "total equity" and active_section in {"assets", "liabilities"}:
+                    active_section = "equity"
 
             raw_rows.append(
                 {
-                    "concept": concept,
                     "label": label,
-                    "depth": depth,
                     "is_abstract": False,
                     "is_total": is_total,
-                    "parent_concept": parent_concept,
                     "values": values_list,
                     "_indent": indent,
                     "_section": active_section,
@@ -224,8 +291,58 @@ def extract_databook_balance_sheet_tree(
                 }
             )
 
-        # Pass 2: Infer verified calculation edges (parent categories & Total Assets / Liabilities & Equity)
+        # Normalize raw Excel indent levels per sheet so sheets using indent=2/4 preserve hierarchy
+        sorted_indents = sorted(
+            {r["_indent"] for r in raw_rows if not r["is_abstract"] and r["_indent"] > 0}
+        )
+        indent_to_depth = {ind: min(4, 1 + (idx + 1)) for idx, ind in enumerate(sorted_indents)}
+
+        parent_stack: dict[int, tuple[str, str]] = {}
+        last_sec = ""
+        for r in raw_rows:
+            sec = r["_section"]
+            if sec != last_sec:
+                parent_stack.clear()
+                last_sec = sec
+            if r["is_abstract"]:
+                parent_stack.clear()
+                base_concept = f"databook:bs:{sec}:header"
+                count = seen_concepts.get(base_concept, 0) + 1
+                seen_concepts[base_concept] = count
+                r["concept"] = base_concept if count == 1 else f"{base_concept}_{count}"
+                r["depth"] = 0
+                r["parent_concept"] = ""
+                continue
+
+            depth = 1 if (r["_indent"] == 0 or r["is_total"]) else indent_to_depth[r["_indent"]]
+            r["depth"] = depth
+            slug = _slugify(r["label"])
+            if depth == 1:
+                parent_concept = f"databook:bs:{sec}:header"
+                base_concept = f"databook:bs:{sec}:{slug}"
+            else:
+                anc_depths = [d for d in parent_stack if d < depth]
+                if anc_depths:
+                    anc_slug, anc_concept = parent_stack[max(anc_depths)]
+                    base_concept = f"databook:bs:{sec}:{anc_slug}__{slug}"
+                    parent_concept = anc_concept
+                else:
+                    base_concept = f"databook:bs:{sec}:{slug}"
+                    parent_concept = f"databook:bs:{sec}:header"
+
+            count = seen_concepts.get(base_concept, 0) + 1
+            seen_concepts[base_concept] = count
+            concept = base_concept if count == 1 else f"{base_concept}_{count}"
+            r["concept"] = concept
+            r["parent_concept"] = parent_concept
+
+            for d in [k for k in parent_stack if k >= depth]:
+                del parent_stack[d]
+            parent_stack[depth] = (slug, concept)
+
+        # Pass 2: Infer verified calculation edges (bottom-up totals, top-down totals, category sub-items)
         calculations: list[dict[str, Any]] = []
+        recorded_parents: set[str] = set()
         tol_base = max(scale * 0.5, 1.0)
 
         def _sum_ties(parent_vals: dict[int, float], child_rows: list[dict[str, Any]]) -> bool:
@@ -242,43 +359,87 @@ def extract_databook_balance_sheet_tree(
                 checked += 1
             return checked >= 1
 
-        # 2a. Section totals (e.g. Total Assets = sum of depth-1 non-total rows in section)
+        def _record_calc(parent: dict[str, Any], children: list[dict[str, Any]]) -> None:
+            recorded_parents.add(parent["concept"])
+            calculations.append(
+                {
+                    "parent": parent["concept"],
+                    "children": [{"concept": ch["concept"], "weight": 1.0} for ch in children],
+                }
+            )
+
+        # 2a. Bottom-up section totals (e.g. Total Assets = sum of preceding depth-1 non-total rows)
         by_section_top: dict[str, list[dict[str, Any]]] = {}
+        since_last_total: dict[str, list[dict[str, Any]]] = {}
         for item in raw_rows:
             if item["is_abstract"]:
                 continue
             sec = item["_section"]
             if item["is_total"]:
                 candidates = by_section_top.get(sec, [])
+                recent = since_last_total.get(sec, [])
                 if _sum_ties(item["_vals"], candidates):
-                    calculations.append(
-                        {
-                            "parent": item["concept"],
-                            "children": [
-                                {"concept": ch["concept"], "weight": 1.0} for ch in candidates
-                            ],
-                        }
-                    )
+                    _record_calc(item, candidates)
+                    since_last_total[sec] = []
+                elif recent and recent != candidates and _sum_ties(item["_vals"], recent):
+                    _record_calc(item, recent)
+                    since_last_total[sec] = []
             elif item["depth"] == 1:
                 by_section_top.setdefault(sec, []).append(item)
+                since_last_total.setdefault(sec, []).append(item)
 
-        # 2b. Category sub-items (depth == 1 parent = sum of its immediate depth > 1 children)
+        # 2a-topdown. Top-down totals (bold/total row appearing ABOVE its constituent items)
         for idx, item in enumerate(raw_rows):
-            if item["is_abstract"] or item["is_total"] or item["depth"] != 1:
+            if item["is_abstract"] or not item["is_total"] or item["concept"] in recorded_parents:
                 continue
+            # Case 1: Immediate indented children (depth > item["depth"])
+            indented_children: list[dict[str, Any]] = []
+            first_child_depth: int | None = None
+            for nxt in raw_rows[idx + 1 :]:
+                if nxt["is_abstract"] or nxt["is_total"] or nxt["depth"] <= item["depth"]:
+                    break
+                if first_child_depth is None:
+                    first_child_depth = nxt["depth"]
+                if nxt["depth"] == first_child_depth:
+                    indented_children.append(nxt)
+            if _sum_ties(item["_vals"], indented_children):
+                _record_calc(item, indented_children)
+                continue
+
+            # Case 2: Subsequent same-section depth-1 non-total items up to next total/section header
+            subseq_items: list[dict[str, Any]] = []
+            for nxt in raw_rows[idx + 1 :]:
+                if nxt["is_abstract"] or nxt["is_total"] or nxt["_section"] != item["_section"]:
+                    break
+                if nxt["depth"] == 1:
+                    subseq_items.append(nxt)
+            if _sum_ties(item["_vals"], subseq_items):
+                _record_calc(item, subseq_items)
+                continue
+
+            # Case 3: Subsequent same-depth total rows (e.g. Total L&E above Total L + Total E)
+            subseq_totals: list[dict[str, Any]] = []
+            for nxt in raw_rows[idx + 1 :]:
+                if nxt["is_abstract"]:
+                    break
+                if nxt["is_total"] and nxt["depth"] == item["depth"]:
+                    subseq_totals.append(nxt)
+            if _sum_ties(item["_vals"], subseq_totals):
+                _record_calc(item, subseq_totals)
+
+        # 2b. Category sub-items (depth == d parent = sum of its immediate depth == d + 1 children)
+        for idx, item in enumerate(raw_rows):
+            if item["is_abstract"] or item["is_total"] or item["concept"] in recorded_parents:
+                continue
+            parent_d = item["depth"]
             children: list[dict[str, Any]] = []
             for nxt in raw_rows[idx + 1 :]:
-                if nxt["is_abstract"] or nxt["depth"] <= 1:
+                if nxt["is_abstract"] or nxt["is_total"] or nxt["depth"] <= parent_d:
                     break
-                if nxt["depth"] == 2:
+                if nxt["depth"] == parent_d + 1:
                     children.append(nxt)
             if _sum_ties(item["_vals"], children):
-                calculations.append(
-                    {
-                        "parent": item["concept"],
-                        "children": [{"concept": ch["concept"], "weight": 1.0} for ch in children],
-                    }
-                )
+                _record_calc(item, children)
 
         if not calculations:
             return None

@@ -645,6 +645,17 @@ class FilingsService:
                         max_periods=8,
                     )
                     bank_bs_bridge = extract_bank_equity_bridge_from_bs_tree(bs_annual)
+                    bs_quarterly = stitch_as_reported_statement(
+                        trees,
+                        statement="bs",
+                        periodicity="quarterly",
+                        fy_end_month=company.fy_end_month if company else 12,
+                        period_scheme=company.period_scheme if company else "calendar-q",
+                        max_periods=8,
+                    )
+                    quarterly_bridge = extract_bank_equity_bridge_from_bs_tree(bs_quarterly)
+                    for pkey, bval in quarterly_bridge.items():
+                        bank_bs_bridge.setdefault(pkey, bval)
             except Exception:
                 bank_bs_bridge = None
 

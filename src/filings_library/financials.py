@@ -922,15 +922,13 @@ def compute_ltm_snapshot(
     """
     by_slot = _select_best_by_slot(winners)
 
-    # Latest FY year with 12M revenue or operating_income or net_income
+    # Latest FY year with 12M anchor metric (corporate or bank)
+    anchor_keys = ("revenue", "operating_income", "net_interest_income", "net_income")
     fy_years = sorted(
         {
             fy
             for (stmt, mkey, fy, fp, dur) in by_slot
-            if stmt == "pnl"
-            and mkey in ("revenue", "operating_income", "net_income")
-            and fp == "FY"
-            and dur == "12M"
+            if stmt == "pnl" and mkey in anchor_keys and fp == "FY" and dur == "12M"
         }
     )
     if not fy_years:
@@ -938,27 +936,75 @@ def compute_ltm_snapshot(
     base_fy = fy_years[-1]
     next_fy = base_fy + 1
 
+    # Synthesize missing YTD (6M for Q2, 9M for Q3) from standalone 3M quarters in same currency
+    # for both base_fy and next_fy. Never overwrite a reported YTD observation.
+    flow_metric_keys = {
+        (stmt, mkey) for (stmt, mkey, _fy, _fp, _dur) in by_slot if stmt in ("pnl", "cf")
+    }
+    for stmt, mkey in flow_metric_keys:
+        spec = CORPORATE_SPEC_BY_KEY.get(mkey) or BANK_SPEC_BY_KEY.get(mkey)
+        if spec and (spec.is_per_share or spec.is_ratio):
+            continue
+        for target_fy in (base_fy, next_fy):
+            q1 = by_slot.get((stmt, mkey, target_fy, "Q1", "3M"))
+            q2 = by_slot.get((stmt, mkey, target_fy, "Q2", "3M"))
+            q3 = by_slot.get((stmt, mkey, target_fy, "Q3", "3M"))
+            if (
+                (stmt, mkey, target_fy, "Q2", "6M") not in by_slot
+                and q1 is not None
+                and q2 is not None
+            ):
+                c1 = str(q1.get("currency") or "")
+                if c1 == str(q2.get("currency") or ""):
+                    by_slot[(stmt, mkey, target_fy, "Q2", "6M")] = {
+                        **q2,
+                        "value": round(float(q1["value"]) + float(q2["value"]), 6),
+                        "duration": "6M",
+                        "basis": "derived",
+                    }
+            if (
+                (stmt, mkey, target_fy, "Q3", "9M") not in by_slot
+                and q1 is not None
+                and q2 is not None
+                and q3 is not None
+            ):
+                c1 = str(q1.get("currency") or "")
+                if c1 == str(q2.get("currency") or "") and c1 == str(q3.get("currency") or ""):
+                    by_slot[(stmt, mkey, target_fy, "Q3", "9M")] = {
+                        **q3,
+                        "value": round(
+                            float(q1["value"]) + float(q2["value"]) + float(q3["value"]), 6
+                        ),
+                        "duration": "9M",
+                        "basis": "derived",
+                    }
+
     # Find the newest YTD interim in next_fy that also has a matching prior-year YTD in base_fy
     interim_candidates = (("Q3", "9M"), ("Q2", "6M"), ("H1", "6M"), ("Q1", "3M"))
     chosen_fp: str | None = None
     chosen_dur: str | None = None
     chosen_end = ""
     for fp, dur in interim_candidates:
-        cur_rev = by_slot.get(("pnl", "revenue", next_fy, fp, dur))
-        prev_rev = by_slot.get(("pnl", "revenue", base_fy, fp, dur))
-        if cur_rev is not None and prev_rev is not None:
-            chosen_fp = fp
-            chosen_dur = dur
-            chosen_end = sanitize_filed_date(str(cur_rev.get("period_end") or ""))
+        for anchor_key in anchor_keys:
+            fy_anchor = by_slot.get(("pnl", anchor_key, base_fy, "FY", "12M"))
+            cur_anchor = by_slot.get(("pnl", anchor_key, next_fy, fp, dur))
+            prev_anchor = by_slot.get(("pnl", anchor_key, base_fy, fp, dur))
+            if fy_anchor is not None and cur_anchor is not None and prev_anchor is not None:
+                ccy = str(cur_anchor.get("currency") or "")
+                if ccy == str(fy_anchor.get("currency") or "") and ccy == str(
+                    prev_anchor.get("currency") or ""
+                ):
+                    chosen_fp = fp
+                    chosen_dur = dur
+                    chosen_end = sanitize_filed_date(str(cur_anchor.get("period_end") or ""))
+                    break
+        if chosen_fp is not None:
             break
 
     if chosen_fp is None or chosen_dur is None:
         return {}, None
 
     ltm_metrics: dict[str, dict[str, Any]] = {}
-    flow_metric_keys = {
-        (stmt, mkey) for (stmt, mkey, _fy, _fp, _dur) in by_slot if stmt in ("pnl", "cf")
-    }
     for stmt, mkey in flow_metric_keys:
         spec = CORPORATE_SPEC_BY_KEY.get(mkey) or BANK_SPEC_BY_KEY.get(mkey)
         if spec and (spec.is_per_share or spec.is_ratio):
@@ -1161,7 +1207,18 @@ def build_ratios_and_valuation_inputs(
         rotbv_vals: dict[str, dict[str, Any]] = {}
 
         for p in ratios_periods:
-            b = bridge_map.get(p) or {}
+            if p == "LTM":
+                b = bridge_map.get("LTM") or {}
+                if not b and ltm_meta:
+                    as_of = str(ltm_meta.get("as_of_period") or "")
+                    b = (
+                        bridge_map.get(as_of)
+                        or (bridge_map.get(f"{as_of[:-3]}-Q2") if as_of.endswith("-H1") else None)
+                        or (bridge_map.get(f"{as_of[:-3]}-H1") if as_of.endswith("-Q2") else None)
+                        or {}
+                    )
+            else:
+                b = bridge_map.get(p) or {}
             b_ccy = str(
                 b.get("currency") or _unit("stockholders_equity", p) or _unit("net_income", p) or ""
             )
@@ -1274,7 +1331,8 @@ def build_ratios_and_valuation_inputs(
 
         latest_bridge: dict[str, Any] | None = None
         if bridge_map:
-            latest_p = max(bridge_map.keys(), key=_period_sort_key)
+            non_ltm_keys = [k for k in bridge_map if k != "LTM"]
+            latest_p = max(non_ltm_keys or list(bridge_map.keys()), key=_period_sort_key)
             latest_bridge = dict(bridge_map[latest_p])
             latest_bridge["bs_period"] = latest_p
         elif bv_vals:
@@ -2048,6 +2106,10 @@ def extract_bank_equity_bridge_from_bs_tree(
                 or "other equity owners" in lbl
                 or "other equity instruments issued" in lbl
                 or "additional tier 1" in lbl
+                or (
+                    re.search(r"\bat1\b", lbl)
+                    and not any(x in lbl for x in ("coupon", "dividend", "ratio", "interest"))
+                )
             ):
                 if at1 is None:
                     at1 = abs(val)
@@ -2067,12 +2129,15 @@ def extract_bank_equity_bridge_from_bs_tree(
                     "intangible assets",
                     "intangible assets and goodwill",
                     "goodwill and other intangible assets",
+                    "goodwill and intangibles",
+                    "goodwill & intangibles",
+                    "goodwill and other intangibles",
                 )
             ):
                 if intang_combined is None:
                     intang_combined = abs(val)
                 continue
-            if local == "goodwill" and "of which" not in lbl:
+            if (local == "goodwill" or lbl == "goodwill") and "of which" not in lbl:
                 if goodwill_only is None:
                     goodwill_only = abs(val)
                 continue
