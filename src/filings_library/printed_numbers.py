@@ -19,7 +19,7 @@ REPORTING_CURRENCY_TOKENS: dict[str, tuple[str, ...]] = {
     "GBP": ("GBP", "£"),
     "HKD": ("HKD", "HK$"),
     "AUD": ("AUD", "A$"),
-    "RMB": ("RMB", "CNY", "¥"),
+    "CNY": ("RMB", "CNY", "¥"),
     "JPY": ("JPY",),
     "CHF": ("CHF",),
     "KRW": ("KRW", "₩"),
@@ -71,14 +71,14 @@ _SUFFIX_SCALES: dict[str, float] = {
 
 _UNIT_HEADER_PATTERNS: tuple[tuple[re.Pattern[str], str, float], ...] = (
     (re.compile(r"\b(?:USD|US\$)\s*[’'`]?\s*000\b", re.I), "USD", 1_000.0),
-    (re.compile(r"\b(?:RMB|CNY)\s*[’'`]?\s*000\b", re.I), "RMB", 1_000.0),
+    (re.compile(r"\b(?:RMB|CNY)\s*[’'`]?\s*000\b", re.I), "CNY", 1_000.0),
     (re.compile(r"\b(?:HKD|HK\$)\s*[’'`]?\s*000\b", re.I), "HKD", 1_000.0),
     (re.compile(r"\b(?:AUD|A\$)\s*[’'`]?\s*000\b", re.I), "AUD", 1_000.0),
     (re.compile(r"\b(?:EUR|€)\s*[’'`]?\s*000\b", re.I), "EUR", 1_000.0),
     (re.compile(r"\b(?:GBP|£)\s*[’'`]?\s*000\b", re.I), "GBP", 1_000.0),
     (re.compile(r"(?:^|\s)\$\s*[’'`]?\s*000\b", re.I), "", 1_000.0),
     (re.compile(r"\b(?:USD|US\$)\s*(?:m|mn|million)\b", re.I), "USD", 1_000_000.0),
-    (re.compile(r"\b(?:RMB|CNY)\s*(?:m|mn|million)\b", re.I), "RMB", 1_000_000.0),
+    (re.compile(r"\b(?:RMB|CNY)\s*(?:m|mn|million)\b", re.I), "CNY", 1_000_000.0),
     (re.compile(r"\b(?:EUR|€)\s*(?:m|mn|million)\b", re.I), "EUR", 1_000_000.0),
     (re.compile(r"\b(?:AUD|A\$)\s*(?:m|mn|million)\b", re.I), "AUD", 1_000_000.0),
     (re.compile(r"\b(?:GBP|£)\s*(?:m|mn|million)\b", re.I), "GBP", 1_000_000.0),
@@ -228,7 +228,7 @@ def detect_currency_and_scale(header_text: str, *, default_currency: str = "") -
             or "renminbi" in lower
             or re.search(r"\b(?:rmb|cny)\b", lower)
         ):
-            currency = "RMB"
+            currency = "CNY"
         elif "us$" in lower or "u.s. dollar" in lower or re.search(r"\busd\b", lower):
             currency = "USD"
         elif "hk$" in lower or re.search(r"\bhkd\b", lower):

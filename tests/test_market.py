@@ -403,3 +403,29 @@ def test_split_adjusted_bars_not_double_adjusted_and_legacy_db_rotation(tmp_path
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "NO_PANDAS_OK" in proc.stdout
+
+
+def test_read_fx_rate_normalizes_rmb_to_cny(tmp_path: Path):
+    """Verify legacy RMB currency codes normalize to ISO CNY on both src and dst."""
+    from earnings_watch.store.market import read_fx_rate, upsert_fx_rate
+
+    db = tmp_path / "market.sqlite3"
+    init_market_db(db)
+    upsert_fx_rate(
+        db,
+        base_ccy="HKD",
+        quote_ccy="CNY",
+        rate=0.92,
+        trade_date="2026-11-27",
+    )
+
+    res_dst = read_fx_rate(db, "HKD", "RMB")
+    assert res_dst is not None
+    assert abs(res_dst[0] - 0.92) < 1e-9
+    assert res_dst[1] == "2026-11-27"
+
+    res_src = read_fx_rate(db, "RMB", "HKD")
+    assert res_src is not None
+    assert abs(res_src[0] - (1.0 / 0.92)) < 1e-9
+
+    assert read_fx_rate(db, "RMB", "CNY") == (1.0, "")

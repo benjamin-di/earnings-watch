@@ -29,13 +29,16 @@ from filings_library.printed_numbers import (
     detect_currency_and_scale,
     parse_printed_number,
 )
-from filings_library.statement_tieout import infer_verified_calculations
+from filings_library.statement_tieout import (
+    canonical_statement_concept,
+    infer_verified_calculations,
+)
 
 if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-3"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-4"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _MONTH_MAP: dict[str, int] = {
@@ -123,8 +126,8 @@ _STOP_SECTION_RE = re.compile(
 
 _FOOTER_LINE_RE = re.compile(
     r"^(?:<!--.*?-->|\*+\s+amount\s+is\s+less\s+than|\d{1,3}|-\s*\d{1,3}\s*-"
-    r"|.*(?:annual|interim|quarterly)\s+report\s+\d{1,3}$"
-    r"|\d{1,3}\s+.*(?:annual|interim|quarterly)\s+report)$",
+    r"|.*(?:annual|interim|quarterly)\s+report(?:\s+\d{4})?\s+\d{1,3}$"
+    r"|\d{1,3}\s+.*(?:annual|interim|quarterly)\s+report(?:\s+\d{4})?)$",
     re.IGNORECASE,
 )
 
@@ -148,133 +151,48 @@ _SECTION_HEADERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("financing", re.compile(r"^(?:cash\s+flows?\s+from\s+)?financing\s+activities$", re.I)),
 )
 
-# Canonical subtotal-family folding so sign-flipping labels stitch into one row across filings
-_CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
-    "pnl": (
-        (re.compile(r"^(?:total\s+)?revenues?$", re.I), "pdf:pnl:revenue"),
-        (re.compile(r"^cost\s+of\s+(?:sales|revenues?)$", re.I), "pdf:pnl:cost_of_revenue"),
-        (
-            re.compile(r"^gross\s+(?:profit|loss)(?:\s*/\s*\(?(?:loss|profit)\)?)?$", re.I),
-            "pdf:pnl:gross_profit",
-        ),
-        (
-            re.compile(
-                r"^(?:operating\s+(?:profit|loss|income)(?:\s*/?\s*\(?(?:loss|profit)\)?)?|"
-                r"(?:profit|loss)\s+from\s+operations)$",
-                re.I,
-            ),
-            "pdf:pnl:operating_profit_loss",
-        ),
-        (
-            re.compile(
-                r"^(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+before\s+(?:income\s+)?tax(?:ation)?$",
-                re.I,
-            ),
-            "pdf:pnl:profit_loss_before_tax",
-        ),
-        (
-            re.compile(
-                r"^income\s+tax(?:\s+(?:expense|credit|benefit)(?:\s*/\s*\(?(?:credit|expense)\)?)?)?$",
-                re.I,
-            ),
-            "pdf:pnl:income_tax",
-        ),
-        (
-            re.compile(
-                r"^(?:net\s+)?(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+(?:year|period)$",
-                re.I,
-            ),
-            "pdf:pnl:net_profit_loss",
-        ),
-    ),
-    "bs": (
-        (re.compile(r"^total\s+non-?current\s+assets$", re.I), "pdf:bs:total_non_current_assets"),
-        (re.compile(r"^total\s+current\s+assets$", re.I), "pdf:bs:total_current_assets"),
-        (re.compile(r"^total\s+assets$", re.I), "pdf:bs:total_assets"),
-        (re.compile(r"^total\s+current\s+liabilities$", re.I), "pdf:bs:total_current_liabilities"),
-        (
-            re.compile(r"^total\s+non-?current\s+liabilities$", re.I),
-            "pdf:bs:total_non_current_liabilities",
-        ),
-        (re.compile(r"^total\s+liabilities$", re.I), "pdf:bs:total_liabilities"),
-        (
-            re.compile(
-                r"^net\s+current\s+(?:assets|liabilities)(?:\s*/\s*\(?(?:liabilities|assets)\)?)?$",
-                re.I,
-            ),
-            "pdf:bs:net_current_assets",
-        ),
-        (
-            re.compile(r"^total\s+assets\s+less\s+current\s+liabilities$", re.I),
-            "pdf:bs:total_assets_less_current_liabilities",
-        ),
-        (
-            re.compile(
-                r"^net\s+(?:assets|liabilities)(?:\s*/\s*\(?(?:liabilities|assets)\)?)?$", re.I
-            ),
-            "pdf:bs:net_assets",
-        ),
-        (
-            re.compile(
-                r"^total\s+(?:equity|deficits?)(?:\s*/\s*\(?total\s+equity\s*[–—-]\s*deficit\)?)?$",
-                re.I,
-            ),
-            "pdf:bs:total_equity",
-        ),
-    ),
-    "cf": (
-        (
-            re.compile(
-                r"^net\s+cash(?:\s+flows?)?\s+(?:\(used\s+in\)|generated\s+from|from|used\s+in).*operating\s+activities$",
-                re.I,
-            ),
-            "pdf:cf:operating_cash_flow",
-        ),
-        (
-            re.compile(
-                r"^net\s+cash(?:\s+flows?)?\s+(?:\(used\s+in\)|generated\s+from|from|used\s+in).*investing\s+activities$",
-                re.I,
-            ),
-            "pdf:cf:investing_cash_flow",
-        ),
-        (
-            re.compile(
-                r"^net\s+cash(?:\s+flows?)?\s+(?:\(used\s+in\)|generated\s+from|from|used\s+in).*financing\s+activities$",
-                re.I,
-            ),
-            "pdf:cf:financing_cash_flow",
-        ),
-        (
-            re.compile(
-                r"^net\s+(?:increase|decrease)(?:\s*/\s*\(?(?:decrease|increase)\)?)?\s+in\s+cash",
-                re.I,
-            ),
-            "pdf:cf:net_change_in_cash",
-        ),
-        (
-            re.compile(r"^cash\s+and\s+cash\s+equivalents\s+at\s+(?:the\s+)?end\s+of", re.I),
-            "pdf:cf:ending_cash",
-        ),
-    ),
-}
-
-_SPACE_MINUS_RE = re.compile(r"(?<=\s)([–—−-])\s+(?=\d)")
+_SPACE_MINUS_RE = re.compile(r"(?<=\s)([–—−-])[ \t](?=\d)")
 _NOTE_PAREN_RE = re.compile(r"\s*\(note[s]?\s+[0-9a-z().,\s-]+\)", re.I)
 _TRAILING_NOTE_REF_RE = re.compile(r"\s+\d{1,2}(?:\([a-z0-9]+\))?(?:,\s*\d{1,2})?$")
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_BS_ASSETS_SECTION_RE = re.compile(r"^(?:(?:non-?)?current\s+)?assets$", re.I)
+_BS_LIAB_OR_EQUITY_SECTION_RE = re.compile(
+    r"^(?:(?:(?:non-?)?current\s+)?liabilities|capital\s+and\s+reserves|equity"
+    r"|shareholders['’]?\s+equity|liabilities\s+and\s+(?:shareholders['’]?\s+)?equity)$",
+    re.I,
+)
+_BS_ASSET_CONCEPTS = frozenset(
+    {
+        "pdf:bs:total_assets",
+        "pdf:bs:total_current_assets",
+        "pdf:bs:total_non_current_assets",
+    }
+)
+_BS_LIAB_EQUITY_CONCEPTS = frozenset(
+    {
+        "pdf:bs:total_liabilities",
+        "pdf:bs:total_current_liabilities",
+        "pdf:bs:total_non_current_liabilities",
+        "pdf:bs:total_equity",
+        "pdf:bs:net_assets",
+        "pdf:bs:net_current_assets",
+        "pdf:bs:total_assets_less_current_liabilities",
+    }
+)
 
 
-def _slug(text: str) -> str:
-    return _SLUG_RE.sub("_", (text or "").strip().lower()).strip("_")[:64] or "row"
-
-
-def _canonical_concept(stmt_kind: str, section: str, label: str) -> str:
-    cleaned = re.sub(r"\s+", " ", label.strip())
-    for pat, canon in _CANONICAL_ROW_FAMILIES.get(stmt_kind, ()):
-        if pat.match(cleaned):
-            return canon
-    sec_part = section or "main"
-    return f"pdf:{stmt_kind}:{sec_part}:{_slug(cleaned)}"
+def _is_bs_continuation_only_page(text: str) -> bool:
+    """Return True if a BS page is a `(continued)` page or has liabilities/equity without assets."""
+    non_empty = [
+        ln.strip()
+        for ln in (text or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("<!--")
+    ]
+    head = " ".join(non_empty[:10])
+    if re.search(r"\(\s*continued\s*\)", head, re.I):
+        return True
+    has_assets = any(_BS_ASSETS_SECTION_RE.match(ln) for ln in non_empty)
+    has_liab_or_equity = any(_BS_LIAB_OR_EQUITY_SECTION_RE.match(ln) for ln in non_empty)
+    return has_liab_or_equity and not has_assets
 
 
 def _extract_pdftotext_pages(
@@ -370,27 +288,54 @@ def _is_ifrs_page(text: str) -> bool:
     )
 
 
+def _month_end_day(year: int, month: int) -> int:
+    if month == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+        return 29
+    return _MONTH_DAYS.get(month, 31)
+
+
 def _parse_end_date_from_phrase(phrase: str, year: int, fy_end_month: int = 12) -> str:
     lower = phrase.lower()
-    # Explicit "30 June" or "June 30"
-    m1 = re.search(r"(\d{1,2})\s+([a-z]+)", lower)
+    # Explicit "30 June" or "June 30" (never match first 2 digits of a 4-digit year like "September 2025")
+    m1 = re.search(r"\b(\d{1,2})\s+([a-z]+)\b", lower)
     if m1 and m1.group(2) in _MONTH_MAP:
         mo = _MONTH_MAP[m1.group(2)]
-        dy = min(int(m1.group(1)), _MONTH_DAYS[mo])
-        return f"{year:04d}-{mo:02d}-{dy:02d}"
-    m2 = re.search(r"([a-z]+)\s+(\d{1,2})", lower)
+        dy = min(int(m1.group(1)), _month_end_day(year, mo))
+        if dy >= 1:
+            return f"{year:04d}-{mo:02d}-{dy:02d}"
+    m2 = re.search(r"\b([a-z]+)\s+(\d{1,2})(?!\d)\b", lower)
     if m2 and m2.group(1) in _MONTH_MAP:
         mo = _MONTH_MAP[m2.group(1)]
-        dy = min(int(m2.group(2)), _MONTH_DAYS[mo])
-        return f"{year:04d}-{mo:02d}-{dy:02d}"
-    if "nine months" in lower or "three quarters" in lower or "9m" in lower:
+        dy = min(int(m2.group(2)), _month_end_day(year, mo))
+        if dy >= 1:
+            return f"{year:04d}-{mo:02d}-{dy:02d}"
+    m3 = re.search(r"\b([a-z]+)\s+20\d{2}\b", lower)
+    if m3 and m3.group(1) in _MONTH_MAP:
+        mo = _MONTH_MAP[m3.group(1)]
+        return f"{year:04d}-{mo:02d}-{_month_end_day(year, mo):02d}"
+    if (
+        "nine months" in lower
+        or "three quarters" in lower
+        or "january to september" in lower
+        or "third quarter" in lower
+        or "third quarterly" in lower
+        or re.search(r"\bjan\s*[-–—]\s*sep\b", lower)
+        or "9m" in lower
+    ):
         return f"{year:04d}-09-30"
     if "six months" in lower or "half" in lower or "6m" in lower:
         return f"{year:04d}-06-30"
-    if "three months" in lower or "first quarter" in lower or "3m" in lower:
+    if (
+        "three months" in lower
+        or "first quarter" in lower
+        or "first quarterly" in lower
+        or "january to march" in lower
+        or re.search(r"\bjan\s*[-–—]\s*mar\b", lower)
+        or "3m" in lower
+    ):
         return f"{year:04d}-03-31"
     mo = fy_end_month
-    dy = _MONTH_DAYS.get(mo, 31)
+    dy = _month_end_day(year, mo)
     return f"{year:04d}-{mo:02d}-{dy:02d}"
 
 
@@ -411,11 +356,24 @@ def _detect_period_columns(
     # Determine duration from header phrases
     if stmt_kind == "bs":
         duration = "instant"
-    elif "nine months" in lower or "first three quarters" in lower:
+    elif (
+        "nine months" in lower
+        or "first three quarters" in lower
+        or "january to september" in lower
+        or "third quarter" in lower
+        or "third quarterly" in lower
+        or re.search(r"\bjan\s*[-–—]\s*sep\b", lower)
+    ):
         duration = "9M"
     elif "six months" in lower or "half-year" in lower or "half year" in lower:
         duration = "6M"
-    elif "three months" in lower or "first quarter" in lower:
+    elif (
+        "three months" in lower
+        or "first quarter" in lower
+        or "first quarterly" in lower
+        or "january to march" in lower
+        or re.search(r"\bjan\s*[-–—]\s*mar\b", lower)
+    ):
         duration = "3M"
     else:
         duration = "12M"
@@ -468,7 +426,9 @@ def _detect_period_columns(
                     day_months.append((mo_i, min(dy_i, _MONTH_DAYS[mo_i])))
         else:
             for m in re.finditer(
-                r"(?:(\d{1,2})\s+([a-z]+)|([a-z]+)\s+(\d{1,2}))", date_zone, re.IGNORECASE
+                r"(?:\b(\d{1,2})\s+([a-z]+)\b|\b([a-z]+)\s+(\d{1,2})(?!\d)\b)",
+                date_zone,
+                re.IGNORECASE,
             ):
                 if m.group(1) and m.group(2).lower() in _MONTH_MAP:
                     mo = _MONTH_MAP[m.group(2).lower()]
@@ -476,6 +436,12 @@ def _detect_period_columns(
                 elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
                     mo = _MONTH_MAP[m.group(3).lower()]
                     day_months.append((mo, min(int(m.group(4)), _MONTH_DAYS[mo])))
+            if not day_months:
+                for m in re.finditer(r"\b([a-z]+)\s+(20\d{2})\b", date_zone, re.IGNORECASE):
+                    if m.group(1).lower() in _MONTH_MAP:
+                        mo = _MONTH_MAP[m.group(1).lower()]
+                        yr_m = int(m.group(2))
+                        day_months.append((mo, _month_end_day(yr_m, mo)))
         for i, yr in enumerate(year_tokens):
             if i < len(day_months):
                 mo, dy = day_months[i]
@@ -659,7 +625,7 @@ def _parse_statement_pages(
                     )
                 )
 
-                base_concept = _canonical_concept(stmt_kind, active_section, full_label)
+                base_concept = canonical_statement_concept(stmt_kind, active_section, full_label)
                 cnt = seen_concepts.get(base_concept, 0) + 1
                 seen_concepts[base_concept] = cnt
                 concept = base_concept if cnt == 1 else f"{base_concept}_{cnt}"
@@ -751,6 +717,20 @@ def _parse_statement_pages(
     )
     if not calculations:
         return None
+
+    if stmt_kind == "bs":
+        has_assets = any(
+            r["concept"] in _BS_ASSET_CONCEPTS
+            or r.get("_section") in {"current_assets", "non_current_assets"}
+            for r in data_rows
+        )
+        has_liab_or_equity = any(
+            r["concept"] in _BS_LIAB_EQUITY_CONCEPTS
+            or r.get("_section") in {"current_liabilities", "non_current_liabilities", "equity"}
+            for r in data_rows
+        )
+        if not (has_assets and has_liab_or_equity):
+            return None
 
     clean_rows = [
         {k: v for k, v in r.items() if not k.startswith("_")}
@@ -869,6 +849,8 @@ def extract_pdf_statement_tree(
     for idx, (_loc, text) in enumerate(sections):
         kind = _classify_page_heading(text)
         if kind is None:
+            continue
+        if kind == "bs" and _is_bs_continuation_only_page(text):
             continue
         score = 0
         if _is_ifrs_page(text):

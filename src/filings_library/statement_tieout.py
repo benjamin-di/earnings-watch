@@ -15,6 +15,11 @@ from filings_library.printed_numbers import source_precision
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
+_CASBE_PREFIX_RE = re.compile(
+    r"^(?:(?:(?:i|ii|iii|iv|v|vi|vii|viii|ix|x)\.\s*)|(?:\(\d+\)\s*)|(?:\d+\.\s*)|(?:(?:including|add|less)\s*:\s*))+",
+    re.IGNORECASE,
+)
+
 EXPENSE_MAGNITUDE_RE = re.compile(
     r"^(?:cost\s+of\s+(?:sales|revenues?)|total\s+operating\s+expenses"
     r"|selling(?:,\s*general)?\s+and\s+(?:administrative|marketing)\s+expenses"
@@ -27,8 +32,16 @@ EXPENSE_MAGNITUDE_RE = re.compile(
 
 CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "pnl": (
-        (re.compile(r"^(?:total\s+)?revenues?$", re.I), "pdf:pnl:revenue"),
-        (re.compile(r"^cost\s+of\s+(?:sales|revenues?)$", re.I), "pdf:pnl:cost_of_revenue"),
+        (
+            re.compile(r"^(?:(?:total\s+)?(?:operating\s+)?revenues?)$", re.I),
+            "pdf:pnl:revenue",
+        ),
+        (
+            re.compile(
+                r"^(?:cost\s+of\s+(?:sales|revenues?)|operating\s+costs?|total\s+cost)$", re.I
+            ),
+            "pdf:pnl:cost_of_revenue",
+        ),
         (
             re.compile(r"^gross\s+(?:profit|loss)(?:\s*/\s*\(?(?:loss|profit)\)?)?$", re.I),
             "pdf:pnl:gross_profit",
@@ -44,7 +57,8 @@ CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
         (
             re.compile(
                 r"^(?:(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+before\s+"
-                r"(?:provision\s+for\s+)?(?:income\s+)?tax(?:ation|es)?|pre-?tax\s+(?:profit|loss).*)$",
+                r"(?:provision\s+for\s+)?(?:income\s+)?tax(?:ation|es)?|pre-?tax\s+(?:profit|loss).*|"
+                r"total\s+profit)$",
                 re.I,
             ),
             "pdf:pnl:profit_loss_before_tax",
@@ -60,7 +74,7 @@ CANONICAL_ROW_FAMILIES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
         (
             re.compile(
                 r"^(?:net\s+)?(?:(?:profit|loss)(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+(?:year|period)"
-                r"|net\s+(?:income|loss))$",
+                r"|net\s+(?:income|loss|profit))$",
                 re.I,
             ),
             "pdf:pnl:net_profit_loss",
@@ -159,8 +173,10 @@ def canonical_statement_concept(
 ) -> str:
     """Map direction-flipping subtotal families to canonical keys; others to `prefix:stmt:sec:slug`."""
     cleaned = re.sub(r"\s+", " ", label.strip().rstrip(":"))
+    stripped = _CASBE_PREFIX_RE.sub("", cleaned).strip()
+    match_text = stripped or cleaned
     for pat, canon in CANONICAL_ROW_FAMILIES.get(stmt_kind, ()):
-        if pat.match(cleaned):
+        if pat.match(match_text):
             return canon
     sec_part = section or "main"
     return f"{prefix}:{stmt_kind}:{sec_part}:{slugify_label(cleaned)}"

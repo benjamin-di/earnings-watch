@@ -461,6 +461,10 @@ def read_fx_rate(path: Path, from_ccy: str, to_ccy: str) -> tuple[float, str] | 
     """Return `(rate, trade_date)` converting `1 from_ccy -> rate to_ccy`, or `None` if absent."""
     src = from_ccy.strip().upper()
     dst = to_ccy.strip().upper()
+    if src == "RMB":
+        src = "CNY"
+    if dst == "RMB":
+        dst = "CNY"
     if not src or not dst:
         return None
     if src == dst:

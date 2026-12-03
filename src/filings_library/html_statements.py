@@ -24,17 +24,19 @@ from typing import TYPE_CHECKING, Any
 from filings_library.financials import sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
 from filings_library.pdf_statements import (
-    _CANONICAL_ROW_FAMILIES,
     _MONTH_DAYS,
     _MONTH_MAP,
     _SECTION_HEADERS,
-    _slug,
 )
 from filings_library.printed_numbers import (
     detect_currency_and_scale,
     parse_printed_number,
 )
-from filings_library.statement_tieout import infer_verified_calculations
+from filings_library.statement_tieout import (
+    canonical_statement_concept,
+    infer_verified_calculations,
+    slugify_label,
+)
 
 if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
@@ -89,10 +91,10 @@ _TOTAL_LABEL_RE = re.compile(
 
 
 def _canonical_html_concept(stmt_kind: str, section: str, label: str) -> str:
+    canon = canonical_statement_concept(stmt_kind, section, label, prefix="html")
+    if canon.startswith("pdf:"):
+        return canon
     cleaned = re.sub(r"\s+", " ", label.strip().rstrip(":"))
-    for pat, canon in _CANONICAL_ROW_FAMILIES.get(stmt_kind, ()):
-        if pat.match(cleaned):
-            return canon
     if stmt_kind == "pnl":
         low = cleaned.lower()
         if low in {"operating loss", "operating profit", "operating income"}:
@@ -102,7 +104,7 @@ def _canonical_html_concept(stmt_kind: str, section: str, label: str) -> str:
         if "before provision for income taxes" in low or "before income tax" in low:
             return "pdf:pnl:profit_loss_before_tax"
     sec_part = section or "main"
-    return f"html:{stmt_kind}:{sec_part}:{_slug(cleaned)}"
+    return f"html:{stmt_kind}:{sec_part}:{slugify_label(cleaned)}"
 
 
 def _split_pipe_cells(line: str) -> list[str]:

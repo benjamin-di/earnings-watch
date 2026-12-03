@@ -37,8 +37,10 @@ def test_printed_numbers_edge_cases() -> None:
     assert parse_printed_number("14(a)") is None
     assert parse_printed_number("(123") is None
     assert source_precision(1000.0, 0) == 500.0
-    assert detect_currency_and_scale("Six months ended 30 June 2026  RMB’000") == ("RMB", 1000.0)
+    assert detect_currency_and_scale("Six months ended 30 June 2026  RMB’000") == ("CNY", 1000.0)
     assert detect_currency_and_scale("Year ended December 31, 2025  USD ’000") == ("USD", 1000.0)
+    assert detect_currency_and_scale("Expressed in RMB") == ("CNY", 1.0)
+    assert detect_currency_and_scale("RMB million") == ("CNY", 1_000_000.0)
 
 
 def test_asx_pdf_url_resolution_and_guarded_repair(tmp_path: Path) -> None:
@@ -377,3 +379,180 @@ def test_databook_balance_sheet_tree_and_segment_isolation() -> None:
     stitched = stitch_as_reported_statement([tree], statement="bs", periodicity="quarterly")
     assert stitched["periods"] == ["2026-Q3", "2025-Q4"]
     assert stitched["period_meta"]["2026-Q3"]["tie_out"] == "pass"
+
+
+def test_pdf_minimax_style_bs_nil_dash_dates_footer_and_page2_guard() -> None:
+    """Fail-first repro for MiniMax-style 2-page BS: nil-dash spacing, dates, footer, page-2-only guard."""
+    bs_p1 = """<!-- page: 103 -->
+CONSOLIDATED STATEMENT OF FINANCIAL POSITION
+As at 31 December 2025 2024
+                                          Note      USD ’000     USD ’000
+Non-current assets
+Property, plant and equipment               16         5,000        4,000
+Intangible assets                           17                   –           147,444
+Total non-current assets                               5,000      151,444
+
+Current assets
+Trade receivables                           18        10,000       20,000
+Cash and cash equivalents                   19       100,000       80,000
+Total current assets                                 110,000      100,000
+Total assets                                         115,000      251,444
+ACME GROUP INC. Annual Report 2025     103
+"""
+    bs_p2 = """<!-- page: 104 -->
+CONSOLIDATED STATEMENT OF FINANCIAL POSITION (continued)
+As at 31 December 2025 2024
+                                          Note      USD ’000     USD ’000
+Current liabilities
+Trade payables                              20        15,000       25,000
+Other payables                              21        10,000       15,000
+Total current liabilities                             25,000       40,000
+Net current assets                                    85,000       60,000
+Total assets less current liabilities                 90,000      211,444
+Non-current liabilities
+Lease liabilities                           22         5,000       11,444
+Total non-current liabilities                          5,000       11,444
+Net assets                                            85,000      200,000
+
+Equity
+Share capital                               23         1,000        1,000
+Reserves                                              84,000      199,000
+Total equity                                          85,000      200,000
+ACME GROUP INC. Annual Report 2025     104
+"""
+    tree = extract_pdf_statement_tree(
+        [("page:103", bs_p1), ("page:104", bs_p2)],
+        document_id="doc-minimax-bs",
+        source_key="acme-hk",
+        form_type="Annual Report",
+        form_family="annual_report",
+        filing_date="2026-04-20",
+        period_end="2025-12-31",
+    )
+    assert tree is not None
+    assert tree["extractor_version"] == "pdf-layout-4"
+    bs = tree["statements"]["bs"]
+    by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
+
+    # Nil dash "17                   –           147,444" must parse as 0.0 and +147,444,000.0 (not -147,444,000.0)
+    intang = next(r for r in bs["rows"] if "Intangible assets" in r["label"])
+    assert [v["val"] for v in intang["values"]] == [0.0, 147_444_000.0]
+    assert [v["end"] for v in intang["values"]] == ["2025-12-31", "2024-12-31"]
+
+    # Full assets + liabilities + equity present; footer not captured as a row
+    assert "pdf:bs:total_assets" in by_concept
+    assert "pdf:bs:total_current_liabilities" in by_concept
+    assert "pdf:bs:total_equity" in by_concept
+    assert not any("Annual Report" in r["label"] for r in bs["rows"])
+
+    stitched = stitch_as_reported_statement([tree], statement="bs", periodicity="annual")
+    assert stitched["periods"] == ["FY2025", "FY2024"]
+    assert stitched["period_meta"]["FY2025"]["tie_out"] == "pass"
+    assert stitched["period_meta"]["FY2024"]["tie_out"] == "pass"
+
+    # Page-2-only (continued / liabilities+equity without assets) must be rejected
+    page2_only = extract_pdf_statement_tree(
+        [("page:104", bs_p2)],
+        document_id="doc-minimax-p2-only",
+        source_key="acme-hk",
+        form_type="Annual Report",
+        form_family="annual_report",
+        filing_date="2026-04-20",
+        period_end="2025-12-31",
+    )
+    assert page2_only is None
+
+    # Even without "(continued)" in the heading, a liabilities+equity-only BS page must be rejected
+    bs_p2_no_cont = bs_p2.replace(" (continued)", "")
+    page2_no_cont = extract_pdf_statement_tree(
+        [("page:104", bs_p2_no_cont)],
+        document_id="doc-minimax-p2-nocont",
+        source_key="acme-hk",
+        form_type="Annual Report",
+        form_family="annual_report",
+        filing_date="2026-04-20",
+        period_end="2025-12-31",
+    )
+    assert page2_no_cont is None
+
+
+def test_pdf_wuxi_style_q3_q1_dates_duration_and_casbe_prefixes() -> None:
+    """Fail-first repro for WuXi-style Q3/Q1 headers (9M/3M, no day-20 bug) and CASBE prefix stripping."""
+    from filings_library.statement_tieout import canonical_statement_concept
+
+    assert canonical_statement_concept("pnl", "", "I. Total revenue") == "pdf:pnl:revenue"
+    assert canonical_statement_concept("pnl", "", "I. Total operating revenue") == "pdf:pnl:revenue"
+    assert (
+        canonical_statement_concept("pnl", "", "Including: Operating revenue") == "pdf:pnl:revenue"
+    )
+    assert canonical_statement_concept("pnl", "", "II. Total cost") == "pdf:pnl:cost_of_revenue"
+    assert (
+        canonical_statement_concept("pnl", "", "Including: Operating costs")
+        == "pdf:pnl:cost_of_revenue"
+    )
+    assert (
+        canonical_statement_concept("pnl", "", "III. Operating profit")
+        == "pdf:pnl:operating_profit_loss"
+    )
+    assert (
+        canonical_statement_concept("pnl", "", "IV. Total profit")
+        == "pdf:pnl:profit_loss_before_tax"
+    )
+    assert canonical_statement_concept("pnl", "", "V. Net profit") == "pdf:pnl:net_profit_loss"
+
+    q3_pnl = """<!-- page: 8 -->
+Consolidated Income Statement
+January to September 2025
+Unit: RMB’000
+                                                2025         2024
+I. Total operating revenue                   100,000       80,000
+II. Total cost                               (60,000)     (50,000)
+III. Operating profit                         40,000       30,000
+Add: Non-operating income                      2,000        1,000
+IV. Total profit                              42,000       31,000
+Less: Income tax expense                      (7,000)      (5,000)
+V. Net profit                                 35,000       26,000
+"""
+    tree_q3 = extract_pdf_statement_tree(
+        [("page:8", q3_pnl)],
+        document_id="doc-wuxi-q3",
+        source_key="acme-cn",
+        form_type="Third Quarterly Report",
+        form_family="quarterly_report",
+        filing_date="2025-10-28",
+    )
+    assert tree_q3 is not None
+    pnl_q3 = tree_q3["statements"]["pnl"]
+    assert pnl_q3["unit"] == "CNY"
+    rev_q3 = next(r for r in pnl_q3["rows"] if r["concept"] == "pdf:pnl:revenue")
+    assert [(v["end"], v["duration"]) for v in rev_q3["values"]] == [
+        ("2025-09-30", "9M"),
+        ("2024-09-30", "9M"),
+    ]
+    assert any(r["concept"] == "pdf:pnl:net_profit_loss" for r in pnl_q3["rows"])
+
+    q1_pnl = """<!-- page: 6 -->
+Consolidated Income Statement
+First Quarterly Report - March 2026
+Unit: RMB’000
+                                                2026         2025
+I. Total operating revenue                    30,000       25,000
+II. Total cost                               (18,000)     (15,000)
+III. Operating profit                         12,000       10,000
+"""
+    tree_q1 = extract_pdf_statement_tree(
+        [("page:6", q1_pnl)],
+        document_id="doc-wuxi-q1",
+        source_key="acme-cn",
+        form_type="First Quarterly Report",
+        form_family="quarterly_report",
+        filing_date="2026-04-28",
+    )
+    assert tree_q1 is not None
+    pnl_q1 = tree_q1["statements"]["pnl"]
+    assert pnl_q1["unit"] == "CNY"
+    rev_q1 = next(r for r in pnl_q1["rows"] if r["concept"] == "pdf:pnl:revenue")
+    assert [(v["end"], v["duration"]) for v in rev_q1["values"]] == [
+        ("2026-03-31", "3M"),
+        ("2025-03-31", "3M"),
+    ]
