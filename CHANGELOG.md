@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.43.0] - 2026-12-03
+
+### Added
+- `filings_library/web_api`, `service`, `web_static`: add `?max_periods=` support (cap 24, defaulting to 16Q as-reported / 20Q standardized & XLSX exports), two-tier year-grouped quarterly table headers (`2023 | 2024 | 2025 | 2026 YTD`) with FY vertical dividers, latest-column highlight, export-safe CSV/Excel copy, dense `>8`-column layout with sticky-column scroll shadow and auto-scroll-right in `Old → New` order, compact `2Y (8Q) / 4Y (16Q) / All` range slicer, empty-quarterly CTA to Standardized, and chart x-axis tick thinning.
+
+### Fixed
+- `filings_library/statement_stitcher`: anchor quarterly mode on `databook` when no `quarterly_report`/`interim_report` exists, enforce taxonomy coherence across Q1–Q4 so annual ESEF reports do not split databook/PDF quarterly balance sheets into checkerboard rows, and suppress fake `FY → Q4` relabeling on annual-only balance sheets.
+- `filings_library/financials` & `databook_statements`: backfill Standardized quarterly BS/capital Q4 instants from FY-end observations when a quarterly series exists, pass `filed_date` into databook BS header parsing, and raise `max_cols` to 80.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.42.0 (zero schema changes).
+
 ## [0.42.0] - 2026-12-03
 
 ### Added
