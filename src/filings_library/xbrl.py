@@ -1025,13 +1025,57 @@ EXPANDED_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "short_term_debt",
         "Short-Term Debt",
         "bs",
-        ("ShortTermBorrowings", "LongTermDebtCurrent", "DebtCurrent"),
+        (
+            "ShortTermBorrowings",
+            "LongTermDebtCurrent",
+            "DebtCurrent",
+            "NotesPayableCurrent",
+            "CommercialPaper",
+        ),
     ),
     (
         "long_term_debt",
         "Long-Term Debt",
         "bs",
-        ("LongTermDebtNoncurrent", "LongTermDebt", "NoncurrentBorrowings"),
+        (
+            "LongTermDebtNoncurrent",
+            "LongTermNotesAndLoans",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebt",
+            "NoncurrentBorrowings",
+        ),
+    ),
+    (
+        "minority_interest",
+        "Minority Interest",
+        "bs",
+        (
+            "MinorityInterest",
+            "RedeemableNoncontrollingInterestEquityCarryingAmount",
+            "NoncontrollingInterests",
+        ),
+    ),
+    (
+        "preferred_stock",
+        "Preferred Stock",
+        "bs",
+        (
+            "PreferredStockValue",
+            "TemporaryEquityCarryingAmountAttributableToParent",
+            "PreferredStockValueOutstanding",
+        ),
+    ),
+    (
+        "operating_lease_liabilities_current",
+        "Operating Lease Liabilities (Current)",
+        "bs",
+        ("OperatingLeaseLiabilityCurrent",),
+    ),
+    (
+        "operating_lease_liabilities_noncurrent",
+        "Operating Lease Liabilities (Non-Current)",
+        "bs",
+        ("OperatingLeaseLiabilityNoncurrent",),
     ),
     ("total_liabilities", "Total Liabilities", "bs", ("Liabilities",)),
     (
@@ -1081,6 +1125,18 @@ EXPANDED_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
             "DepreciationAndAmortization",
             "AdjustmentsForDepreciationAndAmortisationExpense",
         ),
+    ),
+    (
+        "depreciation",
+        "Depreciation",
+        "cf",
+        ("Depreciation",),
+    ),
+    (
+        "amortization_intangibles",
+        "Amortization of Intangibles",
+        "cf",
+        ("AmortizationOfIntangibleAssets",),
     ),
     (
         "stock_based_comp",

@@ -2477,7 +2477,12 @@ def create_app(
             from filings_library.targets_client import HubUnavailableError
 
             from .engine.market import build_market_payload
-            from .store.market import read_bars, read_corporate_actions, read_instrument
+            from .store.market import (
+                read_bars,
+                read_corporate_actions,
+                read_fx_rate,
+                read_instrument,
+            )
 
             try:
                 allowed = await filings_svc._allowed_keys(subject)
@@ -2494,7 +2499,7 @@ def create_app(
                     headers=API_SECURITY_HEADERS,
                 )
 
-            def _load_market() -> dict:
+            def _load_market() -> tuple[dict, dict | None]:
                 instrument = read_instrument(settings.market_db, source_key)
                 bars = read_bars(settings.market_db, source_key)
                 actions = read_corporate_actions(settings.market_db, source_key)
@@ -2503,7 +2508,7 @@ def create_app(
                     for ev in LibraryReader(settings.db).events()
                     if str(ev.get("issuer_key") or "") == source_key
                 ]
-                return build_market_payload(
+                mkt = build_market_payload(
                     source_key=source_key,
                     instrument=instrument,
                     bars=bars,
@@ -2511,8 +2516,46 @@ def create_app(
                     events=events,
                     range_key=range_key,
                 )
+                return mkt, instrument
 
-            payload = await asyncio.to_thread(_load_market)
+            payload, instrument = await asyncio.to_thread(_load_market)
+            valuation = None
+            try:
+                from filings_library.financials import compute_corporate_valuation
+
+                stmts = await filings_svc.statements(
+                    subject,
+                    source_key,
+                    periodicity="combined",
+                    max_periods=8,
+                )
+                val_inputs = stmts.get("valuation_inputs")
+                if val_inputs and val_inputs.get("template") == "corporate":
+                    mcap = instrument.get("market_cap") if isinstance(instrument, dict) else None
+                    mkt_ccy = (
+                        str(instrument.get("currency") or "")
+                        if isinstance(instrument, dict)
+                        else ""
+                    )
+                    rep_ccy = str(val_inputs.get("currency") or "")
+                    fx_rate: float | None = None
+                    fx_date: str | None = None
+                    if mkt_ccy and rep_ccy and mkt_ccy.upper() != rep_ccy.upper():
+                        fx_hit = await asyncio.to_thread(
+                            read_fx_rate, settings.market_db, mkt_ccy, rep_ccy
+                        )
+                        if fx_hit is not None:
+                            fx_rate, fx_date = fx_hit
+                    valuation = compute_corporate_valuation(
+                        val_inputs,
+                        market_cap=float(mcap) if isinstance(mcap, (int, float)) else None,
+                        market_currency=mkt_ccy or None,
+                        fx_rate=fx_rate,
+                        fx_date=fx_date,
+                    )
+            except Exception:
+                valuation = None
+            payload["valuation"] = valuation
             return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
 
         async def api_company_capital_returns(request):

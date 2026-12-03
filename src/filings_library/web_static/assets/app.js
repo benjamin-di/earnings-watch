@@ -115,7 +115,10 @@ const state = {
   companyFactsSourceKey: null,
   companyFactsPeriodicity: "annual",
   companyFactsLoading: false,
-  companyFinSubtab: "pnl", // "pnl" | "bs" | "cf" | "standardized"
+  companyFinSubtab: "pnl", // "pnl" | "bs" | "cf" | "ratios" | "standardized"
+  companyFinOrder: "desc", // "desc" (Newest->Oldest) | "asc" (Oldest->Newest)
+  companyFinInlineYoy: false,
+  companyFinChartKeys: [],
   companyAsReported: null,
   companyAsReportedSourceKey: null,
   companyAsReportedError: null,
@@ -701,6 +704,7 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   state.companyMarket = mktData;
   state.companyCapitalReturns = capData;
   state.companyFinSubtab = "pnl";
+  state.companyFinChartKeys = [];
   state.companyAsReported = null;
   state.companyAsReportedSourceKey = null;
   state.companyAsReportedError = null;
@@ -900,8 +904,332 @@ function formatAccountingNumber(val, { scaleLabel = "", isPerShare = false, isSh
   return scaled < 0 ? `(${absFormatted})` : absFormatted;
 }
 
-export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) {
-  const periods = Array.isArray(data?.periods) ? data.periods : [];
+const FIN_CHART_COLORS = ["#60a5fa", "#34d399", "#f59e0b", "#c084fc"];
+
+function formatCompactMoney(val, currency) {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  const num = Number(val);
+  const abs = Math.abs(num);
+  const prefix = currencyPrefix(currency);
+  const sign = num < 0 ? "-" : "";
+  if (abs >= 1e12) return `${sign}${prefix}${(abs / 1e12).toFixed(2)}T`;
+  if (abs >= 1e9) return `${sign}${prefix}${(abs / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `${sign}${prefix}${(abs / 1e6).toFixed(0)}M`;
+  if (abs >= 1e3) return `${sign}${prefix}${(abs / 1e3).toFixed(1)}K`;
+  return `${sign}${prefix}${abs.toFixed(1)}`;
+}
+
+export function renderFinancialsChartSvg(rows, periods, selectedKeys, { scaleLabel = "" } = {}) {
+  const keys = Array.isArray(selectedKeys) ? selectedKeys.filter(Boolean).slice(0, 4) : [];
+  if (!keys.length || !Array.isArray(rows) || !Array.isArray(periods) || !periods.length) return "";
+  const rowMap = new Map();
+  for (const r of rows) {
+    const k = String(r.key || r.concept || r.label || "");
+    if (k && !rowMap.has(k)) rowMap.set(k, r);
+  }
+  const activeSeries = keys
+    .map((k, idx) => ({ key: k, row: rowMap.get(k), color: FIN_CHART_COLORS[idx % FIN_CHART_COLORS.length] }))
+    .filter((s) => s.row && !s.row.is_abstract);
+  if (!activeSeries.length) return "";
+
+  // Chronological order left-to-right for chart readability
+  const chartPeriods = [...periods];
+  if (chartPeriods.length >= 2) {
+    const first = chartPeriods[0];
+    const last = chartPeriods[chartPeriods.length - 1];
+    if (first === "LTM" || (String(first) > String(last) && last !== "LTM")) {
+      chartPeriods.reverse();
+    }
+  }
+
+  const allVals = [];
+  for (const s of activeSeries) {
+    for (const p of chartPeriods) {
+      const v = s.row.values?.[p]?.val;
+      if (v != null && Number.isFinite(Number(v))) allVals.push(Number(v));
+    }
+  }
+  if (!allVals.length) return "";
+
+  const minV = Math.min(0, ...allVals);
+  const maxV = Math.max(0, ...allVals);
+  const span = maxV > minV ? maxV - minV : Math.max(1, Math.abs(maxV) * 0.1 || 1);
+  const lo = minV < 0 ? minV - span * 0.08 : 0;
+  const hi = maxV + span * 0.1;
+
+  const W = 760;
+  const H = 170;
+  const padL = 62;
+  const padR = 16;
+  const padT = 14;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const yFor = (v) => padT + ((hi - v) / (hi - lo)) * plotH;
+  const zeroY = yFor(0);
+
+  const nP = chartPeriods.length;
+  const slotW = plotW / Math.max(1, nP);
+  const isSingle = activeSeries.length === 1;
+  const firstFmt = activeSeries[0].row.format || "";
+  const firstUnit = activeSeries[0].row.unit || "";
+
+  const fmtAxis = (v) => {
+    if (firstFmt === "pct" || firstUnit === "%") return `${v.toFixed(0)}%`;
+    if (firstFmt === "multiple" || firstUnit === "x") return `${v.toFixed(1)}x`;
+    return formatCompactMoney(v, firstUnit);
+  };
+
+  let shapes = "";
+  if (isSingle) {
+    const s = activeSeries[0];
+    const barW = Math.min(44, Math.max(10, slotW * 0.56));
+    shapes = chartPeriods
+      .map((p, i) => {
+        const raw = s.row.values?.[p]?.val;
+        if (raw == null || !Number.isFinite(Number(raw))) return "";
+        const v = Number(raw);
+        const x = padL + i * slotW + (slotW - barW) / 2;
+        const y = v >= 0 ? yFor(v) : zeroY;
+        const h = Math.max(2, Math.abs(yFor(v) - zeroY));
+        const tip = `${s.row.label} · ${p}: ${fmtAxis(v)}`;
+        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${s.color}" opacity="0.88"><title>${esc(tip)}</title></rect>`;
+      })
+      .join("");
+  } else {
+    shapes = activeSeries
+      .map((s) => {
+        const pts = [];
+        const dots = [];
+        chartPeriods.forEach((p, i) => {
+          const raw = s.row.values?.[p]?.val;
+          if (raw == null || !Number.isFinite(Number(raw))) return;
+          const v = Number(raw);
+          const cx = padL + i * slotW + slotW / 2;
+          const cy = yFor(v);
+          pts.push(`${cx.toFixed(1)},${cy.toFixed(1)}`);
+          dots.push(
+            `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.5" fill="${s.color}"><title>${esc(`${s.row.label} · ${p}: ${fmtAxis(v)}`)}</title></circle>`
+          );
+        });
+        const line =
+          pts.length >= 2
+            ? `<polyline fill="none" stroke="${s.color}" stroke-width="2" points="${pts.join(" ")}" />`
+            : "";
+        return `${line}${dots.join("")}`;
+      })
+      .join("");
+  }
+
+  const xLabels = chartPeriods
+    .map((p, i) => {
+      const cx = padL + i * slotW + slotW / 2;
+      return `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--ink-3)" font-size="10">${esc(p)}</text>`;
+    })
+    .join("");
+
+  const legendHtml = activeSeries
+    .map(
+      (s) => `
+      <span class="fin-legend-chip">
+        <span class="fin-legend-dot" style="background:${s.color}"></span>
+        <span>${esc(s.row.label)}</span>
+        <button type="button" class="fin-legend-rm" data-chart-remove="${esc(s.key)}" aria-label="Remove ${esc(s.row.label)}">×</button>
+      </span>
+    `
+    )
+    .join("");
+
+  return `
+    <div class="fin-chart-card">
+      <div class="fin-chart-head">
+        <div class="fin-chart-legend">${legendHtml}</div>
+        <button type="button" class="btn btn-xs" id="fin-chart-clear">Clear chart</button>
+      </div>
+      <svg class="fin-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Financial series chart${scaleLabel ? ` (${esc(scaleLabel)})` : ""}">
+        <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--rule)" stroke-dasharray="2,3" />
+        <line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${W - padR}" y2="${zeroY.toFixed(1)}" stroke="var(--rule)" />
+        <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" fill="var(--ink-3)" font-size="10">${esc(fmtAxis(hi))}</text>
+        <text x="${padL - 6}" y="${zeroY.toFixed(1)}" text-anchor="end" fill="var(--ink-3)" font-size="10">${esc(fmtAxis(0))}</text>
+        ${shapes}
+        ${xLabels}
+      </svg>
+    </div>
+  `;
+}
+
+export function renderValuationChipsHtml(valuation) {
+  if (!valuation || valuation.template !== "corporate") return "";
+  const ccy = valuation.currency || "";
+  const chips = [];
+  if (valuation.enterprise_value != null) {
+    const bridgeParts = [
+      valuation.market_cap != null ? `Mkt Cap ${formatCompactMoney(valuation.market_cap, ccy)}` : null,
+      valuation.total_debt != null ? `+ Debt ${formatCompactMoney(valuation.total_debt, ccy)}` : null,
+      valuation.minority_interest ? `+ NCI ${formatCompactMoney(valuation.minority_interest, ccy)}` : null,
+      valuation.preferred_stock ? `+ Pref ${formatCompactMoney(valuation.preferred_stock, ccy)}` : null,
+      valuation.cash_and_st_investments != null ? `- Cash & ST Inv ${formatCompactMoney(valuation.cash_and_st_investments, ccy)}` : null,
+    ].filter(Boolean);
+    if (valuation.fx_rate && valuation.fx_rate !== 1) {
+      bridgeParts.push(`(FX ${valuation.market_currency}→${ccy} @ ${valuation.fx_rate})`);
+    }
+    if (valuation.operating_lease_liabilities) {
+      bridgeParts.push(`Memo: Op Leases ${formatCompactMoney(valuation.operating_lease_liabilities, ccy)} excl.`);
+    }
+    chips.push(
+      `<span class="mkt-chip" title="${esc(`EV = ${bridgeParts.join(" ")} · BS ${valuation.bs_period || ""}`)}"><em>EV</em> <strong>${esc(formatCompactMoney(valuation.enterprise_value, ccy))}</strong></span>`
+    );
+  }
+  if (valuation.net_debt != null) {
+    const isNetCash = Number(valuation.net_debt) < 0;
+    const lbl = isNetCash ? "Net Cash" : "Net Debt";
+    const dispVal = isNetCash ? Math.abs(Number(valuation.net_debt)) : Number(valuation.net_debt);
+    chips.push(
+      `<span class="mkt-chip" title="${esc(`Total Debt ${formatCompactMoney(valuation.total_debt, ccy)} - Cash & ST Inv ${formatCompactMoney(valuation.cash_and_st_investments, ccy)} (${valuation.bs_period || ""})`)}"><em>${lbl}</em> <strong>${esc(formatCompactMoney(dispVal, ccy))}</strong></span>`
+    );
+  }
+  if (valuation.ebitda != null) {
+    const pLbl = valuation.flow_is_ltm ? "LTM EBITDA" : `${valuation.flow_period || "FY"} EBITDA`;
+    chips.push(
+      `<span class="mkt-chip" title="${esc(`${valuation.flow_period || ""} Operating Income + D&A`)}"><em>${esc(pLbl)}</em> <strong>${esc(formatCompactMoney(valuation.ebitda, ccy))}</strong></span>`
+    );
+  }
+  if (valuation.ev_to_ebitda != null) {
+    chips.push(
+      `<span class="mkt-chip" title="${esc(`Enterprise Value / ${valuation.flow_period || "LTM"} EBITDA`)}"><em>EV/EBITDA</em> <strong>${esc(Number(valuation.ev_to_ebitda).toFixed(1))}x</strong></span>`
+    );
+  }
+  return chips.join("");
+}
+
+export function renderRatiosValuationPaneHtml(
+  factsData,
+  valuation,
+  { order = "desc", chartKeys = [] } = {}
+) {
+  const isCorp = factsData?.template !== "bank";
+  const rawPeriods = Array.isArray(factsData?.ratios_periods) ? factsData.ratios_periods : [];
+  const periods = order === "asc" ? [...rawPeriods].reverse() : [...rawPeriods];
+  const ratios = Array.isArray(factsData?.ratios) ? factsData.ratios : [];
+  const ltmMeta = factsData?.ltm_meta || null;
+  const ccy = valuation?.currency || "";
+
+  let valCardHtml = "";
+  if (isCorp && valuation && valuation.template === "corporate") {
+    const isNetCash = valuation.net_debt != null && Number(valuation.net_debt) < 0;
+    const tiles = [
+      valuation.enterprise_value != null
+        ? { k: "Enterprise Value", v: formatCompactMoney(valuation.enterprise_value, ccy), sub: valuation.fx_rate && valuation.fx_rate !== 1 ? `FX ${valuation.market_currency}→${ccy} @ ${valuation.fx_rate}` : `BS ${valuation.bs_period || ""}` }
+        : valuation.currency_mismatch
+          ? { k: "Enterprise Value", v: "—", sub: `FX rate needed (${valuation.market_currency}→${ccy})` }
+          : null,
+      valuation.net_debt != null
+        ? { k: isNetCash ? "Net Cash" : "Net Debt", v: formatCompactMoney(isNetCash ? Math.abs(valuation.net_debt) : valuation.net_debt, ccy), sub: `Debt ${formatCompactMoney(valuation.total_debt, ccy)} · Cash ${formatCompactMoney(valuation.cash_and_st_investments, ccy)}` }
+        : null,
+      valuation.ebitda != null
+        ? { k: valuation.flow_is_ltm ? "LTM EBITDA" : `${valuation.flow_period || "FY"} EBITDA`, v: formatCompactMoney(valuation.ebitda, ccy), sub: "Operating Income + D&A" }
+        : null,
+      valuation.ev_to_ebitda != null
+        ? { k: "EV / EBITDA", v: `${Number(valuation.ev_to_ebitda).toFixed(1)}x`, sub: valuation.flow_period || "LTM" }
+        : null,
+      valuation.ev_to_revenue != null
+        ? { k: "EV / Sales", v: `${Number(valuation.ev_to_revenue).toFixed(1)}x`, sub: valuation.flow_period || "LTM" }
+        : null,
+      valuation.ev_to_fcf != null
+        ? { k: "EV / FCF", v: `${Number(valuation.ev_to_fcf).toFixed(1)}x`, sub: valuation.flow_period || "LTM" }
+        : null,
+      valuation.net_debt_to_ebitda != null
+        ? { k: "Net Debt / EBITDA", v: isNetCash ? `Net Cash (${Number(valuation.net_debt_to_ebitda).toFixed(2)}x)` : `${Number(valuation.net_debt_to_ebitda).toFixed(2)}x`, sub: "Financial debt basis" }
+        : null,
+      valuation.operating_lease_liabilities != null
+        ? { k: "Op. Leases (Memo)", v: formatCompactMoney(valuation.operating_lease_liabilities, ccy), sub: "Excluded from EV/EBITDA" }
+        : null,
+    ].filter(Boolean);
+
+    if (tiles.length) {
+      valCardHtml = `
+        <div class="fin-val-card">
+          <div class="fin-val-head">
+            <strong>Corporate Valuation &amp; Leverage Bridge</strong>
+            <span class="doc-sub">EV = Market Cap + Financial Debt + NCI + Pref − Cash &amp; ST Investments${valuation.bs_period ? ` · BS ${esc(valuation.bs_period)}` : ""}${valuation.flow_period ? ` · Flows ${esc(valuation.flow_period)}` : ""}</span>
+          </div>
+          <div class="fin-val-grid">
+            ${tiles
+              .map(
+                (t) => `
+              <div class="fin-val-tile">
+                <div class="fin-val-k">${esc(t.k)}</div>
+                <div class="fin-val-v">${esc(t.v)}</div>
+                <div class="fin-val-sub">${esc(t.sub)}</div>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  if (!ratios.length || !periods.length) {
+    return `${valCardHtml}<div class="empty-state">No analytical ratios available for this issuer yet.</div>`;
+  }
+
+  const chartHtml = renderFinancialsChartSvg(ratios, periods, chartKeys);
+  const chartSet = new Set(chartKeys);
+  const headerCells = periods
+    .map((p) => {
+      const sub = p === "LTM" && ltmMeta?.as_of_period ? ltmMeta.as_of_period : factsData?.period_meta?.[p]?.period_end || "";
+      return `<th>${esc(p)}${sub ? `<div class="xbrl-sub">${esc(sub)}</div>` : ""}</th>`;
+    })
+    .join("");
+
+  let lastSec = "";
+  const bodyRows = ratios
+    .map((r) => {
+      let secHeader = "";
+      if (r.section && r.section !== lastSec) {
+        lastSec = r.section;
+        secHeader = `<tr class="fin-row-abstract"><td colspan="${periods.length + 1}">${esc(r.section)}</td></tr>`;
+      }
+      const rKey = String(r.key || r.label || "");
+      const isCharted = chartSet.has(rKey);
+      const cells = periods
+        .map((p) => {
+          const cell = r.values?.[p];
+          if (!cell || cell.val == null) return `<td class="fin-num">—</td>`;
+          const v = Number(cell.val);
+          let txt = "—";
+          if (r.format === "pct") txt = `${v.toFixed(1)}%`;
+          else if (r.format === "multiple") txt = `${v.toFixed(2)}x`;
+          else txt = formatCompactMoney(v, cell.unit || r.unit || "");
+          return `<td class="fin-num" title="${esc(cell.formula || r.formula || "")}">${esc(txt)}</td>`;
+        })
+        .join("");
+      return `${secHeader}<tr class="${isCharted ? "fin-row-charted" : ""}"><td title="${esc(r.formula || "")}"><span class="fin-label-wrap"><button type="button" class="fin-chart-btn${isCharted ? " active" : ""}" data-chart-row="${esc(rKey)}" title="Plot on chart">▤</button><span class="fin-label">${esc(r.label)}</span></span></td>${cells}</tr>`;
+    })
+    .join("");
+
+  return `
+    ${valCardHtml}
+    ${chartHtml}
+    <div class="table-card">
+      <div class="table-scroll">
+        <table class="fin-table fin-as-reported" id="company-xbrl-table">
+          <thead><tr><th>Metric</th>${headerCells}</tr></thead>
+          <tbody>${bodyRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+export function renderAsReportedTableHtml(
+  data,
+  { metricMode = "values", order = "desc", inlineYoy = false, chartKeys = [] } = {}
+) {
+  const rawPeriods = Array.isArray(data?.periods) ? data.periods : [];
+  const periods = order === "asc" ? [...rawPeriods].reverse() : [...rawPeriods];
   const periodMeta = data?.period_meta || {};
   const rows = Array.isArray(data?.rows) ? data.rows : [];
   const checks = Array.isArray(data?.checks) ? data.checks : [];
@@ -910,6 +1238,9 @@ export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) 
   if (!periods.length || !rows.length) {
     return `<div class="empty-state">No as-reported ${esc(data?.periodicity || "annual")} data for this statement yet.</div>`;
   }
+
+  const chartSet = new Set(Array.isArray(chartKeys) ? chartKeys : []);
+  const chartHtml = renderFinancialsChartSvg(rows, periods, chartKeys, { scaleLabel });
 
   const warnByPeriod = {};
   for (const chk of checks) {
@@ -938,11 +1269,15 @@ export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) 
   const bodyRows = rows
     .map((r) => {
       const depth = Math.max(0, Math.min(Number(r.depth || 0), 5));
-      const padLeft = 12 + depth * 16;
+      const padLeft = 10 + depth * 14;
       if (r.is_abstract) {
         return `<tr class="fin-row-abstract"><td colspan="${periods.length + 1}" style="padding-left:${padLeft}px">${esc(r.label)}</td></tr>`;
       }
-      const rowCls = r.is_total ? "fin-row-total" : "";
+      const rKey = String(r.key || r.concept || r.label || "");
+      const isCharted = chartSet.has(rKey);
+      const rowCls = [r.is_total ? "fin-row-total" : "", isCharted ? "fin-row-charted" : ""]
+        .filter(Boolean)
+        .join(" ");
       const cellsHtml = periods
         .map((p) => {
           const cell = r.values?.[p];
@@ -966,23 +1301,32 @@ export function renderAsReportedTableHtml(data, { metricMode = "values" } = {}) 
             });
             if (cell.derived) txt += " ~";
           }
+          const inlineYoyHtml =
+            inlineYoy && metricMode === "values" && cell.yoy_pct != null
+              ? (() => {
+                  const yv = Number(cell.yoy_pct);
+                  const cls = yv > 0 ? " pos" : yv < 0 ? " neg" : "";
+                  return `<span class="fin-inline-yoy${cls}">${yv > 0 ? "+" : ""}${yv.toFixed(1)}%</span>`;
+                })()
+              : "";
           const tieMark =
             cell.tie_out === "warn"
               ? ` <span class="fin-tieout-warn" title="Calculation subtotal mismatch">⚠</span>`
               : "";
-          const title = `${r.concept || ""} · ${cell.duration || ""} · ${cell.end || ""}`;
+          const title = `${r.concept || ""} · ${cell.duration || ""} · ${cell.end || ""}${cell.document_id ? " · Click to open source filing" : ""}`;
           const locAttr = cell.locator ? ` data-jump-locator="${esc(cell.locator)}"` : "";
           return cell.document_id
-            ? `<td class="${numCls}"><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${locAttr}>${esc(txt)} ↗</button>${tieMark}</td>`
-            : `<td class="${numCls}" title="${esc(title)}">${esc(txt)}${tieMark}</td>`;
+            ? `<td class="${numCls}"><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${locAttr}>${esc(txt)}</button>${tieMark}${inlineYoyHtml}</td>`
+            : `<td class="${numCls}" title="${esc(title)}">${esc(txt)}${tieMark}${inlineYoyHtml}</td>`;
         })
         .join("");
 
-      return `<tr class="${rowCls}"><td style="padding-left:${padLeft}px"><span class="fin-label">${esc(r.label)}</span></td>${cellsHtml}</tr>`;
+      return `<tr class="${rowCls}"><td style="padding-left:${padLeft}px" title="${esc(r.concept || "")}"><span class="fin-label-wrap"><button type="button" class="fin-chart-btn${isCharted ? " active" : ""}" data-chart-row="${esc(rKey)}" title="Plot on chart">▤</button><span class="fin-label">${esc(r.label)}</span></span></td>${cellsHtml}</tr>`;
     })
     .join("");
 
   return `
+    ${chartHtml}
     <div class="table-card">
       <div class="table-scroll">
         <table class="fin-table fin-as-reported" id="company-xbrl-table">
@@ -1007,18 +1351,30 @@ function renderCompanyFinancialsPane() {
   const availStmts = Array.isArray(ar?.available_statements) ? ar.available_statements : [];
   const hasAsReported = Boolean(ar?.has_as_reported || availStmts.length);
 
-  const subtabsHtml = hasAsReported
-    ? `
-      <div class="fin-subtabs" role="tablist" aria-label="Financial statement">
-        <button type="button" class="pill ${subtab === "pnl" ? "active" : ""}" data-fin-subtab="pnl">Income Statement</button>
-        <button type="button" class="pill ${subtab === "bs" ? "active" : ""}" data-fin-subtab="bs">Balance Sheet</button>
-        <button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>
-        <button type="button" class="pill ${subtab === "standardized" ? "active" : ""}" data-fin-subtab="standardized">Standardized</button>
-      </div>
-    `
-    : "";
+  const order = state.companyFinOrder === "asc" ? "asc" : "desc";
+  const inlineYoy = Boolean(state.companyFinInlineYoy);
+  const chartKeys = Array.isArray(state.companyFinChartKeys) ? state.companyFinChartKeys : [];
+  const orderToggleHtml = `
+    <button type="button" class="btn btn-xs" data-fin-order="${order === "asc" ? "desc" : "asc"}" title="Toggle chronological column order">${order === "asc" ? "Oldest → Newest" : "Newest → Oldest"}</button>
+  `;
 
-  if (subtab !== "standardized") {
+  const subtabsHtml = `
+    <div class="fin-subtabs" role="tablist" aria-label="Financial statement">
+      ${
+        hasAsReported
+          ? `
+            <button type="button" class="pill ${subtab === "pnl" ? "active" : ""}" data-fin-subtab="pnl">Income Statement</button>
+            <button type="button" class="pill ${subtab === "bs" ? "active" : ""}" data-fin-subtab="bs">Balance Sheet</button>
+            <button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>
+          `
+          : ""
+      }
+      <button type="button" class="pill ${subtab === "ratios" ? "active" : ""}" data-fin-subtab="ratios">Ratios &amp; Valuation</button>
+      <button type="button" class="pill ${subtab === "standardized" ? "active" : ""}" data-fin-subtab="standardized">Standardized</button>
+    </div>
+  `;
+
+  if (subtab !== "standardized" && subtab !== "ratios") {
     if (state.companyAsReportedLoading) {
       return `${subtabsHtml}<div class="empty-state">Loading financial statements…</div>`;
     }
@@ -1045,10 +1401,11 @@ function renderCompanyFinancialsPane() {
           ${subtab === "pnl" ? `<button type="button" class="btn btn-xs${metricMode === "pct_rev" ? " btn-primary" : ""}" data-metric-mode="pct_rev">% Rev</button>` : ""}
           <button type="button" class="btn btn-xs${metricMode === "yoy" ? " btn-primary" : ""}" data-metric-mode="yoy">YoY %</button>
         </div>
+        ${metricMode === "values" ? `<button type="button" class="btn btn-xs${inlineYoy ? " btn-primary" : ""}" data-inline-yoy="1" title="Show YoY % inline below values">+ YoY</button>` : ""}
       `;
       const subtitleParts = [ar.title || "As-Reported Statement"];
       if (ar.scale_label) subtitleParts.push(ar.scale_label);
-      subtitleParts.push("Click any figure to open its source filing");
+      subtitleParts.push("Click any figure for source filing · ▤ to chart");
       return `
         ${subtabsHtml}
         <div class="xbrl-inline-bar">
@@ -1060,12 +1417,13 @@ function renderCompanyFinancialsPane() {
             </div>
             ${cfToggleHtml}
             ${metricToggleHtml}
+            ${orderToggleHtml}
             <a class="btn btn-xs" href="${esc(xlsxUrl)}" download>Download .xlsx</a>
             <button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
             <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
           </div>
         </div>
-        ${renderAsReportedTableHtml(ar, { metricMode })}
+        ${renderAsReportedTableHtml(ar, { metricMode, order, inlineYoy, chartKeys })}
       `;
     }
   }
@@ -1086,10 +1444,30 @@ function renderCompanyFinancialsPane() {
       <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-facts-periodicity="quarterly">Quarterly</button>
     </div>
   `;
+  if (subtab === "ratios") {
+    const valuation = state.companyMarket?.valuation || null;
+    const xlsxUrl = `/api/companies/${encodeURIComponent(state.selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
+    return `
+      ${subtabsHtml}
+      ${arErrorBanner}
+      <div class="xbrl-inline-bar">
+        <div class="doc-sub">${f?.template === "bank" ? "Bank" : "Corporate"} ratios &amp; analytics${f?.ltm_meta?.as_of_period ? ` · LTM as of ${esc(f.ltm_meta.as_of_period)}` : ""}</div>
+        <div class="toolbar-actions">
+          ${toggleHtml}
+          ${orderToggleHtml}
+          <a class="btn btn-xs" href="${esc(xlsxUrl)}" download>Download .xlsx</a>
+          <button type="button" class="btn btn-xs" id="company-xbrl-copy-csv">Copy CSV</button>
+          <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
+        </div>
+      </div>
+      ${renderRatiosValuationPaneHtml(f, valuation, { order, chartKeys })}
+    `;
+  }
   if (!f || !f.has_facts) {
     return `${subtabsHtml}${arErrorBanner}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
-  const periods = f.periods || [];
+  const rawPeriods = f.periods || [];
+  const periods = order === "asc" ? [...rawPeriods].reverse() : [...rawPeriods];
   const periodMeta = f.period_meta || {};
   const rows = f.rows || [];
   const checks = f.checks || [];
@@ -1105,13 +1483,16 @@ function renderCompanyFinancialsPane() {
   const warnBanner = warnChecks.length
     ? `<div class="doc-sub" style="color:var(--warn, #d97706);margin-bottom:8px;">Check warning: ${esc(warnChecks.map((c) => c.message).join(" · "))}</div>`
     : "";
+  const chartHtml = renderFinancialsChartSvg(rows, periods, chartKeys);
+  const chartSet = new Set(chartKeys);
   return `
     ${subtabsHtml}
     ${arErrorBanner}
     <div class="xbrl-inline-bar">
-      <div class="doc-sub">${periodLabel} ${tmpl} financials · Click any figure to open its source filing</div>
+      <div class="doc-sub">${periodLabel} ${tmpl} financials · Click any figure for source filing · ▤ to chart</div>
       <div class="toolbar-actions">
         ${toggleHtml}
+        ${orderToggleHtml}
         ${
           rows.length
             ? `<a class="btn btn-xs" href="${esc(xlsxUrl)}" download>Download .xlsx</a>
@@ -1122,6 +1503,7 @@ function renderCompanyFinancialsPane() {
       </div>
     </div>
     ${warnBanner}
+    ${chartHtml}
     ${
       rows.length
         ? `
@@ -1138,12 +1520,14 @@ function renderCompanyFinancialsPane() {
           </thead>
           <tbody>
             ${rows
-              .map(
-                (r) => `
-              <tr>
-                <td><strong>${esc(r.label)}</strong><div class="xbrl-sub">${esc(
-                  STATEMENT_SECTION_LABELS[r.section] || r.statement || ""
-                )}${r.concept ? ` · ${esc(r.concept)}` : ""}</div></td>
+              .map((r) => {
+                const rKey = String(r.key || r.label || "");
+                const isCharted = chartSet.has(rKey);
+                const secLabel = STATEMENT_SECTION_LABELS[r.section] || r.statement || "";
+                const labelTitle = [secLabel, r.concept].filter(Boolean).join(" · ");
+                return `
+              <tr class="${isCharted ? "fin-row-charted" : ""}">
+                <td title="${esc(labelTitle)}"><span class="fin-label-wrap"><button type="button" class="fin-chart-btn${isCharted ? " active" : ""}" data-chart-row="${esc(rKey)}" title="Plot on chart">▤</button><span><strong>${esc(r.label)}</strong><span class="xbrl-sub"> · ${esc(secLabel)}</span></span></span></td>
                 ${periods
                   .map((p) => {
                     const cell = r.values[p];
@@ -1155,19 +1539,19 @@ function renderCompanyFinancialsPane() {
                         : cell.basis === "derived"
                           ? " ~"
                           : "";
-                    const title = `${cell.source_method || "xbrl"} · ${cell.basis || "reported"} · ${cell.verification_status || "verified"}`;
+                    const title = `${r.concept || ""} · ${cell.source_method || "xbrl"} · ${cell.basis || "reported"} · ${cell.verification_status || "verified"}`;
                     const jumpLoc =
                       cell.locator && !String(cell.locator).startsWith("esef:")
                         ? String(cell.locator)
                         : "";
                     return cell.document_id
-                      ? `<td><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}>${esc(txt + badge)} ↗</button></td>`
+                      ? `<td><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}>${esc(txt + badge)}</button></td>`
                       : `<td title="${esc(title)}">${esc(txt + badge)}</td>`;
                   })
                   .join("")}
               </tr>
-            `
-              )
+            `;
+              })
               .join("")}
           </tbody>
         </table>
@@ -1402,6 +1786,7 @@ function renderMarketHeaderStrip(marketData) {
           ${pill("YTD", s.change_ytd_pct)}
           ${pill("1Y", s.change_1y_pct)}
           ${mcap ? `<span class="mkt-chip"><em>Mkt Cap</em> <strong>${esc(mcap)}</strong></span>` : ""}
+          ${renderValuationChipsHtml(marketData?.valuation)}
           ${yieldChip}
           ${buybackChip}
         </div>
@@ -1842,6 +2227,7 @@ function renderCompaniesView() {
       const next = btn.dataset.finSubtab || "pnl";
       if (next === state.companyFinSubtab) return;
       state.companyFinSubtab = next;
+      state.companyFinChartKeys = [];
       if (next !== "pnl" && state.companyAsReportedMetricMode === "pct_rev") {
         state.companyAsReportedMetricMode = "values";
       }
@@ -1849,6 +2235,45 @@ function renderCompaniesView() {
         loadCompanyFinancialsForTab(state.selectedCompany);
       }
     });
+  });
+  main.querySelectorAll("[data-fin-order]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.companyFinOrder = btn.dataset.finOrder === "asc" ? "asc" : "desc";
+      renderCompaniesView();
+    });
+  });
+  main.querySelectorAll("[data-inline-yoy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.companyFinInlineYoy = !state.companyFinInlineYoy;
+      renderCompaniesView();
+    });
+  });
+  main.querySelectorAll("[data-chart-row]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.chartRow || "";
+      if (!key) return;
+      const cur = Array.isArray(state.companyFinChartKeys) ? [...state.companyFinChartKeys] : [];
+      const idx = cur.indexOf(key);
+      if (idx >= 0) cur.splice(idx, 1);
+      else if (cur.length < 4) cur.push(key);
+      else {
+        cur.shift();
+        cur.push(key);
+      }
+      state.companyFinChartKeys = cur;
+      renderCompaniesView();
+    });
+  });
+  main.querySelectorAll("[data-chart-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.chartRemove || "";
+      state.companyFinChartKeys = (state.companyFinChartKeys || []).filter((k) => k !== key);
+      renderCompaniesView();
+    });
+  });
+  document.getElementById("fin-chart-clear")?.addEventListener("click", () => {
+    state.companyFinChartKeys = [];
+    renderCompaniesView();
   });
   main.querySelectorAll("[data-ar-periodicity]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2343,7 +2768,7 @@ async function loadCompanyNews(sourceKey) {
 
 async function loadCompanyFinancialsForTab(sourceKey) {
   const subtab = state.companyFinSubtab || "pnl";
-  if (subtab === "standardized") {
+  if (subtab === "standardized" || subtab === "ratios") {
     await loadCompanyFactsForTab(sourceKey);
     return;
   }

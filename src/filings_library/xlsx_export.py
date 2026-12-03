@@ -111,7 +111,48 @@ def build_financials_xlsx(
         col_letter = openpyxl.utils.get_column_letter(idx)
         ws_stmt.column_dimensions[col_letter].width = 18
 
-    # Tab 2: Checks
+    # Tab 2: Ratios & Valuation (when available)
+    ratios: Sequence[Mapping[str, Any]] = statements_payload.get("ratios") or []
+    ratios_periods: list[str] = [
+        str(p) for p in (statements_payload.get("ratios_periods") or periods)
+    ]
+    if ratios:
+        ws_rat = wb.create_sheet("Ratios & Valuation")
+        ws_rat.append([f"{company_name} ({ticker}) — Ratios & Analytics ({template.title()})"])
+        ws_rat["A1"].font = Font(size=13, bold=True)
+        rat_headers = ["Metric", "Section", "Formula", *ratios_periods]
+        ws_rat.append(rat_headers)
+        for col_idx in range(1, len(rat_headers) + 1):
+            cell = ws_rat.cell(row=2, column=col_idx)
+            cell.fill = _HEADER_FILL
+            cell.font = _HEADER_FONT
+        for r in ratios:
+            vals_r: Mapping[str, Mapping[str, Any]] = r.get("values") or {}
+            fmt = str(r.get("format") or "")
+            out_r: list[Any] = [
+                str(r.get("label") or r.get("key") or ""),
+                str(r.get("section") or ""),
+                str(r.get("formula") or ""),
+            ]
+            for p in ratios_periods:
+                c_data = vals_r.get(p)
+                out_r.append(c_data.get("val") if c_data is not None else None)
+            ws_rat.append(out_r)
+            r_idx = ws_rat.max_row
+            for c_i in range(4, len(rat_headers) + 1):
+                c = ws_rat.cell(row=r_idx, column=c_i)
+                if isinstance(c.value, (int, float)):
+                    if fmt == "pct":
+                        c.number_format = '0.0"%"'
+                    elif fmt == "multiple":
+                        c.number_format = '0.00"x"'
+                    else:
+                        c.number_format = "#,##0.00" if abs(c.value) < 1000 else "#,##0"
+        ws_rat.column_dimensions["A"].width = 34
+        ws_rat.column_dimensions["B"].width = 18
+        ws_rat.column_dimensions["C"].width = 34
+
+    # Tab 3: Checks
     ws_chk = wb.create_sheet("Checks")
     chk_headers = ["Check", "Period", "Status", "Expected", "Actual", "Diff %", "Message"]
     ws_chk.append(chk_headers)

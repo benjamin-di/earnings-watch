@@ -439,11 +439,31 @@ def derive_missing_observations(
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q4", "3M")] = d_obs
 
-    # 2. Cross-line derivations (Gross Profit, Free Cash Flow, Bank Pre-Provision Profit)
+    # 2. Cross-line derivations (Gross Profit, Free Cash Flow, Split D&A, Bank Pre-Provision Profit)
     period_slots: set[tuple[int, str, str]] = {
-        (fy, fp, dur) for (_stmt, _mkey, fy, fp, dur) in by_slot if dur in ("3M", "6M", "12M")
+        (fy, fp, dur) for (_stmt, _mkey, fy, fp, dur) in by_slot if dur in ("3M", "6M", "9M", "12M")
     }
     for fy, fp, dur in sorted(period_slots):
+        # Split D&A: Depreciation + Amortization of Intangibles (or Depreciation alone when Amort absent)
+        if ("cf", "depreciation_amortization", fy, fp, dur) not in by_slot:
+            dep = by_slot.get(("cf", "depreciation", fy, fp, dur))
+            amort = by_slot.get(("cf", "amortization_intangibles", fy, fp, dur))
+            if dep is not None and (amort is None or dep.get("currency") == amort.get("currency")):
+                da_val = abs(float(dep["value"])) + (
+                    abs(float(amort["value"])) if amort is not None else 0.0
+                )
+                d_da = _make_derived(
+                    dep,
+                    metric_key="depreciation_amortization",
+                    label="Depreciation & Amortization",
+                    statement="cf",
+                    value=da_val,
+                )
+                derived.append(d_da)
+                by_slot[("cf", "depreciation_amortization", fy, fp, dur)] = d_da
+
+        if dur not in ("3M", "6M", "12M"):
+            continue
         # Gross Profit = Revenue - abs(Cost of Revenue)
         if ("pnl", "gross_profit", fy, fp, dur) not in by_slot:
             rev = by_slot.get(("pnl", "revenue", fy, fp, dur))
@@ -756,6 +776,13 @@ def build_financial_statements(
     derived_rows = _build_derived_rows(
         reported_rows_for_ratios, selected_periods, periodicity=derived_periodicity
     )
+    analytics = build_ratios_and_valuation_inputs(
+        winners,
+        collapsed,
+        selected_periods=selected_periods,
+        period_meta=period_meta,
+        template=resolved_template,
+    )
     return {
         "template": resolved_template,
         "periods": selected_periods,
@@ -764,6 +791,792 @@ def build_financial_statements(
         "rows": flat_rows,
         "derived_rows": derived_rows,
         "checks": checks,
+        "ratios_periods": analytics["ratios_periods"],
+        "ratios": analytics["ratios"],
+        "ltm_meta": analytics["ltm_meta"],
+        "valuation_inputs": analytics["valuation_inputs"],
+    }
+
+
+def _select_best_by_slot(
+    winners: Mapping[tuple[str, str, int, str, str, str], dict[str, Any]],
+) -> dict[tuple[str, str, int, str, str], dict[str, Any]]:
+    """Collapse reported vs derived per `(stmt, metric_key, fy, fp, dur)`, preferring reported."""
+    out: dict[tuple[str, str, int, str, str], dict[str, Any]] = {}
+    for (stmt, mkey, fy, fp, dur, basis), obs in winners.items():
+        slot = (stmt, mkey, fy, fp, dur)
+        prev = out.get(slot)
+        pref = 1 if basis != "derived" else 0
+        prev_pref = 1 if (prev is not None and prev.get("basis") != "derived") else 0
+        if (
+            prev is None
+            or pref > prev_pref
+            or (pref == prev_pref and _observation_rank(obs) > _observation_rank(prev))
+        ):
+            out[slot] = obs
+    return out
+
+
+def compute_ltm_snapshot(
+    winners: Mapping[tuple[str, str, int, str, str, str], dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str] | None]:
+    """Compute LTM (`FY(Y) + YTD(Y+1) - YTD(Y)`) flow values and latest instant BS snapshot.
+
+    Returns `(metrics_by_key, ltm_meta)` or `({}, None)` when no post-FY interim exists.
+    """
+    by_slot = _select_best_by_slot(winners)
+
+    # Latest FY year with 12M revenue or operating_income or net_income
+    fy_years = sorted(
+        {
+            fy
+            for (stmt, mkey, fy, fp, dur) in by_slot
+            if stmt == "pnl"
+            and mkey in ("revenue", "operating_income", "net_income")
+            and fp == "FY"
+            and dur == "12M"
+        }
+    )
+    if not fy_years:
+        return {}, None
+    base_fy = fy_years[-1]
+    next_fy = base_fy + 1
+
+    # Find the newest YTD interim in next_fy that also has a matching prior-year YTD in base_fy
+    interim_candidates = (("Q3", "9M"), ("Q2", "6M"), ("H1", "6M"), ("Q1", "3M"))
+    chosen_fp: str | None = None
+    chosen_dur: str | None = None
+    chosen_end = ""
+    for fp, dur in interim_candidates:
+        cur_rev = by_slot.get(("pnl", "revenue", next_fy, fp, dur))
+        prev_rev = by_slot.get(("pnl", "revenue", base_fy, fp, dur))
+        if cur_rev is not None and prev_rev is not None:
+            chosen_fp = fp
+            chosen_dur = dur
+            chosen_end = sanitize_filed_date(str(cur_rev.get("period_end") or ""))
+            break
+
+    if chosen_fp is None or chosen_dur is None:
+        return {}, None
+
+    ltm_metrics: dict[str, dict[str, Any]] = {}
+    flow_metric_keys = {
+        (stmt, mkey) for (stmt, mkey, _fy, _fp, _dur) in by_slot if stmt in ("pnl", "cf")
+    }
+    for stmt, mkey in flow_metric_keys:
+        spec = CORPORATE_SPEC_BY_KEY.get(mkey) or BANK_SPEC_BY_KEY.get(mkey)
+        if spec and (spec.is_per_share or spec.is_ratio):
+            continue
+        fy_obs = by_slot.get((stmt, mkey, base_fy, "FY", "12M"))
+        cur_obs = by_slot.get((stmt, mkey, next_fy, chosen_fp, chosen_dur))
+        prev_obs = by_slot.get((stmt, mkey, base_fy, chosen_fp, chosen_dur))
+        if fy_obs is None or cur_obs is None or prev_obs is None:
+            continue
+        ccy = str(cur_obs.get("currency") or "")
+        if ccy != str(fy_obs.get("currency") or "") or ccy != str(prev_obs.get("currency") or ""):
+            continue
+        val = float(fy_obs["value"]) + float(cur_obs["value"]) - float(prev_obs["value"])
+        ltm_metrics[mkey] = {
+            "val": round(val, 6),
+            "unit": ccy,
+            "end": chosen_end or sanitize_filed_date(str(cur_obs.get("period_end") or "")),
+            "basis": "derived",
+            "formula": f"FY{base_fy} + {next_fy}-{chosen_fp} ({chosen_dur}) - {base_fy}-{chosen_fp} ({chosen_dur})",
+        }
+
+    # For Balance Sheet instant metrics, use the latest instant snapshot matching next_fy/chosen_fp (or newest overall)
+    bs_keys = {mkey for (stmt, mkey, _fy, _fp, _dur) in by_slot if stmt == "bs"}
+    for mkey in bs_keys:
+        cand = by_slot.get(("bs", mkey, next_fy, chosen_fp, "instant"))
+        if cand is None:
+            # Fallback to newest instant for this metric
+            instants = [
+                obs
+                for (stmt, mk, _fy, _fp, dur), obs in by_slot.items()
+                if stmt == "bs" and mk == mkey and dur == "instant"
+            ]
+            if instants:
+                cand = max(
+                    instants,
+                    key=lambda o: (
+                        int(o.get("fiscal_year") or 0),
+                        _PERIOD_SORT_ORDINAL.get(str(o.get("fiscal_period") or "").upper(), 0),
+                    ),
+                )
+        if cand is not None:
+            ltm_metrics[mkey] = {
+                "val": float(cand["value"]),
+                "unit": str(cand.get("currency") or ""),
+                "end": sanitize_filed_date(str(cand.get("period_end") or "")),
+                "basis": str(cand.get("basis") or "reported"),
+                "formula": format_period_key(int(cand["fiscal_year"]), str(cand["fiscal_period"])),
+            }
+
+    if not ltm_metrics:
+        return {}, None
+
+    ltm_meta = {
+        "label": "LTM",
+        "as_of_period": format_period_key(next_fy, chosen_fp),
+        "period_end": chosen_end,
+        "base_fy": f"FY{base_fy}",
+        "ytd_duration": chosen_dur,
+    }
+    return ltm_metrics, ltm_meta
+
+
+def build_ratios_and_valuation_inputs(
+    winners: Mapping[tuple[str, str, int, str, str, str], dict[str, Any]],
+    collapsed: Mapping[tuple[str, str, int, str], dict[str, Any]],
+    *,
+    selected_periods: Sequence[str],
+    period_meta: Mapping[str, Mapping[str, str]],
+    template: TemplateKind,
+) -> dict[str, Any]:
+    """Build multi-period analytical ratios, LTM column, and corporate EV/Net Debt/EBITDA inputs.
+
+    Strictly suppresses EBITDA, Total Debt, Net Debt, and EV inputs when `template == "bank"`.
+    """
+    ltm_metrics, ltm_meta = compute_ltm_snapshot(winners)
+
+    # Index collapsed metrics by (metric_key, period_key)
+    by_mp: dict[tuple[str, str], dict[str, Any]] = {}
+    all_periods_set = set(selected_periods)
+    for (_stmt, mkey, fy, fp), obs in collapsed.items():
+        pkey = format_period_key(fy, fp)
+        if pkey not in all_periods_set:
+            continue
+        by_mp[(mkey, pkey)] = {
+            "val": float(obs["value"]),
+            "unit": str(obs.get("currency") or ""),
+            "end": sanitize_filed_date(str(obs.get("period_end") or "")),
+            "basis": str(obs.get("basis") or "reported"),
+        }
+
+    if ltm_metrics:
+        for mkey, cell in ltm_metrics.items():
+            by_mp[(mkey, "LTM")] = cell
+
+    # Order periods for ratios: place LTM at the newest end matching selected_periods direction
+    ratios_periods = list(selected_periods)
+    if ltm_metrics and ratios_periods:
+        if len(ratios_periods) >= 2 and _period_sort_key(ratios_periods[0]) > _period_sort_key(
+            ratios_periods[-1]
+        ):
+            ratios_periods = ["LTM", *ratios_periods]
+        else:
+            ratios_periods = [*ratios_periods, "LTM"]
+
+    def _cell(mkey: str, p: str) -> dict[str, Any] | None:
+        return by_mp.get((mkey, p))
+
+    def _val(mkey: str, p: str) -> float | None:
+        c = _cell(mkey, p)
+        if c is None:
+            return None
+        v = c.get("val")
+        return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else None
+
+    def _unit(mkey: str, p: str) -> str:
+        c = _cell(mkey, p)
+        return str(c.get("unit") or "") if c else ""
+
+    def _end(p: str) -> str:
+        if p == "LTM" and ltm_meta:
+            return ltm_meta.get("period_end", "")
+        return str((period_meta.get(p) or {}).get("period_end") or "")
+
+    def _is_annual_or_ltm(p: str) -> bool:
+        if p == "LTM":
+            return True
+        return p.startswith("FY")
+
+    ratio_rows: list[dict[str, Any]] = []
+
+    def _add_ratio_row(
+        key: str,
+        label: str,
+        section: str,
+        fmt: Literal["currency", "pct", "multiple"],
+        formula: str,
+        values: dict[str, dict[str, Any]],
+    ) -> None:
+        if not values:
+            return
+        unit = "%" if fmt == "pct" else ("x" if fmt == "multiple" else "")
+        if fmt == "currency":
+            for v in values.values():
+                if v.get("unit"):
+                    unit = str(v["unit"])
+                    break
+        ratio_rows.append(
+            {
+                "key": key,
+                "label": label,
+                "section": section,
+                "format": fmt,
+                "unit": unit,
+                "formula": formula,
+                "values": {p: values[p] for p in ratios_periods if p in values},
+            }
+        )
+
+    if template == "bank":
+        # Bank-only ratios (strictly no EBITDA, Total Debt, Net Debt, or EV)
+        roe_vals: dict[str, dict[str, Any]] = {}
+        for p in ratios_periods:
+            if not _is_annual_or_ltm(p):
+                continue
+            ni = _val("net_income", p)
+            eq = _val("stockholders_equity", p)
+            if ni is not None and eq is not None and eq > 0:
+                roe_vals[p] = {"val": round(ni / eq * 100, 2), "unit": "%", "end": _end(p)}
+        _add_ratio_row(
+            "roe_pct",
+            "Return on Equity (ROE)",
+            "Returns",
+            "pct",
+            "Net Profit / Total Equity",
+            roe_vals,
+        )
+        return {
+            "ratios_periods": ratios_periods,
+            "ratios": ratio_rows,
+            "ltm_meta": ltm_meta,
+            "valuation_inputs": None,
+        }
+
+    # --- CORPORATE ANALYTICS (EBITDA, Margins, Cash Flow, Capital Structure, Net Debt, Returns) ---
+    ebitda_vals: dict[str, dict[str, Any]] = {}
+    gross_margin_vals: dict[str, dict[str, Any]] = {}
+    op_margin_vals: dict[str, dict[str, Any]] = {}
+    ebitda_margin_vals: dict[str, dict[str, Any]] = {}
+    net_margin_vals: dict[str, dict[str, Any]] = {}
+    fcf_margin_vals: dict[str, dict[str, Any]] = {}
+    fcf_conv_vals: dict[str, dict[str, Any]] = {}
+    capex_pct_vals: dict[str, dict[str, Any]] = {}
+    sbc_pct_vals: dict[str, dict[str, Any]] = {}
+    total_debt_vals: dict[str, dict[str, Any]] = {}
+    cash_sti_vals: dict[str, dict[str, Any]] = {}
+    net_debt_vals: dict[str, dict[str, Any]] = {}
+    nd_ebitda_vals: dict[str, dict[str, Any]] = {}
+    leases_vals: dict[str, dict[str, Any]] = {}
+    roe_vals_c: dict[str, dict[str, Any]] = {}
+    roic_vals: dict[str, dict[str, Any]] = {}
+    shares_yoy_vals: dict[str, dict[str, Any]] = {}
+
+    for p in ratios_periods:
+        rev = _val("revenue", p)
+        gp = _val("gross_profit", p)
+        opinc = _val("operating_income", p)
+        da = _val("depreciation_amortization", p)
+        ni = _val("net_income", p)
+        fcf = _val("free_cash_flow", p)
+        capex = _val("capex", p)
+        sbc = _val("stock_based_comp", p)
+        pretax = _val("pretax_income", p)
+        tax = _val("income_tax", p)
+        eq = _val("stockholders_equity", p)
+        cash = _val("cash", p)
+        sti = _val("short_term_investments", p)
+        std = _val("short_term_debt", p)
+        ltd = _val("long_term_debt", p)
+        lease_c = _val("operating_lease_liabilities_current", p)
+        lease_nc = _val("operating_lease_liabilities_noncurrent", p)
+        ccy = _unit("revenue", p) or _unit("cash", p) or _unit("total_assets", p)
+        end = _end(p)
+
+        ebitda: float | None = None
+        if opinc is not None and da is not None:
+            ebitda = opinc + abs(da)
+            ebitda_vals[p] = {
+                "val": round(ebitda, 2),
+                "unit": _unit("operating_income", p) or ccy,
+                "end": end,
+                "formula": f"OpInc ({opinc:,.0f}) + D&A ({abs(da):,.0f})",
+            }
+
+        if rev is not None and rev > 0:
+            if gp is not None:
+                gross_margin_vals[p] = {"val": round(gp / rev * 100, 2), "unit": "%", "end": end}
+            if opinc is not None:
+                op_margin_vals[p] = {"val": round(opinc / rev * 100, 2), "unit": "%", "end": end}
+            if ebitda is not None:
+                ebitda_margin_vals[p] = {
+                    "val": round(ebitda / rev * 100, 2),
+                    "unit": "%",
+                    "end": end,
+                }
+            if ni is not None:
+                net_margin_vals[p] = {"val": round(ni / rev * 100, 2), "unit": "%", "end": end}
+            if fcf is not None:
+                fcf_margin_vals[p] = {"val": round(fcf / rev * 100, 2), "unit": "%", "end": end}
+            if capex is not None:
+                capex_pct_vals[p] = {
+                    "val": round(abs(capex) / rev * 100, 2),
+                    "unit": "%",
+                    "end": end,
+                }
+            if sbc is not None:
+                sbc_pct_vals[p] = {"val": round(abs(sbc) / rev * 100, 2), "unit": "%", "end": end}
+
+        if fcf is not None and ni is not None and ni > 0:
+            fcf_conv_vals[p] = {"val": round(fcf / ni * 100, 1), "unit": "%", "end": end}
+
+        total_debt: float | None = None
+        if std is not None or ltd is not None:
+            total_debt = max(0.0, std or 0.0) + max(0.0, ltd or 0.0)
+            total_debt_vals[p] = {
+                "val": round(total_debt, 2),
+                "unit": _unit("long_term_debt", p) or _unit("short_term_debt", p) or ccy,
+                "end": end,
+            }
+
+        cash_sti: float | None = None
+        if cash is not None or sti is not None:
+            cash_sti = max(0.0, cash or 0.0) + max(0.0, sti or 0.0)
+            cash_sti_vals[p] = {
+                "val": round(cash_sti, 2),
+                "unit": _unit("cash", p) or _unit("short_term_investments", p) or ccy,
+                "end": end,
+            }
+
+        net_debt: float | None = None
+        if total_debt is not None and cash_sti is not None:
+            net_debt = total_debt - cash_sti
+            net_debt_vals[p] = {
+                "val": round(net_debt, 2),
+                "unit": _unit("cash", p) or ccy,
+                "end": end,
+            }
+        elif cash_sti is not None and _val("total_liabilities", p) is not None:
+            # Zero-debt corporate with reported balance sheet
+            net_debt = -cash_sti
+            net_debt_vals[p] = {
+                "val": round(net_debt, 2),
+                "unit": _unit("cash", p) or ccy,
+                "end": end,
+            }
+
+        if lease_c is not None or lease_nc is not None:
+            leases_vals[p] = {
+                "val": round(max(0.0, lease_c or 0.0) + max(0.0, lease_nc or 0.0), 2),
+                "unit": _unit("operating_lease_liabilities_noncurrent", p)
+                or _unit("operating_lease_liabilities_current", p)
+                or ccy,
+                "end": end,
+            }
+
+        if _is_annual_or_ltm(p):
+            if net_debt is not None and ebitda is not None and ebitda > 0:
+                nd_ebitda_vals[p] = {
+                    "val": round(net_debt / ebitda, 2),
+                    "unit": "x",
+                    "end": end,
+                }
+            if ni is not None and eq is not None and eq > 0:
+                roe_vals_c[p] = {"val": round(ni / eq * 100, 2), "unit": "%", "end": end}
+            if opinc is not None and eq is not None:
+                eff_tax = 0.21
+                if pretax is not None and pretax > 0 and tax is not None:
+                    eff_tax = max(0.0, min(0.35, tax / pretax))
+                nopat = opinc * (1.0 - eff_tax)
+                inv_cap = eq + (total_debt or 0.0) - (cash or 0.0)
+                if inv_cap > 0:
+                    roic_vals[p] = {"val": round(nopat / inv_cap * 100, 2), "unit": "%", "end": end}
+
+    # Diluted share count YoY % (annual periods)
+    annual_chron = sorted(
+        [p for p in ratios_periods if p.startswith("FY") and _val("diluted_shares", p)],
+        key=_period_sort_key,
+    )
+    for idx in range(1, len(annual_chron)):
+        prev_p, cur_p = annual_chron[idx - 1], annual_chron[idx]
+        prev_s, cur_s = _val("diluted_shares", prev_p), _val("diluted_shares", cur_p)
+        if prev_s and cur_s and prev_s > 0:
+            shares_yoy_vals[cur_p] = {
+                "val": round((cur_s - prev_s) / prev_s * 100, 2),
+                "unit": "%",
+                "end": _end(cur_p),
+            }
+
+    _add_ratio_row(
+        "ebitda", "EBITDA", "Profitability", "currency", "Operating Income + D&A", ebitda_vals
+    )
+    _add_ratio_row(
+        "gross_margin_pct",
+        "Gross Margin",
+        "Profitability",
+        "pct",
+        "Gross Profit / Revenue",
+        gross_margin_vals,
+    )
+    _add_ratio_row(
+        "operating_margin_pct",
+        "Operating Margin",
+        "Profitability",
+        "pct",
+        "Operating Income / Revenue",
+        op_margin_vals,
+    )
+    _add_ratio_row(
+        "ebitda_margin_pct",
+        "EBITDA Margin",
+        "Profitability",
+        "pct",
+        "EBITDA / Revenue",
+        ebitda_margin_vals,
+    )
+    _add_ratio_row(
+        "net_margin_pct",
+        "Net Margin",
+        "Profitability",
+        "pct",
+        "Net Income / Revenue",
+        net_margin_vals,
+    )
+    _add_ratio_row(
+        "fcf_margin_pct",
+        "FCF Margin",
+        "Cash Flow",
+        "pct",
+        "Free Cash Flow / Revenue",
+        fcf_margin_vals,
+    )
+    _add_ratio_row(
+        "fcf_conversion_pct",
+        "FCF Conversion",
+        "Cash Flow",
+        "pct",
+        "Free Cash Flow / Net Income",
+        fcf_conv_vals,
+    )
+    _add_ratio_row(
+        "capex_pct_rev", "CapEx % of Revenue", "Cash Flow", "pct", "CapEx / Revenue", capex_pct_vals
+    )
+    _add_ratio_row(
+        "sbc_pct_rev",
+        "SBC % of Revenue",
+        "Cash Flow",
+        "pct",
+        "Stock-Based Comp / Revenue",
+        sbc_pct_vals,
+    )
+    _add_ratio_row(
+        "total_debt",
+        "Total Debt (Financial)",
+        "Capital Structure",
+        "currency",
+        "Short-Term Debt + Long-Term Debt",
+        total_debt_vals,
+    )
+    _add_ratio_row(
+        "cash_and_st_investments",
+        "Cash & ST Investments",
+        "Capital Structure",
+        "currency",
+        "Cash & Equivalents + ST Investments",
+        cash_sti_vals,
+    )
+    _add_ratio_row(
+        "net_debt",
+        "Net Debt / (Net Cash)",
+        "Capital Structure",
+        "currency",
+        "Total Debt - Cash & ST Investments",
+        net_debt_vals,
+    )
+    _add_ratio_row(
+        "net_debt_to_ebitda",
+        "Net Debt / EBITDA",
+        "Capital Structure",
+        "multiple",
+        "Net Debt / EBITDA",
+        nd_ebitda_vals,
+    )
+    _add_ratio_row(
+        "operating_lease_liabilities",
+        "Operating Lease Liabilities (Memo)",
+        "Capital Structure",
+        "currency",
+        "Current + Non-Current Operating Leases",
+        leases_vals,
+    )
+    _add_ratio_row(
+        "roe_pct",
+        "Return on Equity (ROE)",
+        "Returns",
+        "pct",
+        "Net Income / Stockholders' Equity",
+        roe_vals_c,
+    )
+    _add_ratio_row(
+        "roic_pct",
+        "Return on Invested Capital (ROIC)",
+        "Returns",
+        "pct",
+        "NOPAT / (Equity + Debt - Cash)",
+        roic_vals,
+    )
+    _add_ratio_row(
+        "diluted_shares_yoy_pct",
+        "Diluted Share Count YoY",
+        "Capital Structure",
+        "pct",
+        "YoY % Change in Diluted Shares",
+        shares_yoy_vals,
+    )
+
+    # Build latest corporate valuation_inputs (using LTM if available, else newest FY; newest BS instant)
+    all_bs_slots = [
+        (fy, fp, obs)
+        for (stmt, mkey, fy, fp), obs in collapsed.items()
+        if stmt == "bs"
+        and mkey
+        in ("cash", "short_term_investments", "short_term_debt", "long_term_debt", "total_assets")
+    ]
+    latest_bs_p: str | None = None
+    if all_bs_slots:
+        best_fy, best_fp, _ = max(
+            all_bs_slots,
+            key=lambda x: (x[0], _PERIOD_SORT_ORDINAL.get(x[1], 0)),
+        )
+        latest_bs_p = format_period_key(best_fy, best_fp)
+
+    def _latest_bs_val(mkey: str) -> tuple[float | None, str]:
+        if latest_bs_p is None:
+            return None, ""
+        # Check collapsed directly across all periods (even if selected_periods was annual-only)
+        m_fy_fp = _parse_period_label(latest_bs_p)
+        if m_fy_fp is not None:
+            obs = collapsed.get(("bs", mkey, m_fy_fp[0], m_fy_fp[1]))
+            if obs is not None:
+                return float(obs["value"]), str(obs.get("currency") or "")
+        return None, ""
+
+    cash_v, c_ccy = _latest_bs_val("cash")
+    sti_v, sti_ccy = _latest_bs_val("short_term_investments")
+    std_v, std_ccy = _latest_bs_val("short_term_debt")
+    ltd_v, ltd_ccy = _latest_bs_val("long_term_debt")
+    nci_v, nci_ccy = _latest_bs_val("minority_interest")
+    pref_v, pref_ccy = _latest_bs_val("preferred_stock")
+    lc_v, _ = _latest_bs_val("operating_lease_liabilities_current")
+    lnc_v, _ = _latest_bs_val("operating_lease_liabilities_noncurrent")
+
+    rep_ccy = c_ccy or sti_ccy or ltd_ccy or std_ccy or nci_ccy or pref_ccy
+    bs_end = str((period_meta.get(latest_bs_p or "") or {}).get("period_end") or "")
+    if not bs_end and latest_bs_p:
+        m_fy_fp = _parse_period_label(latest_bs_p)
+        if m_fy_fp:
+            for mk in ("cash", "total_assets", "long_term_debt"):
+                o = collapsed.get(("bs", mk, m_fy_fp[0], m_fy_fp[1]))
+                if o and o.get("period_end"):
+                    bs_end = sanitize_filed_date(str(o["period_end"]))
+                    break
+
+    total_debt_latest = (
+        max(0.0, std_v or 0.0) + max(0.0, ltd_v or 0.0)
+        if (std_v is not None or ltd_v is not None)
+        else 0.0
+    )
+    has_debt_or_bs = latest_bs_p is not None and (
+        cash_v is not None or sti_v is not None or std_v is not None or ltd_v is not None
+    )
+    cash_sti_latest = max(0.0, cash_v or 0.0) + max(0.0, sti_v or 0.0)
+    net_debt_latest = (total_debt_latest - cash_sti_latest) if has_debt_or_bs else None
+    leases_latest = (
+        max(0.0, lc_v or 0.0) + max(0.0, lnc_v or 0.0)
+        if (lc_v is not None or lnc_v is not None)
+        else None
+    )
+
+    # Latest LTM or newest FY flow metrics
+    flow_period: str | None = None
+    flow_is_ltm = False
+    if ltm_metrics and ("revenue" in ltm_metrics or "operating_income" in ltm_metrics):
+        flow_period = f"LTM ({ltm_meta['as_of_period']})" if ltm_meta else "LTM"
+        flow_is_ltm = True
+        ltm_rev = float(ltm_metrics["revenue"]["val"]) if "revenue" in ltm_metrics else None
+        ltm_opinc = (
+            float(ltm_metrics["operating_income"]["val"])
+            if "operating_income" in ltm_metrics
+            else None
+        )
+        ltm_da = (
+            abs(float(ltm_metrics["depreciation_amortization"]["val"]))
+            if "depreciation_amortization" in ltm_metrics
+            else None
+        )
+        ltm_ebitda = (
+            (ltm_opinc + ltm_da) if (ltm_opinc is not None and ltm_da is not None) else None
+        )
+        ltm_fcf = (
+            float(ltm_metrics["free_cash_flow"]["val"]) if "free_cash_flow" in ltm_metrics else None
+        )
+        if not rep_ccy and "revenue" in ltm_metrics:
+            rep_ccy = str(ltm_metrics["revenue"].get("unit") or "")
+    else:
+        fy_list = sorted(
+            {
+                fy
+                for (stmt, mkey, fy, fp) in collapsed
+                if stmt == "pnl" and fp == "FY" and mkey in ("revenue", "operating_income")
+            }
+        )
+        if fy_list:
+            y = fy_list[-1]
+            flow_period = f"FY{y}"
+            rev_o = collapsed.get(("pnl", "revenue", y, "FY"))
+            op_o = collapsed.get(("pnl", "operating_income", y, "FY"))
+            da_o = collapsed.get(("cf", "depreciation_amortization", y, "FY"))
+            fcf_o = collapsed.get(("cf", "free_cash_flow", y, "FY"))
+            ltm_rev = float(rev_o["value"]) if rev_o else None
+            ltm_opinc = float(op_o["value"]) if op_o else None
+            ltm_da = abs(float(da_o["value"])) if da_o else None
+            ltm_ebitda = (
+                (ltm_opinc + ltm_da) if (ltm_opinc is not None and ltm_da is not None) else None
+            )
+            ltm_fcf = float(fcf_o["value"]) if fcf_o else None
+            if not rep_ccy and rev_o:
+                rep_ccy = str(rev_o.get("currency") or "")
+        else:
+            ltm_rev = ltm_opinc = ltm_da = ltm_ebitda = ltm_fcf = None
+
+    valuation_inputs: dict[str, Any] | None = None
+    if has_debt_or_bs or ltm_ebitda is not None or ltm_rev is not None:
+        valuation_inputs = {
+            "template": "corporate",
+            "currency": rep_ccy,
+            "bs_period": latest_bs_p,
+            "bs_period_end": bs_end,
+            "short_term_debt": std_v,
+            "long_term_debt": ltd_v,
+            "total_debt": round(total_debt_latest, 2) if has_debt_or_bs else None,
+            "cash": cash_v,
+            "short_term_investments": sti_v,
+            "cash_and_st_investments": round(cash_sti_latest, 2) if has_debt_or_bs else None,
+            "net_debt": round(net_debt_latest, 2) if net_debt_latest is not None else None,
+            "minority_interest": max(0.0, nci_v) if nci_v is not None else 0.0,
+            "preferred_stock": max(0.0, pref_v) if pref_v is not None else 0.0,
+            "operating_lease_liabilities": round(leases_latest, 2)
+            if leases_latest is not None
+            else None,
+            "flow_period": flow_period,
+            "flow_is_ltm": flow_is_ltm,
+            "revenue": round(ltm_rev, 2) if ltm_rev is not None else None,
+            "operating_income": round(ltm_opinc, 2) if ltm_opinc is not None else None,
+            "depreciation_amortization": round(ltm_da, 2) if ltm_da is not None else None,
+            "ebitda": round(ltm_ebitda, 2) if ltm_ebitda is not None else None,
+            "free_cash_flow": round(ltm_fcf, 2) if ltm_fcf is not None else None,
+        }
+
+    return {
+        "ratios_periods": ratios_periods,
+        "ratios": ratio_rows,
+        "ltm_meta": ltm_meta,
+        "valuation_inputs": valuation_inputs,
+    }
+
+
+def _parse_period_label(pkey: str) -> tuple[int, str] | None:
+    if pkey.startswith("FY") and pkey[2:].isdigit():
+        return (int(pkey[2:]), "FY")
+    m = re.match(r"^(\d{4})-(Q[1-4]|H[12])$", pkey)
+    if m:
+        return (int(m.group(1)), m.group(2))
+    return None
+
+
+def compute_corporate_valuation(
+    valuation_inputs: Mapping[str, Any] | None,
+    *,
+    market_cap: float | None,
+    market_currency: str | None,
+    fx_rate: float | None = None,
+    fx_date: str | None = None,
+) -> dict[str, Any] | None:
+    """Compute FX-safe Enterprise Value, Net Debt, EBITDA, and multiples for corporates only.
+
+    Returns `None` for banks (`valuation_inputs is None` or `template != "corporate"`).
+    Never mixes currencies: if `market_currency != reporting_currency` and `fx_rate` is None,
+    omits Enterprise Value and EV multiples while still returning Net Debt and EBITDA in
+    reporting currency.
+    """
+    if not valuation_inputs or valuation_inputs.get("template") != "corporate":
+        return None
+
+    rep_ccy = str(valuation_inputs.get("currency") or "").upper()
+    mkt_ccy = str(market_currency or "").upper()
+    if mkt_ccy == "GBP" and market_currency == "GBp":
+        mkt_ccy = "GBP"
+
+    converted_mcap: float | None = None
+    applied_fx: float | None = None
+    currency_mismatch = False
+    if (
+        isinstance(market_cap, (int, float))
+        and math.isfinite(market_cap)
+        and market_cap > 0
+        and rep_ccy
+    ):
+        if not mkt_ccy or mkt_ccy == rep_ccy:
+            converted_mcap = float(market_cap)
+            applied_fx = 1.0
+        elif isinstance(fx_rate, (int, float)) and math.isfinite(fx_rate) and fx_rate > 0:
+            converted_mcap = float(market_cap) * float(fx_rate)
+            applied_fx = float(fx_rate)
+        else:
+            currency_mismatch = True
+
+    total_debt = valuation_inputs.get("total_debt")
+    cash_sti = valuation_inputs.get("cash_and_st_investments")
+    net_debt = valuation_inputs.get("net_debt")
+    minority = float(valuation_inputs.get("minority_interest") or 0.0)
+    preferred = float(valuation_inputs.get("preferred_stock") or 0.0)
+    leases = valuation_inputs.get("operating_lease_liabilities")
+
+    ev: float | None = None
+    if converted_mcap is not None and net_debt is not None:
+        ev = round(converted_mcap + float(net_debt) + minority + preferred, 2)
+
+    rev = valuation_inputs.get("revenue")
+    ebitda = valuation_inputs.get("ebitda")
+    fcf = valuation_inputs.get("free_cash_flow")
+
+    def _mult(num: float | None, den: Any) -> float | None:
+        if num is None or not isinstance(den, (int, float)) or not math.isfinite(den) or den <= 0:
+            return None
+        return round(num / float(den), 2)
+
+    return {
+        "template": "corporate",
+        "currency": rep_ccy,
+        "market_currency": mkt_ccy or rep_ccy,
+        "market_cap_original": round(float(market_cap), 2)
+        if isinstance(market_cap, (int, float)) and math.isfinite(market_cap)
+        else None,
+        "market_cap": round(converted_mcap, 2) if converted_mcap is not None else None,
+        "fx_rate": round(applied_fx, 6) if applied_fx is not None else None,
+        "fx_date": fx_date if applied_fx not in (None, 1.0) else None,
+        "currency_mismatch": currency_mismatch,
+        "bs_period": valuation_inputs.get("bs_period"),
+        "bs_period_end": valuation_inputs.get("bs_period_end"),
+        "flow_period": valuation_inputs.get("flow_period"),
+        "flow_is_ltm": bool(valuation_inputs.get("flow_is_ltm")),
+        "enterprise_value": ev,
+        "total_debt": total_debt,
+        "cash_and_st_investments": cash_sti,
+        "net_debt": net_debt,
+        "minority_interest": minority,
+        "preferred_stock": preferred,
+        "operating_lease_liabilities": leases,
+        "revenue": rev,
+        "ebitda": ebitda,
+        "free_cash_flow": fcf,
+        "ev_to_revenue": _mult(ev, rev),
+        "ev_to_ebitda": _mult(ev, ebitda),
+        "ev_to_fcf": _mult(ev, fcf),
+        "net_debt_to_ebitda": _mult(float(net_debt), ebitda) if net_debt is not None else None,
     }
 
 
@@ -790,6 +1603,9 @@ __all__ = [
     "TemplateKind",
     "VerificationStatus",
     "build_financial_statements",
+    "build_ratios_and_valuation_inputs",
+    "compute_corporate_valuation",
+    "compute_ltm_snapshot",
     "derive_missing_observations",
     "detect_template_kind",
     "evaluate_statement_checks",

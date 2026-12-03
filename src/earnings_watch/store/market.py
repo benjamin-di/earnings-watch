@@ -420,3 +420,81 @@ def read_all_upcoming_dividends(path: Path) -> dict[str, dict[str, Any]]:
     except (MarketDataError, sqlite3.Error):
         return {}
     return out
+
+
+def upsert_fx_rate(
+    path: Path,
+    *,
+    base_ccy: str,
+    quote_ccy: str,
+    rate: float,
+    trade_date: str,
+    provider: str = "yfinance",
+) -> None:
+    """Persist a daily FX rate (`1 base_ccy = rate quote_ccy`) under `__fx:{BASE}{QUOTE}`."""
+    if rate <= 0:
+        return
+    base = base_ccy.strip().upper()
+    quote = quote_ccy.strip().upper()
+    inst_id = f"__fx:{base}{quote}"
+    db = init_market_db(path)
+    inst = Instrument(
+        instrument_id=inst_id,
+        kind="fx",
+        price_unit="currency",
+        currency=quote,
+        mic=None,
+        name=f"{base}/{quote}",
+        meta={"base_ccy": base, "quote_ccy": quote},
+    )
+    bar = Bar(
+        instrument_id=inst_id,
+        trade_date=date.fromisoformat(trade_date[:10]),
+        provider=provider,
+        close=float(rate),
+        basis="unadjusted",
+    )
+    db.ingest(Batch(source="earnings-watch", instruments=(inst,), bars=(bar,)))
+
+
+def read_fx_rate(path: Path, from_ccy: str, to_ccy: str) -> tuple[float, str] | None:
+    """Return `(rate, trade_date)` converting `1 from_ccy -> rate to_ccy`, or `None` if absent."""
+    src = from_ccy.strip().upper()
+    dst = to_ccy.strip().upper()
+    if not src or not dst:
+        return None
+    if src == dst:
+        return (1.0, "")
+    ro = _open_read(path)
+    if ro is None:
+        return None
+
+    def _direct(a: str, b: str) -> tuple[float, str] | None:
+        try:
+            latest = ro.latest(f"__fx:{a}{b}")
+        except (MarketDataError, sqlite3.Error):
+            return None
+        if latest is not None and latest.close > 0:
+            return (float(latest.close), latest.trade_date.isoformat())
+        return None
+
+    direct = _direct(src, dst)
+    if direct is not None:
+        return direct
+    inv = _direct(dst, src)
+    if inv is not None and inv[0] > 0:
+        return (1.0 / inv[0], inv[1])
+    if src != "USD" and dst != "USD":
+        leg1 = _direct(src, "USD")
+        if leg1 is None:
+            inv1 = _direct("USD", src)
+            if inv1 is not None and inv1[0] > 0:
+                leg1 = (1.0 / inv1[0], inv1[1])
+        leg2 = _direct("USD", dst)
+        if leg2 is None:
+            inv2 = _direct(dst, "USD")
+            if inv2 is not None and inv2[0] > 0:
+                leg2 = (1.0 / inv2[0], inv2[1])
+        if leg1 is not None and leg2 is not None:
+            return (leg1[0] * leg2[0], min(leg1[1], leg2[1]))
+    return None

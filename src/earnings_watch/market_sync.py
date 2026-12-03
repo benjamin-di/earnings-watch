@@ -23,8 +23,19 @@ from .store.market import (
     read_upcoming_dividend,
     upsert_bars,
     upsert_corporate_actions,
+    upsert_fx_rate,
     upsert_instrument,
     upsert_upcoming_dividend,
+)
+
+_FX_SYNC_PAIRS: tuple[tuple[str, str], ...] = (
+    ("USD", "EUR"),
+    ("USD", "GBP"),
+    ("USD", "HKD"),
+    ("USD", "CNY"),
+    ("USD", "AUD"),
+    ("USD", "KRW"),
+    ("HKD", "CNY"),
 )
 
 log = logging.getLogger(__name__)
@@ -282,6 +293,36 @@ def _sync_single_source(
     }
 
 
+def _sync_fx_rates(settings: Settings) -> int:
+    """Best-effort sync of major FX pairs for cross-currency EV conversion."""
+    synced = 0
+    try:
+        import yfinance as yf
+    except Exception:
+        return 0
+    today_iso = datetime.now(timezone.utc).date().isoformat()
+    for base, quote in _FX_SYNC_PAIRS:
+        try:
+            fi = yf.Ticker(f"{base}{quote}=X").fast_info
+            last_price = fi.get("lastPrice") or fi.get("previousClose")
+            if (
+                last_price is not None
+                and math.isfinite(float(last_price))
+                and float(last_price) > 0
+            ):
+                upsert_fx_rate(
+                    settings.market_db,
+                    base_ccy=base,
+                    quote_ccy=quote,
+                    rate=float(last_price),
+                    trade_date=today_iso,
+                )
+                synced += 1
+        except Exception as exc:
+            log.debug("FX sync failed for %s/%s: %s", base, quote, exc)
+    return synced
+
+
 def sync_market_data(
     settings: Settings,
     *,
@@ -308,9 +349,11 @@ def sync_market_data(
         st = str(item.get("status") or "error")
         counts[st] = counts.get(st, 0) + 1
         results.append(item)
+    fx_synced = 0 if source_keys else _sync_fx_rates(settings)
     return {
         "database": str(settings.market_db),
         "total": len(results),
         "counts": counts,
+        "fx_synced": fx_synced,
         "items": results,
     }

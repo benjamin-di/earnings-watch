@@ -686,22 +686,92 @@ def test_render_as_reported_table_hierarchy_tieout_and_modes() -> None:
         const valHtml = app.renderAsReportedTableHtml(payload, { metricMode: "values" });
         assert.ok(valHtml.includes('class="fin-row-abstract"'));
         assert.ok(valHtml.includes("Operating Expenses &lt;Test&gt;"));
-        assert.ok(valHtml.includes('padding-left:44px')); // 12 + 2*16
+        assert.ok(valHtml.includes('padding-left:38px')); // 10 + 2*14
         assert.ok(valHtml.includes('class="fin-row-total"'));
         assert.ok(valHtml.includes('class="fin-tieout-pass"'));
         assert.ok(valHtml.includes('class="fin-tieout-warn"'));
         assert.ok(valHtml.includes('data-jump-doc="doc-fy25"'));
-        assert.ok(valHtml.includes("100,000 ↗"));
-        assert.ok(valHtml.includes("(5,000) ~ ↗"));
+        assert.ok(valHtml.includes(">100,000</button>"));
+        assert.ok(valHtml.includes(">(5,000) ~</button>"));
+
+        const inlineYoyHtml = app.renderAsReportedTableHtml(payload, { metricMode: "values", inlineYoy: true });
+        assert.ok(inlineYoyHtml.includes('class="fin-inline-yoy pos">+8.5%</span>'));
+
+        const ascHtml = app.renderAsReportedTableHtml(payload, { metricMode: "values", order: "asc" });
+        assert.ok(ascHtml.indexOf("FY2024") < ascHtml.indexOf("FY2025"));
 
         const pctHtml = app.renderAsReportedTableHtml(payload, { metricMode: "pct_rev" });
-        assert.ok(pctHtml.includes("14.3% ↗"));
+        assert.ok(pctHtml.includes(">14.3%</button>"));
 
         const yoyHtml = app.renderAsReportedTableHtml(payload, { metricMode: "yoy" });
-        assert.ok(yoyHtml.includes("+8.5% ↗"));
+        assert.ok(yoyHtml.includes(">+8.5%</button>"));
         assert.ok(yoyHtml.includes("fin-num-pos"));
-        assert.ok(yoyHtml.includes("-2.1% ↗"));
+        assert.ok(yoyHtml.includes(">-2.1%</button>"));
         assert.ok(yoyHtml.includes("fin-num-neg"));
+        """
+    )
+
+
+def test_render_valuation_chips_chart_and_ratios_pane() -> None:
+    _run_node(
+        """
+        // Bank or null valuation renders nothing
+        assert.equal(app.renderValuationChipsHtml(null), "");
+        assert.equal(app.renderValuationChipsHtml({ template: "bank", enterprise_value: 100 }), "");
+
+        const val = {
+          template: "corporate",
+          currency: "USD",
+          market_currency: "USD",
+          market_cap: 3500e9,
+          enterprise_value: 3400e9,
+          total_debt: 48e9,
+          cash_and_st_investments: 148e9,
+          net_debt: -100e9,
+          minority_interest: 0,
+          preferred_stock: 0,
+          operating_lease_liabilities: 15e9,
+          ebitda: 150e9,
+          revenue: 420e9,
+          free_cash_flow: 75e9,
+          ev_to_ebitda: 22.7,
+          ev_to_revenue: 8.1,
+          ev_to_fcf: 45.3,
+          net_debt_to_ebitda: -0.67,
+          bs_period: "2026-Q3",
+          flow_period: "LTM (2026-Q3)",
+          flow_is_ltm: true,
+          fx_rate: 1.0,
+        };
+        const chips = app.renderValuationChipsHtml(val);
+        assert.ok(chips.includes("<em>EV</em>"));
+        assert.ok(chips.includes("$3.40T"));
+        assert.ok(chips.includes("<em>Net Cash</em>"));
+        assert.ok(chips.includes("$100.0B"));
+        assert.ok(chips.includes("<em>LTM EBITDA</em>"));
+        assert.ok(chips.includes("22.7x"));
+
+        const facts = {
+          template: "corporate",
+          ratios_periods: ["LTM", "FY2025", "FY2024"],
+          ltm_meta: { as_of_period: "2026-Q3" },
+          ratios: [
+            {
+              key: "ebitda",
+              label: "EBITDA",
+              section: "Profitability",
+              format: "currency",
+              unit: "USD",
+              formula: "Operating Income + D&A",
+              values: { LTM: { val: 150e9, unit: "USD" }, FY2025: { val: 140e9, unit: "USD" }, FY2024: { val: 120e9, unit: "USD" } },
+            },
+          ],
+        };
+        const pane = app.renderRatiosValuationPaneHtml(facts, val, { order: "desc", chartKeys: ["ebitda"] });
+        assert.ok(pane.includes("Corporate Valuation &amp; Leverage Bridge"));
+        assert.ok(pane.includes("fin-chart-svg"));
+        assert.ok(pane.includes("EBITDA"));
+        assert.ok(pane.includes("2026-Q3"));
         """
     )
 

@@ -223,34 +223,33 @@ def test_sync_single_source_fetches_upcoming_dividend_only_for_us_listings(
     settings = Settings(data_dir=tmp_path)
     init_market_db(settings.market_db)
 
-    class _FakeDF:
-        def __init__(self, rows: list[tuple[date, dict[str, Any]]]) -> None:
-            self._rows = rows
+    from eod_market_data import Bar, Batch
 
-        def __len__(self) -> int:
-            return len(self._rows)
+    class _FakeYFinanceSource:
+        def fetch(self, task: Any) -> Batch:
+            tgt = task.targets[0]
+            return Batch(
+                source="yfinance",
+                bars=(
+                    Bar(
+                        instrument_id=tgt.instrument_id,
+                        trade_date=date(2026, 11, 27),
+                        provider="yfinance",
+                        close=100.0,
+                        volume=1000.0,
+                        basis="unadjusted",
+                    ),
+                ),
+            )
 
-        def iterrows(self):
-            return iter(self._rows)
-
-    price_df = _FakeDF([(date(2026, 11, 27), {"Close": 100.0, "Volume": 1000.0})])
-    empty_div_df = _FakeDF([])
-
-    fake_yf_provider = types.SimpleNamespace(
-        fetch_prices=lambda symbol, start, end: price_df,
-        fetch_dividends=lambda symbol, start, end: empty_div_df,
-    )
     fake_td_provider = types.SimpleNamespace(fetch_twelvedata=lambda *a, **k: None)
-    fake_providers_pkg = types.ModuleType("eod_market_data.providers")
-    fake_providers_pkg.yfinance = fake_yf_provider  # type: ignore[attr-defined]
-    fake_providers_pkg.twelvedata = fake_td_provider  # type: ignore[attr-defined]
-    fake_eod_pkg = types.ModuleType("eod_market_data")
-    fake_eod_pkg.providers = fake_providers_pkg  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "eod_market_data", fake_eod_pkg)
-    monkeypatch.setitem(sys.modules, "eod_market_data.providers", fake_providers_pkg)
-    monkeypatch.setitem(sys.modules, "eod_market_data.providers.yfinance", fake_yf_provider)
     monkeypatch.setitem(sys.modules, "eod_market_data.providers.twelvedata", fake_td_provider)
+    fake_providers_pkg = types.ModuleType("eod_market_data.providers")
+    fake_providers_pkg.twelvedata = fake_td_provider  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "eod_market_data.providers", fake_providers_pkg)
+    fake_yf_sources = types.ModuleType("eod_market_data.sources.yfinance")
+    fake_yf_sources.YFinanceSource = _FakeYFinanceSource  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "eod_market_data.sources.yfinance", fake_yf_sources)
 
     monkeypatch.setattr(
         "earnings_watch.market_sync._expected_session", lambda mic, sym: date(2026, 11, 27)
