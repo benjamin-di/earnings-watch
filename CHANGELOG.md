@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.46.2] - 2026-12-03
+
+### Fixed
+- `filings_library/pdf_statements` (`pdf-layout-8`): detect untitled/landscape Statement of Changes in Equity pages (`_is_equity_changes_page`) so multi-page Balance Sheet extraction stops cleanly instead of ingesting equity-rollforward rows.
+- `filings_library/esef_statements` (`2.1.1`): deduplicate `esef_json_cache` by `period_end` before applying `max_filings` so dual-package filers rebuild all historical years; normalize Greek/Cyrillic Latin homoglyphs and glued finance typos before humanizing extension QNames.
+- `filings_library/statement_stitcher`: merge cross-year extension renames that share an unambiguous normalized English label even when `parent_concept` differs across taxonomies, without collapsing repeated sub-lines within a filing.
+- `filings_library/web_static`: constrain `.company-row` left column with `min-width: 0; flex: 1`, `flex-shrink: 0` on `.company-row-right`, and `overflow-x: hidden` on `.company-list` so long company names truncate cleanly with ellipsis instead of clipping price/badges.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.46.1` (zero schema changes).
+
 ## [0.46.1] - 2026-12-03
 
 ### Fixed
