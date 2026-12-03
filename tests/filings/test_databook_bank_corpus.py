@@ -31,7 +31,9 @@ def test_period_header_parsing_eu_bank_quirks_and_future_cutoff() -> None:
         "9M",
         "2026-09-30",
     )
-    assert parse_period_column_header("9M 2026", is_balance_sheet=True, filed_date="2026-10-30") == (
+    assert parse_period_column_header(
+        "9M 2026", is_balance_sheet=True, filed_date="2026-10-30"
+    ) == (
         2026,
         "Q3",
         "instant",
@@ -43,7 +45,9 @@ def test_period_header_parsing_eu_bank_quirks_and_future_cutoff() -> None:
         "6M",
         "2026-06-30",
     )
-    assert parse_period_column_header("6M 2026", is_balance_sheet=True, filed_date="2026-10-30") == (
+    assert parse_period_column_header(
+        "6M 2026", is_balance_sheet=True, filed_date="2026-10-30"
+    ) == (
         2026,
         "H1",
         "instant",
@@ -67,13 +71,17 @@ def test_period_header_parsing_eu_bank_quirks_and_future_cutoff() -> None:
         "3M",
         "2026-03-31",
     )
-    assert parse_period_column_header("2026", "Mar", is_balance_sheet=True, filed_date="2026-10-30") == (
+    assert parse_period_column_header(
+        "2026", "Mar", is_balance_sheet=True, filed_date="2026-10-30"
+    ) == (
         2026,
         "Q1",
         "instant",
         "2026-03-31",
     )
-    assert parse_period_column_header("2025", "Dec", is_balance_sheet=True, filed_date="2026-10-30") == (
+    assert parse_period_column_header(
+        "2025", "Dec", is_balance_sheet=True, filed_date="2026-10-30"
+    ) == (
         2025,
         "FY",
         "instant",
@@ -302,7 +310,20 @@ def test_nbg_horizontal_group_block_scoping() -> None:
     ws.title = "PL Breakdown"
     ws.append(["NBG PL Breakdown (EUR m)"])
     ws.append(["", "Group", None, None, "Domestic", None, None, "International", None, None])
-    ws.append(["", "Q1 2026", "Q2 2026", "Q3 2026", "Q1 2026", "Q2 2026", "Q3 2026", "Q1 2026", "Q2 2026", "Q3 2026"])
+    ws.append(
+        [
+            "",
+            "Q1 2026",
+            "Q2 2026",
+            "Q3 2026",
+            "Q1 2026",
+            "Q2 2026",
+            "Q3 2026",
+            "Q1 2026",
+            "Q2 2026",
+            "Q3 2026",
+        ]
+    )
     ws.append(["Net interest income", 580, 590, 600, 520, 530, 540, 60, 60, 60])
     ws.append(["Pre-provision operating profit", 420, 430, 440, 380, 390, 400, 40, 40, 40])
     ws.append(["Net Profit***", 310, 320, 330, 280, 290, 300, 30, 30, 30])
@@ -414,7 +435,10 @@ def test_store_replace_financial_observations_purges_ghost_periods(tmp_path: Pat
         assert written == 1
 
         remaining = store.list_financial_observations("synth-bank")
-        keys = {(o["document_id"], o["source_method"], o["fiscal_year"], o["fiscal_period"]) for o in remaining}
+        keys = {
+            (o["document_id"], o["source_method"], o["fiscal_year"], o["fiscal_period"])
+            for o in remaining
+        }
         assert ("doc-db-1", "databook_xlsx", 2026, "FY") not in keys
         assert ("doc-db-1", "databook_xlsx", 2026, "Q3") in keys
         assert ("doc-esef-1", "esef_xbrl", 2025, "FY") in keys

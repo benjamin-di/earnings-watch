@@ -2127,6 +2127,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                 or lbl
                 in (
                     "intangible assets",
+                    "intangible non-current assets",
                     "intangible assets and goodwill",
                     "goodwill and other intangible assets",
                     "goodwill and intangibles",
