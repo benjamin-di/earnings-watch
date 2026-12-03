@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-5"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-6"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _MONTH_MAP: dict[str, int] = {
@@ -87,24 +87,24 @@ _STMT_HEADING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pnl",
         re.compile(
-            r"(?:condensed\s+)?consolidated\s+(?:condensed\s+)?statement[s]?\s+of\s+(?:profit|loss|income)"
-            r"|(?:condensed\s+)?consolidated\s+income\s+statement\b",
+            r"(?:condensed\s+)?consolidated\s+(?:interim\s+)?(?:condensed\s+)?statement[s]?\s+of\s+(?:profit|loss|income)"
+            r"|(?:condensed\s+)?consolidated\s+(?:interim\s+)?income\s+statement\b",
             re.IGNORECASE,
         ),
     ),
     (
         "bs",
         re.compile(
-            r"(?:condensed\s+)?consolidated\s+(?:condensed\s+)?statement[s]?\s+of\s+financial\s+position\b"
-            r"|(?:condensed\s+)?consolidated\s+balance\s+sheet\b",
+            r"(?:condensed\s+)?consolidated\s+(?:interim\s+)?(?:condensed\s+)?statement[s]?\s+of\s+financial\s+position\b"
+            r"|(?:condensed\s+)?consolidated\s+(?:interim\s+)?balance\s+sheet\b",
             re.IGNORECASE,
         ),
     ),
     (
         "cf",
         re.compile(
-            r"(?:condensed\s+)?consolidated\s+(?:condensed\s+)?statement[s]?\s+of\s+cash\s+flows?\b"
-            r"|(?:condensed\s+)?consolidated\s+cash\s+flow\s+statement\b",
+            r"(?:condensed\s+)?consolidated\s+(?:interim\s+)?(?:condensed\s+)?statement[s]?\s+of\s+cash\s+flows?\b"
+            r"|(?:condensed\s+)?consolidated\s+(?:interim\s+)?cash\s+flow\s+statement\b",
             re.IGNORECASE,
         ),
     ),

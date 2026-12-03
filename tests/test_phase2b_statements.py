@@ -432,7 +432,7 @@ ACME GROUP INC. Annual Report 2025     104
         period_end="2025-12-31",
     )
     assert tree is not None
-    assert tree["extractor_version"] == "pdf-layout-5"
+    assert tree["extractor_version"] == "pdf-layout-6"
     bs = tree["statements"]["bs"]
     by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
 
@@ -558,3 +558,63 @@ III. Operating profit                         12,000       10,000
         ("2026-03-31", "3M"),
         ("2025-03-31", "3M"),
     ]
+
+
+def test_pdf_condensed_consolidated_interim_statement_headings() -> None:
+    """ASX half-year PDFs using 'Condensed Consolidated Interim Statement of ...' extract cleanly."""
+    pnl_page = """<!-- page: 8 -->
+Acme Holdings Limited and its Controlled Entities
+Condensed Consolidated Interim Statement of Profit or Loss and Other Comprehensive Income
+For the six months ended 31 December 2025
+                                                        31 December   31 December
+                                                               2025          2024
+                                                              $'000         $'000
+Revenue                                                     420,800       380,200
+Cost of sales                                              (310,500)     (285,100)
+Gross profit                                                110,300        95,100
+Operating expenses                                          (60,300)      (55,100)
+Profit before tax                                            50,000        40,000
+Income tax expense                                          (15,000)      (12,000)
+Profit for the period                                        35,000        28,000
+"""
+    bs_page = """<!-- page: 10 -->
+Acme Holdings Limited and its Controlled Entities
+Condensed Consolidated Interim Statement of Financial Position
+As at 31 December 2025
+                                                        31 December       30 June
+                                                               2025          2025
+                                                              $'000         $'000
+Current assets
+Cash and cash equivalents                                    80,000        70,000
+Trade receivables                                           120,000       110,000
+Total current assets                                        200,000       180,000
+Non-current assets
+Property, plant and equipment                               600,000       570,000
+Total non-current assets                                    600,000       570,000
+Total assets                                                800,000       750,000
+Current liabilities
+Trade payables                                              100,000        90,000
+Total current liabilities                                   100,000        90,000
+Non-current liabilities
+Borrowings                                                  300,000       295,000
+Total non-current liabilities                               300,000       295,000
+Total liabilities                                           400,000       385,000
+Net assets                                                  400,000       365,000
+Equity
+Total equity                                                400,000       365,000
+"""
+    tree = extract_pdf_statement_tree(
+        [("page:8", pnl_page), ("page:10", bs_page)],
+        document_id="doc-asx-h1",
+        source_key="acme-asx",
+        form_type="Interim Report",
+        form_family="interim_report",
+        filing_date="2026-02-19",
+        period_end="2025-12-31",
+        fy_end_month=6,
+        default_currency="AUD",
+    )
+    assert tree is not None
+    assert "pnl" in tree["statements"]
+    assert "bs" in tree["statements"]
+    assert tree["statements"]["pnl"]["unit"] == "AUD"

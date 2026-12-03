@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-HTML_TREE_EXTRACTOR_VERSION = "html-table-1"
+HTML_TREE_EXTRACTOR_VERSION = "html-table-2"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _SPACER_TOKENS = frozenset({"", "$", "w", "₩", "€", "£", "¥", "us$", "hk$", "a$", "krw", "usd"})
@@ -52,7 +52,7 @@ _HTML_STMT_HEADINGS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "pnl",
         re.compile(
             r"^(?:condensed\s+)?consolidated\s+(?:interim\s+)?(?:condensed\s+)?statements?\s+of\s+"
-            r"(?:operations|income|profit\s+or\s+loss|comprehensive\s+income)"
+            r"(?:operations|income|profit\s+or\s+loss|comprehensive\s+income(?:\s*\(loss\))?)"
             r"(?:\s*\(continued\))?$",
             re.IGNORECASE,
         ),

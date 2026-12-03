@@ -164,3 +164,40 @@ Three-month and Nine-month periods ended September 30, 2026 and 2025 (Unaudited)
     q_bs = stitch_as_reported_statement([tree], statement="bs", periodicity="quarterly")
     assert q_bs["periods"] == ["2026-Q3", "2025-Q4"]
     assert q_bs["period_meta"]["2026-Q3"]["tie_out"] == "pass"
+
+
+def test_html_statements_k_ifrs_comprehensive_income_loss_annual_pnl() -> None:
+    """K-IFRS 424B4 heading 'Consolidated Statements of Comprehensive Income (Loss)' extracts Annual P&L."""
+    md = """
+Acme Semi Inc. and Subsidiaries
+
+Consolidated Statements of Comprehensive Income (Loss)
+
+Years ended December 31, 2025, 2024 and 2023
+
+| (In millions of Korean won, except per share information) | Notes | 2025 |  | 2024 |  | 2023 |  |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Revenue | 4 | W | 97,146,675 | W | 66,192,960 | W | 32,765,719 |
+| Cost of sales | 26 |  | 38,455,885 |  | 34,364,814 |  | 33,299,167 |
+| Gross profit (loss) |  |  | 58,690,790 |  | 31,828,146 |  | (533,448) |
+| Selling and administrative expenses | 25 |  | 5,018,834 |  | 3,924,486 |  | 3,446,158 |
+| Research and development expenses | 25 |  | 6,465,637 |  | 4,436,341 |  | 3,750,707 |
+| Operating profit (loss) |  |  | 47,206,319 |  | 23,467,319 |  | (7,730,313) |
+| Profit (loss) before income tax |  |  | 50,465,552 |  | 23,885,350 |  | (11,657,816) |
+| Income tax expense (benefits) | 29 |  | 7,517,650 |  | 4,088,448 |  | (2,520,269) |
+| Profit (loss) for the year |  | W | 42,947,902 | W | 19,796,902 | W | (9,137,547) |
+"""
+    tree = extract_html_statement_tree(
+        [("section:document", md)],
+        document_id="doc-424b4-kr",
+        source_key="acme-kr",
+        form_type="424B4",
+        form_family="offering",
+        filing_date="2026-07-10",
+    )
+    assert tree is not None
+    assert "pnl" in tree["statements"]
+    assert tree["statements"]["pnl"]["unit"] == "KRW"
+    a_pnl = stitch_as_reported_statement([tree], statement="pnl", periodicity="annual")
+    assert a_pnl["periods"] == ["FY2025", "FY2024", "FY2023"]
+    assert a_pnl["period_meta"]["FY2025"]["tie_out"] == "pass"
