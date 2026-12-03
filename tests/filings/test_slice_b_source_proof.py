@@ -70,7 +70,7 @@ def test_ixbrl_anchor_index_maps_fact_id_and_concept_to_exact_table_cell() -> No
 
 def test_sec_instance_extractor_preserves_fact_id() -> None:
     inst = b"""<?xml version="1.0" encoding="UTF-8"?>
-    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:us-gaap="http://fasb.org/us-gaap/2025">
+    <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:us-gaap="http://example.com/us-gaap/2025">
       <xbrli:context id="c-2025">
         <xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001652044</xbrli:identifier></xbrli:entity>
         <xbrli:period><xbrli:startDate>2025-01-01</xbrli:startDate><xbrli:endDate>2025-12-31</xbrli:endDate></xbrli:period>
@@ -187,13 +187,13 @@ def test_xlsx_export_embeds_viewer_hyperlinks() -> None:
         "checks": [],
     }
     raw_std = build_financials_xlsx(
-        "Synth Corp", "SYNT", std_payload, public_base_url="https://earnings.example.test"
+        "Synth Corp", "SYNT", std_payload, public_base_url="https://example.com"
     )
     wb = openpyxl.load_workbook(io.BytesIO(raw_std))
     ws = wb["Statements"]
     rev_cell = ws.cell(row=4, column=3)
     assert rev_cell.hyperlink is not None
-    assert rev_cell.hyperlink.target == "https://earnings.example.test/d/doc-10k-2025?loc=item%3A8"
+    assert rev_cell.hyperlink.target == "https://example.com/d/doc-10k-2025?loc=item%3A8"
     wb.close()
 
     ar_by_stmt = {
@@ -222,13 +222,13 @@ def test_xlsx_export_embeds_viewer_hyperlinks() -> None:
         }
     }
     raw_ar = build_as_reported_xlsx(
-        "Synth Corp", "SYNT", ar_by_stmt, public_base_url="https://earnings.example.test"
+        "Synth Corp", "SYNT", ar_by_stmt, public_base_url="https://example.com"
     )
     wb2 = openpyxl.load_workbook(io.BytesIO(raw_ar))
     ws2 = wb2["Income Statement"]
     ar_cell = ws2.cell(row=3, column=3)
     assert ar_cell.hyperlink is not None
-    assert ar_cell.hyperlink.target == "https://earnings.example.test/d/doc-10k-2025?loc=item%3A8"
+    assert ar_cell.hyperlink.target == "https://example.com/d/doc-10k-2025?loc=item%3A8"
     wb2.close()
 
 
@@ -287,7 +287,7 @@ def test_locate_fact_api_resolves_ixbrl_and_databook_float_tolerance(tmp_path: P
             filing_date="2026-11-01",
             period_end="2025-12-31",
             language="en",
-            source_url="https://ir.example.test/db.xlsx",
+            source_url="https://example.com/db.xlsx",
             source_sha256=db_sha,
             source_mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             source_bytes=len(db_md),
@@ -310,7 +310,7 @@ def test_locate_fact_api_resolves_ixbrl_and_databook_float_tolerance(tmp_path: P
     service = FilingsService(store, cas, StaticScopeResolver({"alice": {"synth-co"}}))
     routes = build_web_routes(
         service,
-        public_base_url="https://earnings.example.test",
+        public_base_url="https://example.com",
         web_auth_resolver=lambda req: (
             {"sub": req.headers["x-test-user"]} if "x-test-user" in req.headers else None
         ),
