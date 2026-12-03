@@ -210,6 +210,6 @@ def test_combined_facts_api_and_three_tab_xlsx_export(tmp_path: Path) -> None:
     assert xresp.status_code == 200
     assert "spreadsheetml" in xresp.headers["content-type"]
     wb = openpyxl.load_workbook(io.BytesIO(xresp.content))
-    assert wb.sheetnames == ["Statements", "Checks", "Lineage"]
+    assert wb.sheetnames == ["Statements", "Ratios & Valuation", "Checks", "Lineage"]
     assert wb["Lineage"].max_row >= 6
     wb.close()
