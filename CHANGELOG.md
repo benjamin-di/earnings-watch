@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.47.2] - 2026-12-04
+
+### Fixed
+- **Bank OpEx accuracy**: Removed partial G&A sub-line concepts (`AdministrativeExpense`, `GeneralAndAdministrativeExpense`) from total `operating_expenses` ESEF mapping and filtered them out for bank templates so full Staff + G&A + D&A operating expenses from the P&L tree win (fixing artificially low C/I ratios).
+- **Bank-of-Italy P&L extraction**: Normalized curly apostrophes (`\u2019`) and added Bank-of-Italy bottom-line P&L labels (`Income (Loss) before tax from continuing operations`, `Taxes on income from continuing operations`, `Parent Company's net income (loss)`, `Net income (loss)`) with parent-attributable priority over group net income.
+- **Digital bank credit-book CoR & LDR**: Combined `CreditCardReceivables` with `LoansAndAdvancesToCustomers` into `total_customer_credit` in the bank BS bridge so Cost of Risk (bps) and Loan-to-Deposit ratio use the full customer credit book as the denominator.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with v0.47.1.
+
 ## [0.47.1] - 2026-12-04
 
 ### Fixed
