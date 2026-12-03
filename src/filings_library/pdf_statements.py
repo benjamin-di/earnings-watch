@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-4"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-5"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _MONTH_MAP: dict[str, int] = {
@@ -117,10 +117,14 @@ _OTHER_STMT_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 
-_STOP_SECTION_RE = re.compile(
+_STOP_NOTES_RE = re.compile(
+    r"^the\s+(?:accompanying\s+)?notes\s+(?:on\s+page|form\s+an\s+integral)",
+    re.IGNORECASE,
+)
+
+_STOP_PNL_SECTION_RE = re.compile(
     r"^(?:other\s+comprehensive\s+(?:income|loss)|earnings\s*/?\s*\(?loss\)?\s*per\s+share"
-    r"|loss\s*/?\s*\(?earnings\)?\s*per\s+share|basic\s+and\s+diluted\b|basic\s+eps\b"
-    r"|the\s+(?:accompanying\s+)?notes\s+(?:on\s+page|form\s+an\s+integral))",
+    r"|loss\s*/?\s*\(?earnings\)?\s*per\s+share|basic\s+and\s+diluted\b|basic\s+eps\b)",
     re.IGNORECASE,
 )
 
@@ -590,7 +594,9 @@ def _parse_statement_pages(
             if not stripped or _FOOTER_LINE_RE.match(stripped):
                 pending_label = []
                 continue
-            if _STOP_SECTION_RE.match(stripped):
+            if _STOP_NOTES_RE.match(stripped) or (
+                stmt_kind == "pnl" and not pending_label and _STOP_PNL_SECTION_RE.match(stripped)
+            ):
                 stop_hit = True
                 break
             if page_idx > 0 and ln_idx < 10 and _OTHER_STMT_HEADING_RE.search(stripped):

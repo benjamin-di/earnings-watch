@@ -389,14 +389,16 @@ As at 31 December 2025 2024
                                           Note      USD ’000     USD ’000
 Non-current assets
 Property, plant and equipment               16         5,000        4,000
-Intangible assets                           17                   –           147,444
-Total non-current assets                               5,000      151,444
+Financial assets at fair value through
+  other comprehensive income                17         6,000        4,000
+Intangible assets                           18                   –           147,444
+Total non-current assets                              11,000      155,444
 
 Current assets
-Trade receivables                           18        10,000       20,000
-Cash and cash equivalents                   19       100,000       80,000
+Trade receivables                           19        10,000       20,000
+Cash and cash equivalents                   20       100,000       80,000
 Total current assets                                 110,000      100,000
-Total assets                                         115,000      251,444
+Total assets                                         121,000      255,444
 ACME GROUP INC. Annual Report 2025     103
 """
     bs_p2 = """<!-- page: 104 -->
@@ -404,20 +406,20 @@ CONSOLIDATED STATEMENT OF FINANCIAL POSITION (continued)
 As at 31 December 2025 2024
                                           Note      USD ’000     USD ’000
 Current liabilities
-Trade payables                              20        15,000       25,000
-Other payables                              21        10,000       15,000
+Trade payables                              21        15,000       25,000
+Other payables                              22        10,000       15,000
 Total current liabilities                             25,000       40,000
 Net current assets                                    85,000       60,000
-Total assets less current liabilities                 90,000      211,444
+Total assets less current liabilities                 96,000      215,444
 Non-current liabilities
-Lease liabilities                           22         5,000       11,444
+Lease liabilities                           23         5,000       11,444
 Total non-current liabilities                          5,000       11,444
-Net assets                                            85,000      200,000
+Net assets                                            91,000      204,000
 
 Equity
-Share capital                               23         1,000        1,000
-Reserves                                              84,000      199,000
-Total equity                                          85,000      200,000
+Share capital                               24         1,000        1,000
+Reserves                                              90,000      203,000
+Total equity                                          91,000      204,000
 ACME GROUP INC. Annual Report 2025     104
 """
     tree = extract_pdf_statement_tree(
@@ -430,7 +432,7 @@ ACME GROUP INC. Annual Report 2025     104
         period_end="2025-12-31",
     )
     assert tree is not None
-    assert tree["extractor_version"] == "pdf-layout-4"
+    assert tree["extractor_version"] == "pdf-layout-5"
     bs = tree["statements"]["bs"]
     by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
 
