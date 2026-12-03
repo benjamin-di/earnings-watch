@@ -139,7 +139,7 @@ def extract_databook_balance_sheet_tree(
         if bs_name is None:
             return None
         ws = wb[bs_name]
-        grid = _read_sheet_grid_with_merged_fill(ws, max_rows=250, max_cols=40)
+        grid = _read_sheet_grid_with_merged_fill(ws, max_rows=250, max_cols=80)
         if not grid:
             return None
 
@@ -163,6 +163,7 @@ def extract_databook_balance_sheet_tree(
                     sub_val,
                     is_balance_sheet=True,
                     fy_end_month=fy_end_month,
+                    filed_date=filing_date,
                 )
                 if parsed is not None:
                     found[c_idx] = parsed

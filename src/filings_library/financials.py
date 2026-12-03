@@ -820,6 +820,37 @@ def build_financial_statements(
                 else ("half_year" if fp.startswith("H") else "quarterly"),
             }
 
+    # When rendering a quarterly series that already has interim periods for a fiscal year,
+    # backfill Q4 point-in-time balance sheet / capital instants from FY-end observations
+    # if no explicit Q4 instant exists (e.g. EU bank databooks whose Dec column parses as FY).
+    if periodicity == "quarterly" and interim_keys:
+        interim_years = {_period_sort_key(p)[0] for p in interim_keys}
+        q4_backfills: list[tuple[tuple[str, str, int, str], dict[str, Any]]] = []
+        for (stmt, mkey, fy, fp), obs in collapsed.items():
+            if (
+                fp == "FY"
+                and fy in interim_years
+                and stmt in ("bs", "capital")
+                and str(obs.get("duration") or "") == "instant"
+                and (stmt, mkey, fy, "Q4") not in collapsed
+            ):
+                q4_backfills.append(((stmt, mkey, fy, "Q4"), obs))
+        for slot, obs in q4_backfills:
+            collapsed[slot] = obs
+            _stmt, _mkey, fy, _fp = slot
+            q4_key = format_period_key(fy, "Q4")
+            interim_keys.add(q4_key)
+            pe = sanitize_filed_date(str(obs.get("period_end") or ""))
+            prev_meta = period_meta.get(q4_key)
+            if prev_meta is None or (pe and pe > prev_meta.get("period_end", "")):
+                period_meta[q4_key] = {
+                    "label": q4_key,
+                    "fiscal_year": str(fy),
+                    "fiscal_period": "Q4",
+                    "period_end": pe,
+                    "kind": "quarterly",
+                }
+
     if periodicity == "annual":
         selected_periods = sorted(annual_keys, key=_period_sort_key, reverse=True)[:max_periods]
     elif periodicity == "quarterly":

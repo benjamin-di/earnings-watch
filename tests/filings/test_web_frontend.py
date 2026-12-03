@@ -1136,3 +1136,123 @@ def test_half_year_interim_label_and_empty_periodicity_preserves_toolbar() -> No
         assert.ok(!xbrlEmptyPeriodHtml.includes("No standardized"));
         """
     )
+
+
+def test_quarterly_time_series_grouped_headers_range_slicer_export_and_chart_thinning() -> None:
+    _run_node(
+        """
+        const periods15 = [
+          "2023-Q1", "2023-Q2", "2023-Q3", "2023-Q4",
+          "2024-Q1", "2024-Q2", "2024-Q3", "2024-Q4",
+          "2025-Q1", "2025-Q2", "2025-Q3", "2025-Q4",
+          "2026-Q1", "2026-Q2", "2026-Q3",
+        ];
+        // Slicing: 2y -> 8 newest, 4y -> up to 16 newest, all -> all
+        const asc2y = app.sliceFinancialPeriods(periods15, {}, { order: "asc", range: "2y", isQuarterly: true });
+        assert.equal(asc2y.length, 8);
+        assert.equal(asc2y[0], "2024-Q4");
+        assert.equal(asc2y[7], "2026-Q3");
+
+        const desc2y = app.sliceFinancialPeriods(periods15, {}, { order: "desc", range: "2y", isQuarterly: true });
+        assert.equal(desc2y.length, 8);
+        assert.equal(desc2y[0], "2026-Q3");
+        assert.equal(desc2y[7], "2024-Q4");
+
+        const asc4y = app.sliceFinancialPeriods(periods15, {}, { order: "asc", range: "4y", isQuarterly: true });
+        assert.equal(asc4y.length, 15);
+
+        // Two-tier year-grouped header + FY boundaries + latest column + YTD tag
+        const periodMeta = Object.fromEntries(periods15.map((p) => [p, { period_end: `${p.slice(0, 4)}-09-30` }]));
+        const { theadHtml, colClasses } = app.buildFinancialTableThead(periods15, periodMeta, {
+          labelTitle: "Line Item",
+          order: "asc",
+        });
+        assert.ok(theadHtml.includes('class="fin-year-group-row" data-export-skip="1"'));
+        assert.ok(theadHtml.includes('colspan="4"'));
+        assert.ok(theadHtml.includes("2026 <span class=\\"fin-ytd-tag\\">YTD</span>"));
+        assert.ok(theadHtml.includes('data-export-label="2026-Q3"'));
+        assert.ok(colClasses[4].includes("fin-fy-start")); // 2024-Q1
+        assert.ok(colClasses[14].includes("fin-col-latest")); // 2026-Q3
+
+        // Export-safe tableToDelimited skips year-group row and uses canonical data-export-label
+        const fakeTable = {
+          querySelector(sel) {
+            if (sel === "tr[data-export-skip='1'] th[rowspan]") return { textContent: "Line Item" };
+            return null;
+          },
+          querySelectorAll(sel) {
+            if (sel !== "tr") return [];
+            return [
+              { dataset: { exportSkip: "1" }, classList: { contains: () => false }, querySelectorAll: () => [] },
+              {
+                dataset: {},
+                classList: { contains: (c) => c === "fin-subperiod-row" },
+                querySelectorAll: () => [
+                  { dataset: { exportLabel: "2025-Q4" }, textContent: "Q4" },
+                  { dataset: { exportLabel: "2026-Q1" }, textContent: "Q1" },
+                ],
+              },
+              {
+                dataset: {},
+                classList: { contains: () => false },
+                querySelectorAll: () => [
+                  { dataset: {}, textContent: "Total assets" },
+                  { dataset: {}, textContent: "72,297" },
+                  { dataset: {}, textContent: "71,675" },
+                ],
+              },
+            ];
+          },
+        };
+        const csv = app.tableToDelimited(fakeTable, ",");
+        assert.equal(csv, 'Line Item,2025-Q4,2026-Q1\\nTotal assets,"72,297","71,675"');
+
+        // Chart x-axis label thinning for 15Q series (<= 9 x-labels, includes first and last)
+        const vals = Object.fromEntries(periods15.map((p, i) => [p, { val: (50 + i) * 1e9, unit: "EUR" }]));
+        const chartSvg = app.renderFinancialsChartSvg(
+          [{ key: "assets", label: "Total assets", values: vals, unit: "EUR" }],
+          periods15,
+          ["assets"]
+        );
+        const xTexts = [...chartSvg.matchAll(/<text[^>]+y="162"[^>]*>([^<]+)<\\/text>/g)].map((m) => m[1]);
+        assert.ok(xTexts.length >= 4 && xTexts.length <= 9, `expected thinned labels, got ${xTexts.length}`);
+        assert.equal(xTexts[0], "2023-Q1");
+        assert.equal(xTexts[xTexts.length - 1], "2026-Q3");
+
+        // Pane renders range select, dense table, auto-scroll-right, and empty-quarterly CTA
+        const ar15 = {
+          has_as_reported: true,
+          available_statements: ["bs"],
+          periodicity: "quarterly",
+          title: "Consolidated Balance Sheet",
+          scale_label: "€ in millions",
+          periods: periods15,
+          period_meta: periodMeta,
+          rows: [{ concept: "databook:bs:assets", label: "Total assets", depth: 1, is_abstract: false, is_total: true, values: vals }],
+          checks: [],
+        };
+        const paneHtml = app.renderCompanyFinancialsPaneHtml({
+          activeComp: { source_key: "synth-bank", has_as_reported: true, has_company_facts: true, period_scheme: "calendar-q" },
+          selectedCompany: "synth-bank",
+          subtab: "bs",
+          ar: ar15,
+          arPeriodicity: "quarterly",
+          order: "asc",
+          range: "4y",
+        });
+        assert.ok(paneHtml.includes('id="fin-range-select"'));
+        assert.ok(paneHtml.includes("fin-table-dense"));
+        assert.ok(paneHtml.includes('data-fin-autoscroll="right"'));
+        assert.ok(paneHtml.includes("max_periods=20"));
+
+        const emptyQArHtml = app.renderCompanyFinancialsPaneHtml({
+          activeComp: { source_key: "synth-bank", has_as_reported: true, has_company_facts: true, period_scheme: "calendar-q" },
+          selectedCompany: "synth-bank",
+          subtab: "pnl",
+          ar: { has_as_reported: true, available_statements: ["pnl", "bs"], periodicity: "quarterly", periods: [], rows: [], period_meta: {}, checks: [] },
+          arPeriodicity: "quarterly",
+        });
+        assert.ok(emptyQArHtml.includes('data-jump-standardized-q="1"'));
+        assert.ok(emptyQArHtml.includes("View Standardized (Quarterly)"));
+        """
+    )

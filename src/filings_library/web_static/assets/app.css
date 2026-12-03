@@ -1126,6 +1126,60 @@ mark.hit.current-hit {
   z-index: 4;
   background: var(--raised);
 }
+.fin-table .fin-year-group {
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 5px 6px 4px;
+  color: var(--ink);
+  border-bottom: 1px solid var(--rule);
+}
+.fin-table .fin-subperiod-row th {
+  padding-top: 4px;
+  padding-bottom: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.fin-ytd-tag {
+  display: inline-block;
+  margin-left: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 650;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.fin-table .fin-fy-start {
+  border-left: 1px solid color-mix(in srgb, var(--ink-3) 40%, var(--rule));
+}
+.fin-table .fin-col-latest {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.fin-table thead th.fin-col-latest {
+  background: color-mix(in srgb, var(--accent) 10%, var(--raised));
+  color: var(--ink);
+}
+.fin-table-dense th,
+.fin-table-dense td {
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+.fin-table-dense th:first-child,
+.fin-table-dense td:first-child {
+  min-width: 185px;
+  max-width: 250px;
+}
+.table-scroll.is-scrolled-x .fin-table th:first-child,
+.table-scroll.is-scrolled-x .fin-table td:first-child {
+  box-shadow: 4px 0 8px -2px rgba(0, 0, 0, 0.28);
+}
+.fin-range-select {
+  appearance: auto;
+  cursor: pointer;
+  padding-right: 6px;
+}
 .fin-table tbody tr:hover td { background: var(--hover); }
 .fin-table tbody tr:hover td:first-child { background: var(--hover); }
 .fin-table tr:last-child td { border-bottom: none; }

@@ -511,7 +511,7 @@ class FilingsService:
         include_kpis: bool = True,
     ) -> dict[str, Any]:
         """Synchronous core for `statements()`; caller holds scope and DB lifecycle."""
-        bounded_periods = max(1, min(int(max_periods), 20))
+        bounded_periods = max(1, min(int(max_periods), 24))
         raw_p = str(periodicity).strip().lower()
         norm_periodicity: PeriodicityKind = (
             "combined"
@@ -651,7 +651,7 @@ class FilingsService:
                         periodicity="quarterly",
                         fy_end_month=company.fy_end_month if company else 12,
                         period_scheme=company.period_scheme if company else "calendar-q",
-                        max_periods=8,
+                        max_periods=16,
                     )
                     quarterly_bridge = extract_bank_equity_bridge_from_bs_tree(bs_quarterly)
                     for pkey, bval in quarterly_bridge.items():
@@ -708,14 +708,18 @@ class FilingsService:
         *,
         periodicity: PeriodicityKind = "combined",
         template: Literal["auto", "corporate", "bank"] = "auto",
+        max_periods: int | None = None,
     ) -> tuple[str, bytes]:
         """Build a 3-tab `.xlsx` workbook (`Statements`, `Checks`, `Lineage`) for one authorized issuer."""
+        effective_periods = (
+            max_periods if max_periods is not None else (20 if periodicity == "quarterly" else 12)
+        )
         payload = await self.statements(
             person,
             source_key,
             periodicity=periodicity,
             template=template,
-            max_periods=12,
+            max_periods=effective_periods,
         )
         ticker = str(payload.get("ticker") or payload.get("source_key") or "company")
         safe_slug = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in ticker)
@@ -741,7 +745,7 @@ class FilingsService:
         from filings_library.statement_stitcher import stitch_as_reported_statement
 
         allowed = await self._allowed_keys(person)
-        bounded_periods = max(1, min(int(max_periods), 16))
+        bounded_periods = max(1, min(int(max_periods), 24))
 
         def _query() -> dict[str, Any]:
             resolved = self._resolve_identifier_sync(allowed, source_key)
@@ -782,10 +786,14 @@ class FilingsService:
         *,
         periodicity: Literal["annual", "quarterly", "interim"] = "annual",
         cf_mode: Literal["ytd", "standalone"] = "ytd",
+        max_periods: int | None = None,
     ) -> tuple[str, bytes]:
         """Build a multi-tab As-Reported `.xlsx` workbook (`Income Statement`, `Balance Sheet`, `Cash Flow`, `Tie-Out Checks`)."""
         from filings_library.xlsx_export import build_as_reported_xlsx
 
+        effective_periods = (
+            max_periods if max_periods is not None else (20 if periodicity == "quarterly" else 10)
+        )
         by_stmt: dict[str, dict[str, Any]] = {}
         ticker = source_key
         name = source_key
@@ -796,7 +804,7 @@ class FilingsService:
                 statement=sk,  # type: ignore[arg-type]
                 periodicity=periodicity,
                 cf_mode=cf_mode,
-                max_periods=10,
+                max_periods=effective_periods,
             )
             by_stmt[sk] = payload
             ticker = str(payload.get("ticker") or payload.get("source_key") or ticker)

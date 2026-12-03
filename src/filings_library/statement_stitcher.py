@@ -436,10 +436,42 @@ def stitch_as_reported_statement(
                 anchor_tree = t
                 break
     elif periodicity == "quarterly":
+        matched_q_anchor = False
         for t in ordered_trees:
             if _classify_tree_family(t) in ("quarterly_report", "interim_report"):
                 anchor_tree = t
+                matched_q_anchor = True
                 break
+        if not matched_q_anchor:
+            for t in ordered_trees:
+                if _classify_tree_family(t) == "databook":
+                    anchor_tree = t
+                    break
+
+    def _tree_taxonomy(t: Mapping[str, Any]) -> str:
+        method = str(t.get("source_method") or "").strip().lower()
+        if method == "databook_xlsx":
+            return "databook"
+        if method == "pdf_layout":
+            return "pdf"
+        if method == "sec_html_table":
+            return "html"
+        if method in ("sec_xbrl", "esef_xbrl"):
+            return "xbrl"
+        stmt_rows = (t.get("statements") or {}).get(statement, {}).get("rows") or ()
+        for sr in stmt_rows:
+            c = str(sr.get("concept") or "")
+            if c.startswith("databook:"):
+                return "databook"
+            if c.startswith("pdf:"):
+                return "pdf"
+            if c.startswith("html:"):
+                return "html"
+            if c:
+                return "xbrl"
+        return "xbrl"
+
+    anchor_taxonomy = _tree_taxonomy(anchor_tree)
 
     anchor_stmt = anchor_tree["statements"][statement]
     title = str(anchor_stmt.get("title") or "")
@@ -498,6 +530,7 @@ def stitch_as_reported_statement(
 
     for tree in ordered_trees:
         stmt_block = tree["statements"][statement]
+        tree_tax = _tree_taxonomy(tree)
         form_type = str(tree.get("form_type") or "")
         form_family = _classify_tree_family(tree)
         fam_prio = _form_family_priority(form_family)
@@ -611,6 +644,7 @@ def stitch_as_reported_statement(
                 if cand is None:
                     cand = {
                         "rank": pm_rank,
+                        "taxonomy": tree_tax,
                         "cells": {},
                         "cell_end": {},
                         "meta": {
@@ -647,12 +681,20 @@ def stitch_as_reported_statement(
 
     # Resolve single-filing coverage-based owner (V2) per period column:
     # highest-ranked filing with >= 80% of the widest cell coverage for that period.
+    # In quarterly mode, prefer candidates sharing the anchor tree's taxonomy so an
+    # annual ESEF/XBRL filing cannot steal Q4 from a databook/PDF quarterly series
+    # and split every row into an incompatible checkerboard.
     for pkey, docs_for_p in period_doc_candidates.items():
         if not docs_for_p:
             continue
-        max_cells = max(len(c["cells"]) for c in docs_for_p.values())
+        pool = list(docs_for_p.values())
+        if periodicity == "quarterly":
+            coherent = [c for c in pool if c.get("taxonomy") == anchor_taxonomy]
+            if coherent:
+                pool = coherent
+        max_cells = max(len(c["cells"]) for c in pool)
         min_required = max(1, math.ceil(0.80 * max_cells))
-        eligible = [c for c in docs_for_p.values() if len(c["cells"]) >= min_required]
+        eligible = [c for c in pool if len(c["cells"]) >= min_required]
         winner = max(eligible, key=lambda c: (c["rank"], len(c["cells"])))
         for row_idx, cell_obj in winner["cells"].items():
             rows_out[row_idx]["values"][pkey] = cell_obj
@@ -726,6 +768,13 @@ def stitch_as_reported_statement(
         kept_period_keys = [p for p, cnt in col_counts.items() if cnt >= min_col_cells]
     else:
         kept_period_keys = list(period_meta_map.keys())
+
+    # Suppress annual-only Balance Sheets in quarterly mode: do not relabel FY-only
+    # filings as Q4 when zero Q1/Q2/Q3/H1 interim periods exist.
+    if statement == "bs" and periodicity == "quarterly":
+        has_non_q4 = any(not re.search(r"-Q4\b", p) for p in kept_period_keys)
+        if not has_non_q4:
+            kept_period_keys = []
 
     # Select top max_periods newest first
     all_periods = sorted(kept_period_keys, key=_period_sort_key, reverse=True)

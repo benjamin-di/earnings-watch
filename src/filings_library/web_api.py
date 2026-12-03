@@ -590,6 +590,15 @@ def build_web_routes(
             return _json({"error": "not_found"}, 404)
         return _json(result)
 
+    def _parse_max_periods(raw: str | None, *, default: int, cap: int = 24) -> int:
+        if raw is None or not raw.strip():
+            return default
+        try:
+            parsed = int(raw.strip())
+        except ValueError:
+            return default
+        return max(1, min(parsed, cap))
+
     async def _api_company_facts(request: Request) -> Response:
         subject, _, err = _require_subject_api(request)
         if err is not None or subject is None:
@@ -607,13 +616,17 @@ def build_web_routes(
             if raw_template == "bank"
             else ("corporate" if raw_template == "corporate" else "auto")
         )
+        max_periods = _parse_max_periods(
+            request.query_params.get("max_periods"),
+            default=20 if periodicity == "quarterly" else 10,
+        )
         try:
             result = await service.statements(
                 subject,
                 source_key,
                 periodicity=periodicity,
                 template=template,
-                max_periods=10,
+                max_periods=max_periods,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
@@ -632,11 +645,16 @@ def build_web_routes(
             if raw_periodicity == "annual"
             else ("quarterly" if raw_periodicity == "quarterly" else "combined")
         )
+        max_periods = _parse_max_periods(
+            request.query_params.get("max_periods"),
+            default=20 if periodicity == "quarterly" else 12,
+        )
         try:
             filename, xlsx_bytes = await service.export_financials_xlsx(
                 subject,
                 source_key,
                 periodicity=periodicity,
+                max_periods=max_periods,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
@@ -670,6 +688,10 @@ def build_web_routes(
         cf_mode: Literal["ytd", "standalone"] = (
             "standalone" if raw_cf_mode == "standalone" else "ytd"
         )
+        max_periods = _parse_max_periods(
+            request.query_params.get("max_periods"),
+            default=16 if periodicity == "quarterly" else 8,
+        )
         try:
             result = await service.as_reported_statements(
                 subject,
@@ -677,7 +699,7 @@ def build_web_routes(
                 statement=statement,
                 periodicity=periodicity,
                 cf_mode=cf_mode,
-                max_periods=8,
+                max_periods=max_periods,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
@@ -700,12 +722,17 @@ def build_web_routes(
         cf_mode: Literal["ytd", "standalone"] = (
             "standalone" if raw_cf_mode == "standalone" else "ytd"
         )
+        max_periods = _parse_max_periods(
+            request.query_params.get("max_periods"),
+            default=20 if periodicity == "quarterly" else 10,
+        )
         try:
             filename, xlsx_bytes = await service.export_as_reported_xlsx(
                 subject,
                 source_key,
                 periodicity=periodicity,
                 cf_mode=cf_mode,
+                max_periods=max_periods,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)

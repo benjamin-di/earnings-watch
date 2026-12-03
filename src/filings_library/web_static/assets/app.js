@@ -138,6 +138,14 @@ const state = {
       return "asc";
     }
   })(), // "asc" (Old->New) | "desc" (New->Old)
+  companyFinRange: (() => {
+    try {
+      const saved = typeof localStorage !== "undefined" ? localStorage.getItem("earnings_watch_fin_range") : null;
+      return saved === "2y" || saved === "all" ? saved : "4y";
+    } catch {
+      return "4y";
+    }
+  })(), // "2y" (8Q) | "4y" (16Q) | "all"
   companyFinInlineYoy: false,
   companyFinChartKeys: [],
   companyAsReported: null,
@@ -566,20 +574,28 @@ export function renderMarkdown(md, query = "", sectionTitle = "") {
   return out.join("\n");
 }
 
-function tableToDelimited(tableEl, delim) {
+export function tableToDelimited(tableEl, delim) {
   const rows = [...tableEl.querySelectorAll("tr")];
+  const groupLabelCell = tableEl.querySelector("tr[data-export-skip='1'] th[rowspan]");
+  const groupLabelText = groupLabelCell ? groupLabelCell.textContent.trim() : "";
   return rows
-    .map((tr) =>
-      [...tr.querySelectorAll("th,td")]
-        .map((cell) => {
-          const text = cell.textContent.trim();
+    .filter((tr) => tr.dataset?.exportSkip !== "1")
+    .map((tr) => {
+      const cells = [...tr.querySelectorAll("th,td")].map(
+        (cell) => cell.dataset?.exportLabel || cell.textContent.trim()
+      );
+      if (tr.classList?.contains("fin-subperiod-row") && groupLabelText) {
+        cells.unshift(groupLabelText);
+      }
+      return cells
+        .map((text) => {
           if (delim === "," && (text.includes(",") || text.includes('"') || text.includes("\n"))) {
             return `"${text.replace(/"/g, '""')}"`;
           }
           return text;
         })
-        .join(delim)
-    )
+        .join(delim);
+    })
     .join("\n");
 }
 
@@ -999,6 +1015,119 @@ export function companyFactsRequestUrl(sourceKey, periodicity = "annual") {
   return `/api/companies/${encodeURIComponent(sourceKey)}/facts?periodicity=${encodeURIComponent(norm)}`;
 }
 
+export function sliceFinancialPeriods(
+  periods,
+  periodMeta = {},
+  { order = "asc", range = "4y", isQuarterly = false } = {}
+) {
+  const sorted = sortFinancialPeriods(periods, periodMeta, order);
+  if (!isQuarterly || range === "all") return sorted;
+  const limit = range === "2y" ? 8 : 16;
+  if (sorted.length <= limit) return sorted;
+  return order === "desc" ? sorted.slice(0, limit) : sorted.slice(-limit);
+}
+
+export function buildFinancialTableThead(
+  periods,
+  periodMeta = {},
+  { labelTitle = "Line Item", order = "asc", warnByPeriod = {}, showTieout = false } = {}
+) {
+  const parsed = periods.map((p) => {
+    const m = /^(\d{4})-(Q[1-4]|H[12])(.*)$/i.exec(String(p || "").trim());
+    return m
+      ? { raw: p, year: m[1], sub: `${m[2].toUpperCase()}${m[3] || ""}` }
+      : { raw: p, year: "", sub: String(p || "") };
+  });
+  const groupedCount = parsed.filter((x) => x.year).length;
+  const useTwoTier = groupedCount >= 2;
+  const latestIdx = periods.length ? (order === "desc" ? 0 : periods.length - 1) : -1;
+
+  const colClasses = parsed.map((item, i) => {
+    const cls = [];
+    if (useTwoTier && i > 0 && item.year && item.year !== parsed[i - 1].year) {
+      cls.push("fin-fy-start");
+    }
+    if (i === latestIdx && periods.length > 1) {
+      cls.push("fin-col-latest");
+    }
+    return cls.join(" ");
+  });
+
+  if (!useTwoTier) {
+    const headerCells = periods
+      .map((p, i) => {
+        const meta = periodMeta[p] || {};
+        const pe = meta.period_end || "";
+        const tie = showTieout ? meta.tie_out : null;
+        const warnList = warnByPeriod[p] || [];
+        const badge =
+          tie === "pass"
+            ? ` <span class="fin-tieout-pass" title="All calculation subtotals reconcile">✓</span>`
+            : tie === "warn"
+              ? ` <span class="fin-tieout-warn" title="${esc(warnList.join("; ") || "Subtotal check warning")}">⚠</span>`
+              : "";
+        const clsAttr = colClasses[i] ? ` class="${colClasses[i]}"` : "";
+        return `<th${clsAttr} data-export-label="${esc(p)}">${esc(p)}${badge}${pe ? `<div class="xbrl-sub">${esc(pe)}</div>` : ""}</th>`;
+      })
+      .join("");
+    return {
+      theadHtml: `<thead><tr><th>${esc(labelTitle)}</th>${headerCells}</tr></thead>`,
+      colClasses,
+    };
+  }
+
+  // Group contiguous columns sharing the same fiscal year
+  const runs = [];
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
+    const prev = runs[runs.length - 1];
+    if (prev && prev.year === item.year) {
+      prev.count += 1;
+      prev.subs.push(item.sub);
+    } else {
+      runs.push({ year: item.year, count: 1, subs: [item.sub], startIdx: i });
+    }
+  }
+  const newestYear = parsed.reduce((mx, x) => (x.year && x.year > mx ? x.year : mx), "");
+  const yearCells = runs
+    .map((run, idx) => {
+      const isYtd =
+        Boolean(run.year) &&
+        run.year === newestYear &&
+        run.count < 4 &&
+        !run.subs.some((s) => s.startsWith("Q4") || s.startsWith("H2"));
+      const cls = ["fin-year-group", idx > 0 && run.year ? "fin-fy-start" : ""]
+        .filter(Boolean)
+        .join(" ");
+      return `<th colspan="${run.count}" class="${cls}">${esc(run.year || "—")}${isYtd ? ' <span class="fin-ytd-tag">YTD</span>' : ""}</th>`;
+    })
+    .join("");
+
+  const subCells = parsed
+    .map((item, i) => {
+      const p = item.raw;
+      const meta = periodMeta[p] || {};
+      const pe = meta.period_end || "";
+      const tie = showTieout ? meta.tie_out : null;
+      const warnList = warnByPeriod[p] || [];
+      const badge =
+        tie === "pass"
+          ? ` <span class="fin-tieout-pass" title="All calculation subtotals reconcile">✓</span>`
+          : tie === "warn"
+            ? ` <span class="fin-tieout-warn" title="${esc(warnList.join("; ") || "Subtotal check warning")}">⚠</span>`
+            : "";
+      const tip = `${p}${pe ? ` · ${pe}` : ""}`;
+      const clsAttr = colClasses[i] ? ` class="${colClasses[i]}"` : "";
+      return `<th${clsAttr} data-export-label="${esc(p)}" title="${esc(tip)}">${esc(item.sub)}${badge}</th>`;
+    })
+    .join("");
+
+  return {
+    theadHtml: `<thead><tr class="fin-year-group-row" data-export-skip="1"><th rowspan="2" class="fin-col-label">${esc(labelTitle)}</th>${yearCells}</tr><tr class="fin-subperiod-row">${subCells}</tr></thead>`,
+    colClasses,
+  };
+}
+
 const PERIOD_SUB_ORDINAL = { Q1: 1, Q2: 2, H1: 2, Q3: 3, Q4: 4, H2: 4, FY: 5 };
 
 export function sortFinancialPeriods(periods, periodMeta = {}, order = "asc") {
@@ -1184,8 +1313,13 @@ export function renderFinancialsChartSvg(rows, periods, selectedKeys, { scaleLab
       .join("");
   }
 
+  const labelStep = nP > 10 ? Math.ceil(nP / 8) : 1;
   const xLabels = chartPeriods
     .map((p, i) => {
+      const isLast = i === nP - 1;
+      const isStep = i % labelStep === 0;
+      const tooCloseToLast = !isLast && nP - 1 - i < Math.ceil(labelStep / 2);
+      if (labelStep > 1 && !isLast && (!isStep || tooCloseToLast)) return "";
       const cx = padL + i * slotW + slotW / 2;
       return `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--ink-3)" font-size="10">${esc(p)}</text>`;
     })
@@ -1536,10 +1670,11 @@ export function renderRatiosValuationPaneHtml(
 
 export function renderAsReportedTableHtml(
   data,
-  { metricMode = "values", order = "asc", inlineYoy = false, chartKeys = [] } = {}
+  { metricMode = "values", order = "asc", range = "4y", inlineYoy = false, chartKeys = [] } = {}
 ) {
   const rawPeriods = Array.isArray(data?.periods) ? data.periods : [];
-  const periods = sortFinancialPeriods(rawPeriods, data?.period_meta, order);
+  const isQuarterly = data?.periodicity === "quarterly" || data?.periodicity === "interim";
+  const periods = sliceFinancialPeriods(rawPeriods, data?.period_meta, { order, range, isQuarterly });
   const periodMeta = data?.period_meta || {};
   const rows = Array.isArray(data?.rows) ? data.rows : [];
   const checks = Array.isArray(data?.checks) ? data.checks : [];
@@ -1560,21 +1695,13 @@ export function renderAsReportedTableHtml(
     }
   }
 
-  const headerCells = periods
-    .map((p) => {
-      const meta = periodMeta[p] || {};
-      const pe = meta.period_end || "";
-      const tie = meta.tie_out;
-      const warnList = warnByPeriod[p] || [];
-      const badge =
-        tie === "pass"
-          ? `<span class="fin-tieout-pass" title="All calculation subtotals reconcile">✓</span>`
-          : tie === "warn"
-            ? `<span class="fin-tieout-warn" title="${esc(warnList.join("; ") || "Subtotal check warning")}">⚠</span>`
-            : "";
-      return `<th>${esc(p)} ${badge}${pe ? `<div class="xbrl-sub">${esc(pe)}</div>` : ""}</th>`;
-    })
-    .join("");
+  const { theadHtml, colClasses } = buildFinancialTableThead(periods, periodMeta, {
+    labelTitle: "Line Item",
+    order,
+    warnByPeriod,
+    showTieout: true,
+  });
+  const denseCls = periods.length > 8 ? " fin-table-dense" : "";
 
   const bodyRows = rows
     .map((r) => {
@@ -1589,11 +1716,12 @@ export function renderAsReportedTableHtml(
         .filter(Boolean)
         .join(" ");
       const cellsHtml = periods
-        .map((p) => {
+        .map((p, colIdx) => {
           const cell = r.values?.[p];
-          if (!cell) return `<td class="fin-num">—</td>`;
+          const extraColCls = colClasses[colIdx] ? ` ${colClasses[colIdx]}` : "";
+          if (!cell) return `<td class="fin-num${extraColCls}">—</td>`;
           let txt = "—";
-          let numCls = "fin-num";
+          let numCls = `fin-num${extraColCls}`;
           if (metricMode === "pct_rev") {
             txt = cell.pct_of_rev != null ? `${Number(cell.pct_of_rev).toFixed(1)}%` : "—";
           } else if (metricMode === "yoy") {
@@ -1638,9 +1766,9 @@ export function renderAsReportedTableHtml(
   return `
     ${chartHtml}
     <div class="table-card">
-      <div class="table-scroll">
-        <table class="fin-table fin-as-reported" id="company-xbrl-table">
-          <thead><tr><th>Line Item</th>${headerCells}</tr></thead>
+      <div class="table-scroll" data-fin-autoscroll="${order === "asc" ? "right" : "left"}">
+        <table class="fin-table fin-as-reported${denseCls}" id="company-xbrl-table">
+          ${theadHtml}
           <tbody>${bodyRows}</tbody>
         </table>
       </div>
@@ -1668,6 +1796,7 @@ export function renderCompanyFinancialsPaneHtml({
   factsPeriodicity = "annual",
   valuation = null,
   order = "asc",
+  range = "4y",
   inlineYoy = false,
   chartKeys = [],
 } = {}) {
@@ -1679,8 +1808,17 @@ export function renderCompanyFinancialsPaneHtml({
   const interimLabel = isHalfYear ? "Interim" : "Quarterly";
 
   const normOrder = order === "desc" ? "desc" : "asc";
+  const normRange = range === "2y" || range === "all" ? range : "4y";
   const normInlineYoy = Boolean(inlineYoy);
   const normChartKeys = Array.isArray(chartKeys) ? chartKeys : [];
+  const rangeSelectHtml = (totalPeriods, isQuarterly) =>
+    isQuarterly && totalPeriods > 8
+      ? `<select class="btn btn-xs fin-range-select" id="fin-range-select" aria-label="Time range" title="Quarterly time range">
+           <option value="2y"${normRange === "2y" ? " selected" : ""}>2Y (8Q)</option>
+           <option value="4y"${normRange === "4y" ? " selected" : ""}>4Y (16Q)</option>
+           <option value="all"${normRange === "all" ? " selected" : ""}>All (${totalPeriods}Q)</option>
+         </select>`
+      : "";
   const orderToggleHtml = `
     <div class="seg-group" role="group" aria-label="Column order">
       <button type="button" class="btn btn-xs${normOrder === "asc" ? " btn-primary" : ""}" data-fin-order="asc" title="Oldest to newest (left to right)">Old → New</button>
@@ -1727,7 +1865,9 @@ export function renderCompanyFinancialsPaneHtml({
         subtab !== "pnl" && arMetricMode === "pct_rev"
           ? "values"
           : arMetricMode || "values";
-      const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/as-reported.xlsx?periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
+      const arPeriodsCount = Array.isArray(ar?.periods) ? ar.periods.length : 0;
+      const arRowsCount = Array.isArray(ar?.rows) ? ar.rows.length : 0;
+      const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/as-reported.xlsx?periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}${periodicity === "quarterly" ? "&max_periods=20" : ""}`;
       const cfToggleHtml =
         subtab === "cf" && periodicity === "quarterly" && !isHalfYear
           ? `
@@ -1748,12 +1888,17 @@ export function renderCompanyFinancialsPaneHtml({
       const subtitleParts = [ar.title || "As-Reported Statement"];
       if (ar.scale_label) subtitleParts.push(ar.scale_label);
       subtitleParts.push("Click any figure for source filing · ▤ to chart");
+      const emptyStdCta =
+        (!arPeriodsCount || !arRowsCount) && periodicity === "quarterly" && hasCompanyFacts
+          ? `<div class="empty-state">No as-reported ${esc(isHalfYear ? "interim" : "quarterly")} data for this statement yet.<div style="margin-top:10px;"><button type="button" class="btn btn-xs btn-primary" data-jump-standardized-q="1">View Standardized (Quarterly) →</button></div></div>`
+          : null;
       return `
         ${subtabsHtml}
         <div class="xbrl-inline-bar">
           <div class="doc-sub">${esc(subtitleParts.join(" · "))}</div>
           <div class="toolbar-actions">
             ${periodicityToggleHtml}
+            ${rangeSelectHtml(arPeriodsCount, periodicity === "quarterly")}
             ${cfToggleHtml}
             ${metricToggleHtml}
             ${orderToggleHtml}
@@ -1762,7 +1907,7 @@ export function renderCompanyFinancialsPaneHtml({
             <button type="button" class="btn btn-xs" id="company-xbrl-copy-tsv">Copy Excel</button>
           </div>
         </div>
-        ${renderAsReportedTableHtml(ar, { metricMode, order: normOrder, inlineYoy: normInlineYoy, chartKeys: normChartKeys })}
+        ${emptyStdCta || renderAsReportedTableHtml(ar, { metricMode, order: normOrder, range: normRange, inlineYoy: normInlineYoy, chartKeys: normChartKeys })}
       `;
     }
     if (availStmts.length > 0 || !hasCompanyFacts) {
@@ -1819,7 +1964,11 @@ export function renderCompanyFinancialsPaneHtml({
     return `${subtabsHtml}${arErrorBanner}<div class="empty-state">No standardized ${periodicity} facts found for this issuer.</div>`;
   }
   const rawPeriods = f.periods || [];
-  const periods = sortFinancialPeriods(rawPeriods, f.period_meta, normOrder);
+  const periods = sliceFinancialPeriods(rawPeriods, f.period_meta, {
+    order: normOrder,
+    range: normRange,
+    isQuarterly: periodicity === "quarterly",
+  });
   const periodMeta = f.period_meta || {};
   const rows = f.rows || [];
   const checks = f.checks || [];
@@ -1831,12 +1980,18 @@ export function renderCompanyFinancialsPaneHtml({
       : periodicity === "quarterly"
         ? "Quarterly"
         : "Annual";
-  const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}`;
+  const xlsxUrl = `/api/companies/${encodeURIComponent(selectedCompany)}/financials.xlsx?periodicity=${encodeURIComponent(periodicity)}${periodicity === "quarterly" ? "&max_periods=20" : ""}`;
   const warnBanner = warnChecks.length
     ? `<div class="doc-sub" style="color:var(--warn, #d97706);margin-bottom:8px;">Check warning: ${esc(warnChecks.map((c) => c.message).join(" · "))}</div>`
     : "";
   const chartHtml = renderFinancialsChartSvg(rows, periods, normChartKeys);
   const chartSet = new Set(normChartKeys);
+  const { theadHtml: stdTheadHtml, colClasses: stdColClasses } = buildFinancialTableThead(
+    periods,
+    periodMeta,
+    { labelTitle: "Metric", order: normOrder }
+  );
+  const stdDenseCls = periods.length > 8 ? " fin-table-dense" : "";
   return `
     ${subtabsHtml}
     ${arErrorBanner}
@@ -1844,6 +1999,7 @@ export function renderCompanyFinancialsPaneHtml({
       <div class="doc-sub">${periodLabel} ${tmpl} financials · Click any figure for source filing · ▤ to chart</div>
       <div class="toolbar-actions">
         ${toggleHtml}
+        ${rangeSelectHtml(rawPeriods.length, periodicity === "quarterly")}
         ${orderToggleHtml}
         ${
           rows.length
@@ -1860,16 +2016,9 @@ export function renderCompanyFinancialsPaneHtml({
       rows.length
         ? `
     <div class="table-card">
-      <div class="table-scroll">
-        <table class="fin-table" id="company-xbrl-table">
-          <thead>
-            <tr><th>Metric</th>${periods
-              .map((p) => {
-                const pe = periodMeta[p]?.period_end || "";
-                return `<th>${esc(p)}${pe ? `<div class="xbrl-sub">${esc(pe)}</div>` : ""}</th>`;
-              })
-              .join("")}</tr>
-          </thead>
+      <div class="table-scroll" data-fin-autoscroll="${normOrder === "asc" ? "right" : "left"}">
+        <table class="fin-table${stdDenseCls}" id="company-xbrl-table">
+          ${stdTheadHtml}
           <tbody>
             ${rows
               .map((r) => {
@@ -1881,9 +2030,10 @@ export function renderCompanyFinancialsPaneHtml({
               <tr class="${isCharted ? "fin-row-charted" : ""}">
                 <td title="${esc(labelTitle)}"><span class="fin-label-wrap"><button type="button" class="fin-chart-btn${isCharted ? " active" : ""}" data-chart-row="${esc(rKey)}" title="Plot on chart">▤</button><span><strong>${esc(r.label)}</strong><span class="xbrl-sub"> · ${esc(secLabel)}</span></span></span></td>
                 ${periods
-                  .map((p) => {
+                  .map((p, colIdx) => {
                     const cell = r.values[p];
-                    if (!cell) return `<td>—</td>`;
+                    const clsAttr = stdColClasses[colIdx] ? ` class="${stdColClasses[colIdx]}"` : "";
+                    if (!cell) return `<td${clsAttr}>—</td>`;
                     const txt = formatNumber(cell.val, cell.unit);
                     const badge =
                       cell.verification_status && cell.verification_status !== "verified"
@@ -1897,8 +2047,8 @@ export function renderCompanyFinancialsPaneHtml({
                         ? String(cell.locator)
                         : "";
                     return cell.document_id
-                      ? `<td><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}>${esc(txt + badge)}</button></td>`
-                      : `<td title="${esc(title)}">${esc(txt + badge)}</td>`;
+                      ? `<td${clsAttr}><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}>${esc(txt + badge)}</button></td>`
+                      : `<td${clsAttr} title="${esc(title)}">${esc(txt + badge)}</td>`;
                   })
                   .join("")}
               </tr>
@@ -1942,6 +2092,7 @@ function renderCompanyFinancialsPane() {
     factsPeriodicity: state.companyFactsPeriodicity,
     valuation: state.companyMarket?.valuation || null,
     order: state.companyFinOrder,
+    range: state.companyFinRange,
     inlineYoy: state.companyFinInlineYoy,
     chartKeys: state.companyFinChartKeys,
   });
@@ -2693,6 +2844,38 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
       }
     });
   });
+  matrixPane.querySelector("#fin-range-select")?.addEventListener("change", (e) => {
+    const raw = e.target?.value;
+    const next = raw === "2y" || raw === "all" ? raw : "4y";
+    if (next === state.companyFinRange) return;
+    state.companyFinRange = next;
+    try {
+      localStorage.setItem("earnings_watch_fin_range", next);
+    } catch {
+      // Ignore storage restrictions.
+    }
+    renderCompaniesView();
+  });
+  matrixPane.querySelectorAll("[data-jump-standardized-q]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.companyFinSubtab = "standardized";
+      state.companyFactsPeriodicity = "quarterly";
+      state.companyFinChartKeys = [];
+      if (state.selectedCompany) {
+        loadCompanyFactsForTab(state.selectedCompany);
+      }
+    });
+  });
+  matrixPane.querySelectorAll(".table-scroll[data-fin-autoscroll]").forEach((scrollEl) => {
+    const syncShadow = () => {
+      scrollEl.classList.toggle("is-scrolled-x", scrollEl.scrollLeft > 2);
+    };
+    scrollEl.addEventListener("scroll", syncShadow, { passive: true });
+    if (scrollEl.dataset.finAutoscroll === "right" && scrollEl.scrollWidth > scrollEl.clientWidth) {
+      scrollEl.scrollLeft = scrollEl.scrollWidth - scrollEl.clientWidth;
+    }
+    syncShadow();
+  });
   matrixPane.querySelectorAll("[data-fin-order]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.finOrder === "desc" ? "desc" : "asc";
@@ -3349,7 +3532,8 @@ async function loadCompanyFinancialsForTab(
   const reqId = ++state.asReportedSeq;
   const periodicity = state.companyAsReportedPeriodicity || "annual";
   const cfMode = state.companyAsReportedCfMode || "ytd";
-  const url = `/api/companies/${encodeURIComponent(sourceKey)}/as-reported?statement=${encodeURIComponent(subtab)}&periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
+  const maxP = periodicity === "quarterly" ? "&max_periods=20" : "";
+  const url = `/api/companies/${encodeURIComponent(sourceKey)}/as-reported?statement=${encodeURIComponent(subtab)}&periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}${maxP}`;
 
   if (!bypassCache) {
     const cached = responseCache.get(url);
