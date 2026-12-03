@@ -1412,6 +1412,14 @@ async def sync_once(
         except Exception as exc:
             result.errors.append(f"{company.source_key}/html_statements: {exc}")
 
+        # Project tier-2 PDF/HTML statement trees into canonical financial_observations
+        try:
+            from filings_library.tree_projection import sync_projected_observations_for_company
+
+            sync_projected_observations_for_company(company, store, cas)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/tree_projection: {exc}")
+
     if cfg.enable_webcast_asr:
         _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)
 

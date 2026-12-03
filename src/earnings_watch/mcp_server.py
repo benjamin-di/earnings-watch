@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import inspect
 import json
 from functools import wraps
 from typing import Annotated, Any, Literal
@@ -123,6 +124,29 @@ def create(settings: Settings) -> FastMCP:
         )
 
     def envelope(function):
+        if inspect.iscoroutinefunction(function):
+
+            @wraps(function)
+            async def async_call(*args, **kwargs):
+                try:
+                    value = await function(*args, **kwargs)
+                    response = {"ok": True, **value}
+                    if len(json.dumps(response, default=str).encode()) > MAX_RESPONSE:
+                        raise EarningsError(
+                            "over_cap", "response budget exceeded; narrow the query"
+                        )
+                    return response
+                except EarningsError as exc:
+                    raise ToolError(json.dumps(exc.mcp_envelope())) from None
+                except (ValueError, TypeError):
+                    raise ToolError(
+                        json.dumps(
+                            EarningsError("invalid_argument", "invalid request").mcp_envelope()
+                        )
+                    ) from None
+
+            return async_call
+
         @wraps(function)
         def call(*args, **kwargs):
             try:
@@ -306,7 +330,7 @@ def create(settings: Settings) -> FastMCP:
 
     @server.tool(title="Company brief", annotations=read)
     @envelope
-    def earnings_company_brief(
+    async def earnings_company_brief(
         company: Annotated[
             str,
             Field(description="Followed issuer source_key or ticker symbol."),
@@ -364,13 +388,17 @@ def create(settings: Settings) -> FastMCP:
                     from filings_library.cas import ContentAddressedStore
                     from filings_library.periods import reconcile_issuer_periods
                     from filings_library.search import (
+                        DocumentNotFoundError,
                         format_display_form_type,
                         transcript_origin_for,
                     )
-                    from filings_library.service import compute_pack_coverage
+                    from filings_library.service import (
+                        AllCompaniesScopeResolver,
+                        FilingsService,
+                        compute_pack_coverage,
+                    )
                     from filings_library.store import FilingsStore
                     from filings_library.web_api import build_viewer_url
-                    from filings_library.xbrl import build_xbrl_statements
 
                     public_filings_base = (
                         settings.public_url.rstrip("/") if settings.public_url else None
@@ -418,7 +446,6 @@ def create(settings: Settings) -> FastMCP:
                         webcast_urls: list[str] = []
                         news_docs: list[Any] = []
                         by_family: dict[str, list[dict[str, Any]]] = {}
-                        doc_id_by_accn: dict[str, str] = {}
                         period_doc_rows: list[dict[str, Any]] = []
                         for d in all_docs:
                             fam = str(d.form_family.value)
@@ -441,43 +468,31 @@ def create(settings: Settings) -> FastMCP:
                                 bucket = by_family.setdefault(fam, [])
                                 if len(bucket) < (2 if is_detailed else 1):
                                     bucket.append(_doc_summary(d))
-                            if fam in {
-                                "annual_report",
-                                "quarterly_report",
-                                "interim_report",
-                                "financial_statements",
-                            }:
-                                ext = d.external_id
-                                doc_id_by_accn.setdefault(ext, d.document_id)
-                                if ":" in ext:
-                                    doc_id_by_accn.setdefault(ext.split(":", 1)[0], d.document_id)
                         adapters = sorted(adapters_set)
-                        facts_meta = (
-                            fstore.get_company_facts(source_key) if want_financials else None
-                        )
+                        financials_snapshot: dict[str, Any] = {"has_facts": False}
+                        if want_financials:
+                            fcas = ContentAddressedStore(settings.filings_data_dir, readonly=True)
+                            fsvc = FilingsService(fstore, fcas, AllCompaniesScopeResolver(fstore))
+                            try:
+                                stmts = await fsvc.statements(
+                                    "__all__",
+                                    source_key,
+                                    periodicity=periodicity,
+                                    max_periods=max_periods,
+                                )
+                                has_financial_facts = bool(
+                                    stmts.get("has_facts")
+                                    and (stmts.get("rows") or stmts.get("periods"))
+                                )
+                                financials_snapshot = {
+                                    **stmts,
+                                    "has_facts": has_financial_facts,
+                                    "periodicity": periodicity,
+                                }
+                            except DocumentNotFoundError:
+                                financials_snapshot = {"has_facts": False}
                     finally:
                         fstore.close()
-
-                    financials_snapshot: dict[str, Any] = {"has_facts": False}
-                    if want_financials and facts_meta is not None:
-                        fcas = ContentAddressedStore(settings.filings_data_dir, readonly=True)
-                        fsha = str(facts_meta["facts_sha256"])
-                        if fcas.has(fsha):
-                            facts_json = json.loads(fcas.get_bytes(fsha).decode("utf-8"))
-                            stmts = build_xbrl_statements(
-                                facts_json,
-                                doc_id_by_accn=doc_id_by_accn,
-                                max_periods=max_periods,
-                                periodicity=periodicity,
-                            )
-                            has_financial_facts = bool(stmts.get("rows") or stmts.get("periods"))
-                            financials_snapshot = {
-                                "has_facts": has_financial_facts,
-                                "cik": int(facts_meta["cik"]),
-                                "fetched_at": str(facts_meta["fetched_at"]),
-                                "periodicity": periodicity,
-                                **stmts,
-                            }
 
                     if want_filings or want_financials:
                         full_period = reconcile_issuer_periods(

@@ -378,3 +378,80 @@ def test_fx_rate_store_direct_inverse_and_cross(tmp_path: Path) -> None:
     assert inv is not None and abs(inv[0] - (1.0 / 0.92)) < 1e-6
     cross = read_fx_rate(db, "HKD", "EUR")
     assert cross is not None and abs(cross[0] - (0.92 / 7.80)) < 1e-6
+
+
+def test_pdf_tree_fail_closed_zero_debt_guard_and_hkd_to_cny_fx() -> None:
+    def _pdf_obs(stmt: str, key: str, dur: str, val: float) -> dict[str, object]:
+        return {
+            **_obs(stmt, key, 2025, "FY", dur, val, ccy="CNY", end="2025-12-31"),
+            "tier": 2,
+            "source_method": "pdf_tree",
+        }
+
+    # 1. Leveraged PDF issuer whose BS has cash & total_liabilities but NO debt rows ->
+    #    must fail closed: total_debt=None, net_debt=None, EV=None (no fake Net Cash!),
+    #    while P/S, P/B, ROE, and Gross/Op/Net margins still compute.
+    no_debt_obs = [
+        _pdf_obs("pnl", "revenue", "12M", 100e9),
+        _pdf_obs("pnl", "cost_of_revenue", "12M", 60e9),
+        _pdf_obs("pnl", "gross_profit", "12M", 40e9),
+        _pdf_obs("pnl", "operating_income", "12M", 20e9),
+        _pdf_obs("pnl", "net_income", "12M", 15e9),
+        _pdf_obs("bs", "cash", "instant", 30e9),
+        _pdf_obs("bs", "total_assets", "instant", 200e9),
+        _pdf_obs("bs", "total_liabilities", "instant", 120e9),
+        _pdf_obs("bs", "stockholders_equity", "instant", 80e9),
+    ]
+    res_no_debt = build_financial_statements(no_debt_obs, periodicity="annual", template="auto")
+    vi_no_debt = res_no_debt["valuation_inputs"]
+    assert vi_no_debt is not None
+    assert vi_no_debt["total_debt"] is None
+    assert vi_no_debt["net_debt"] is None
+
+    ratios_no_debt = {r["key"]: r for r in res_no_debt["ratios"]}
+    assert "net_debt" not in ratios_no_debt
+    assert ratios_no_debt["gross_margin_pct"]["values"]["FY2025"]["val"] == 40.0
+    assert ratios_no_debt["operating_margin_pct"]["values"]["FY2025"]["val"] == 20.0
+    assert ratios_no_debt["net_margin_pct"]["values"]["FY2025"]["val"] == 15.0
+    assert ratios_no_debt["roe_pct"]["values"]["FY2025"]["val"] == round(15e9 / 80e9 * 100, 2)
+
+    val_no_debt = compute_corporate_valuation(
+        vi_no_debt,
+        market_cap=200e9,
+        market_currency="HKD",
+        fx_rate=0.92,
+        fx_date="2026-12-03",
+    )
+    assert val_no_debt is not None
+    assert val_no_debt["enterprise_value"] is None
+    assert val_no_debt["net_debt"] is None
+    assert val_no_debt["ev_to_revenue"] is None
+    # Market Cap in CNY = 200B * 0.92 = 184B -> P/S = 1.84x, P/B = 2.30x
+    assert val_no_debt["market_cap"] == 184e9
+    assert val_no_debt["price_to_sales"] == 1.84
+    assert val_no_debt["price_to_book"] == 2.30
+
+    # 2. Explicit debt rows present -> EV and Net Debt compute cleanly with HKD->CNY FX
+    with_debt_obs = [
+        *no_debt_obs,
+        _pdf_obs("bs", "short_term_debt", "instant", 15e9),
+        _pdf_obs("bs", "long_term_debt", "instant", 45e9),
+    ]
+    res_with_debt = build_financial_statements(with_debt_obs, periodicity="annual", template="auto")
+    vi_with_debt = res_with_debt["valuation_inputs"]
+    assert vi_with_debt is not None
+    assert vi_with_debt["total_debt"] == 60e9
+    assert vi_with_debt["net_debt"] == 30e9
+
+    val_with_debt = compute_corporate_valuation(
+        vi_with_debt,
+        market_cap=200e9,
+        market_currency="HKD",
+        fx_rate=0.92,
+        fx_date="2026-12-03",
+    )
+    assert val_with_debt is not None
+    # EV = 184B CNY + 30B Net Debt = 214B CNY
+    assert val_with_debt["net_debt"] == 30e9
+    assert val_with_debt["enterprise_value"] == 214e9
+    assert val_with_debt["ev_to_revenue"] == 2.14

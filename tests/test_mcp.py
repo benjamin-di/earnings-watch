@@ -144,3 +144,93 @@ async def test_token_rotation_refuses_old_token(seeded):
         assert (
             await client.post("/users/alice/mcp", headers={"Authorization": "Bearer " + "a" * 40})
         ).status_code == 401
+
+
+async def test_company_brief_returns_financials_for_non_sec_issuer_from_observations(
+    seeded, tmp_path
+):
+    from earnings_watch import open as open_ew
+    from filings_library.models import CompanyTarget
+    from filings_library.store import FilingsStore
+
+    open_ew(seeded).watch("ALPHA")
+    filings_dir = tmp_path / "filings"
+    filings_dir.mkdir(parents=True, exist_ok=True)
+    fstore = FilingsStore(filings_dir / "filings.sqlite3")
+    try:
+        fstore.upsert_company(
+            CompanyTarget(
+                source_key="alpha",
+                ticker="ALPHA",
+                exchange="XHKG",
+                name="Example Components",
+                sec_cik=None,
+                fy_end_month=12,
+                period_scheme="half-year",
+            )
+        )
+        fstore.upsert_financial_observations(
+            [
+                {
+                    "source_key": "alpha",
+                    "statement": "pnl",
+                    "metric_key": "revenue",
+                    "label": "Revenue",
+                    "fiscal_year": 2025,
+                    "fiscal_period": "FY",
+                    "period_end": "2025-12-31",
+                    "duration": "12M",
+                    "basis": "reported",
+                    "value": 50_000_000.0,
+                    "currency": "CNY",
+                    "scale": 1,
+                    "decimals": 0,
+                    "document_id": "doc-hkex-1",
+                    "locator": "page:12",
+                    "tier": 2,
+                    "source_method": "pdf_tree",
+                    "concept": "pdf:pnl:revenue",
+                    "verification_status": "verified",
+                    "filed_date": "2026-03-25",
+                },
+                {
+                    "source_key": "alpha",
+                    "statement": "pnl",
+                    "metric_key": "net_income",
+                    "label": "Profit for the year",
+                    "fiscal_year": 2025,
+                    "fiscal_period": "FY",
+                    "period_end": "2025-12-31",
+                    "duration": "12M",
+                    "basis": "reported",
+                    "value": 8_000_000.0,
+                    "currency": "CNY",
+                    "scale": 1,
+                    "decimals": 0,
+                    "document_id": "doc-hkex-1",
+                    "locator": "page:12",
+                    "tier": 2,
+                    "source_method": "pdf_tree",
+                    "concept": "pdf:pnl:net_profit_loss",
+                    "verification_status": "verified",
+                    "filed_date": "2026-03-25",
+                },
+            ]
+        )
+    finally:
+        fstore.close()
+
+    seeded.filings_data_dir = filings_dir
+    server = create(seeded)
+    async with Client(server) as client:
+        res = await client.call_tool(
+            "earnings_company_brief",
+            {"company": "ALPHA", "include": ["financials"]},
+        )
+        assert res.data["ok"] is True
+        fin = res.data["filings"]["financials"]
+        assert fin["has_facts"] is True
+        assert "FY2025" in fin["periods"]
+        rev_row = next(r for r in fin["rows"] if r["key"] == "revenue")
+        assert rev_row["values"]["FY2025"]["val"] == 50_000_000.0
+        assert rev_row["values"]["FY2025"]["unit"] == "CNY"

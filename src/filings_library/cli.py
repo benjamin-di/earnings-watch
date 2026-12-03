@@ -678,6 +678,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
     from filings_library.html_statements import sync_html_statement_trees_for_company
     from filings_library.pdf_statements import sync_pdf_statement_trees_for_company
     from filings_library.sec_statements import sync_sec_statement_trees_for_company
+    from filings_library.tree_projection import sync_projected_observations_for_company
 
     store, cas = _open_store_and_cas(args.data_dir)
     try:
@@ -791,6 +792,12 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                         )
                     except Exception as exc:
                         errors.append(f"{comp.source_key}/html: {exc}")
+
+                # Project tier-2 PDF/HTML statement trees into canonical financial_observations
+                try:
+                    sync_projected_observations_for_company(comp, store, cas)
+                except Exception as exc:
+                    errors.append(f"{comp.source_key}/tree_projection: {exc}")
 
                 per_company[comp.source_key] = n_comp
                 total_written += n_comp

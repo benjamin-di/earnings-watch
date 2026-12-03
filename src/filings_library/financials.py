@@ -1038,9 +1038,14 @@ def build_ratios_and_valuation_inputs(
 
     # Index collapsed metrics by (metric_key, period_key)
     by_mp: dict[tuple[str, str], dict[str, Any]] = {}
+    bs_methods_by_period: dict[str, set[str]] = {}
     all_periods_set = set(selected_periods)
-    for (_stmt, mkey, fy, fp), obs in collapsed.items():
+    for (stmt, mkey, fy, fp), obs in collapsed.items():
         pkey = format_period_key(fy, fp)
+        if stmt == "bs":
+            sm = str(obs.get("source_method") or "")
+            if sm:
+                bs_methods_by_period.setdefault(pkey, set()).add(sm)
         if pkey not in all_periods_set:
             continue
         by_mp[(mkey, pkey)] = {
@@ -1048,7 +1053,18 @@ def build_ratios_and_valuation_inputs(
             "unit": str(obs.get("currency") or ""),
             "end": sanitize_filed_date(str(obs.get("period_end") or "")),
             "basis": str(obs.get("basis") or "reported"),
+            "source_method": str(obs.get("source_method") or ""),
         }
+
+    _tree_source_methods = frozenset({"pdf_tree", "html_tree"})
+
+    def _bs_is_tree_only(p: str) -> bool:
+        methods = bs_methods_by_period.get(p)
+        if not methods and p == "LTM":
+            cash_c = by_mp.get(("cash", "LTM"))
+            if cash_c and cash_c.get("formula"):
+                methods = bs_methods_by_period.get(str(cash_c["formula"]))
+        return bool(methods) and methods is not None and methods.issubset(_tree_source_methods)
 
     if ltm_metrics:
         for mkey, cell in ltm_metrics.items():
@@ -1450,8 +1466,12 @@ def build_ratios_and_valuation_inputs(
                 "unit": _unit("cash", p) or ccy,
                 "end": end,
             }
-        elif cash_sti is not None and _val("total_liabilities", p) is not None:
-            # Zero-debt corporate with reported balance sheet
+        elif (
+            cash_sti is not None
+            and _val("total_liabilities", p) is not None
+            and not _bs_is_tree_only(p)
+        ):
+            # Zero-debt corporate with reported XBRL/databook balance sheet
             net_debt = -cash_sti
             net_debt_vals[p] = {
                 "val": round(net_debt, 2),
@@ -1659,12 +1679,13 @@ def build_ratios_and_valuation_inputs(
     sti_v, sti_ccy = _latest_bs_val("short_term_investments")
     std_v, std_ccy = _latest_bs_val("short_term_debt")
     ltd_v, ltd_ccy = _latest_bs_val("long_term_debt")
+    eq_v, eq_ccy = _latest_bs_val("stockholders_equity")
     nci_v, nci_ccy = _latest_bs_val("minority_interest")
     pref_v, pref_ccy = _latest_bs_val("preferred_stock")
     lc_v, _ = _latest_bs_val("operating_lease_liabilities_current")
     lnc_v, _ = _latest_bs_val("operating_lease_liabilities_noncurrent")
 
-    rep_ccy = c_ccy or sti_ccy or ltd_ccy or std_ccy or nci_ccy or pref_ccy
+    rep_ccy = c_ccy or sti_ccy or ltd_ccy or std_ccy or eq_ccy or nci_ccy or pref_ccy
     bs_end = str((period_meta.get(latest_bs_p or "") or {}).get("period_end") or "")
     if not bs_end and latest_bs_p:
         m_fy_fp = _parse_period_label(latest_bs_p)
@@ -1675,16 +1696,24 @@ def build_ratios_and_valuation_inputs(
                     bs_end = sanitize_filed_date(str(o["period_end"]))
                     break
 
-    total_debt_latest = (
-        max(0.0, std_v or 0.0) + max(0.0, ltd_v or 0.0)
-        if (std_v is not None or ltd_v is not None)
-        else 0.0
-    )
+    latest_bs_is_tree = latest_bs_p is not None and _bs_is_tree_only(latest_bs_p)
     has_debt_or_bs = latest_bs_p is not None and (
         cash_v is not None or sti_v is not None or std_v is not None or ltd_v is not None
     )
+    total_debt_latest: float | None
+    if std_v is not None or ltd_v is not None:
+        total_debt_latest = max(0.0, std_v or 0.0) + max(0.0, ltd_v or 0.0)
+    elif latest_bs_is_tree:
+        # Fail closed on PDF/HTML tree BS when both debt lines are absent: never assume 0 debt
+        total_debt_latest = None
+    else:
+        total_debt_latest = 0.0
     cash_sti_latest = max(0.0, cash_v or 0.0) + max(0.0, sti_v or 0.0)
-    net_debt_latest = (total_debt_latest - cash_sti_latest) if has_debt_or_bs else None
+    net_debt_latest = (
+        (total_debt_latest - cash_sti_latest)
+        if (has_debt_or_bs and total_debt_latest is not None)
+        else None
+    )
     leases_latest = (
         max(0.0, lc_v or 0.0) + max(0.0, lnc_v or 0.0)
         if (lc_v is not None or lnc_v is not None)
@@ -1752,11 +1781,16 @@ def build_ratios_and_valuation_inputs(
             "bs_period_end": bs_end,
             "short_term_debt": std_v,
             "long_term_debt": ltd_v,
-            "total_debt": round(total_debt_latest, 2) if has_debt_or_bs else None,
+            "total_debt": (
+                round(total_debt_latest, 2)
+                if (has_debt_or_bs and total_debt_latest is not None)
+                else None
+            ),
             "cash": cash_v,
             "short_term_investments": sti_v,
             "cash_and_st_investments": round(cash_sti_latest, 2) if has_debt_or_bs else None,
             "net_debt": round(net_debt_latest, 2) if net_debt_latest is not None else None,
+            "stockholders_equity": round(eq_v, 2) if eq_v is not None else None,
             "minority_interest": max(0.0, nci_v) if nci_v is not None else 0.0,
             "preferred_stock": max(0.0, pref_v) if pref_v is not None else 0.0,
             "operating_lease_liabilities": round(leases_latest, 2)
@@ -1843,6 +1877,7 @@ def compute_corporate_valuation(
     rev = valuation_inputs.get("revenue")
     ebitda = valuation_inputs.get("ebitda")
     fcf = valuation_inputs.get("free_cash_flow")
+    equity = valuation_inputs.get("stockholders_equity")
 
     def _mult(num: float | None, den: Any) -> float | None:
         if num is None or not isinstance(den, (int, float)) or not math.isfinite(den) or den <= 0:
@@ -1877,6 +1912,8 @@ def compute_corporate_valuation(
         "ev_to_revenue": _mult(ev, rev),
         "ev_to_ebitda": _mult(ev, ebitda),
         "ev_to_fcf": _mult(ev, fcf),
+        "price_to_sales": _mult(converted_mcap, rev),
+        "price_to_book": _mult(converted_mcap, equity),
         "net_debt_to_ebitda": _mult(float(net_debt), ebitda) if net_debt is not None else None,
     }
 

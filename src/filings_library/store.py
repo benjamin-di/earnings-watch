@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1955,6 +1955,108 @@ class FilingsStore:
             (source_key,),
         ).fetchone()
         return row is not None
+
+    def has_statement_trees(self, source_key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM filing_statement_trees WHERE source_key = ? LIMIT 1",
+            (source_key,),
+        ).fetchone()
+        return row is not None
+
+    def replace_financial_observations_for_document(
+        self,
+        document_id: str,
+        source_method: str,
+        observations: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Atomically replace all financial_observations for `(document_id, source_method)`."""
+        now = utc_now_iso()
+        rows: list[tuple[Any, ...]] = []
+        for obs in observations:
+            rows.append(
+                (
+                    str(obs["source_key"]),
+                    str(obs["statement"]),
+                    str(obs["metric_key"]),
+                    str(obs.get("label") or ""),
+                    int(obs["fiscal_year"]),
+                    str(obs["fiscal_period"]).upper(),
+                    str(obs["period_end"]),
+                    str(obs["duration"]),
+                    str(obs.get("basis") or "reported"),
+                    float(obs["value"]),
+                    str(obs.get("currency") or ""),
+                    int(obs.get("scale") or 1),
+                    int(obs["decimals"]) if obs.get("decimals") is not None else None,
+                    str(obs.get("document_id") or document_id),
+                    str(obs.get("locator") or ""),
+                    int(obs.get("tier") or 1),
+                    str(obs.get("source_method") or source_method),
+                    str(obs.get("concept") or ""),
+                    str(obs.get("verification_status") or "verified"),
+                    str(obs.get("filed_date") or ""),
+                    now,
+                )
+            )
+        with self._tx():
+            self._conn.execute(
+                "DELETE FROM financial_observations WHERE document_id = ? AND source_method = ?",
+                (document_id, source_method),
+            )
+            if rows:
+                self._conn.executemany(
+                    """
+                    INSERT INTO financial_observations (
+                        source_key, statement, metric_key, label, fiscal_year, fiscal_period,
+                        period_end, duration, basis, value, currency, scale, decimals,
+                        document_id, locator, tier, source_method, concept,
+                        verification_status, filed_date, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(
+                        source_key, statement, metric_key, fiscal_year, fiscal_period,
+                        duration, basis, source_method, document_id
+                    ) DO UPDATE SET
+                        label = excluded.label,
+                        period_end = excluded.period_end,
+                        value = excluded.value,
+                        currency = excluded.currency,
+                        scale = excluded.scale,
+                        decimals = excluded.decimals,
+                        locator = excluded.locator,
+                        tier = excluded.tier,
+                        concept = excluded.concept,
+                        verification_status = excluded.verification_status,
+                        filed_date = excluded.filed_date,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows,
+                )
+        return len(rows)
+
+    def delete_orphaned_tree_observations(
+        self,
+        source_key: str,
+        source_methods: Sequence[str] = ("pdf_tree", "html_tree"),
+    ) -> int:
+        """Delete tree-projected observations whose `document_id` is no longer in `filing_statement_trees`."""
+        methods = [str(m) for m in source_methods if str(m)]
+        if not methods:
+            return 0
+        placeholders = ", ".join("?" for _ in methods)
+        with self._tx():
+            cur = self._conn.execute(
+                f"""
+                DELETE FROM financial_observations
+                WHERE source_key = ?
+                  AND source_method IN ({placeholders})
+                  AND document_id NOT IN (
+                      SELECT document_id FROM filing_statement_trees WHERE source_key = ?
+                  )
+                """,
+                (source_key, *methods, source_key),
+            )
+        return int(cur.rowcount or 0)
 
     def upsert_financial_mapping(
         self,
