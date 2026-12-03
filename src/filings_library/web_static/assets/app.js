@@ -90,12 +90,14 @@ const state = {
   companyCapitalReturns: null,
   marketRange: "1y",
   marketChartOpen: false,
+  marketChartLoading: false,
   activeArticle: null,
   articleLoading: false,
   familyFilter: "",
   companyDocs: [],
   companyDocsSourceKey: null,
   companyDocsError: null,
+  companyDocsLoading: false,
   latestDocs: [],
   latestLoading: false,
   // Reader state
@@ -135,11 +137,17 @@ const state = {
   // Async request sequence guards
   cmdSearchSeq: 0,
   companySeq: 0,
+  docsSeq: 0,
+  calendarSeq: 0,
+  newsSeq: 0,
+  marketSeq: 0,
   latestSeq: 0,
   factsSeq: 0,
   asReportedSeq: 0,
   openDocSeq: 0,
   articleSeq: 0,
+  companyAbortController: null,
+  lastRenderedKey: "",
 };
 
 export function resolveSpaBase(datasetBase, pathname = "/") {
@@ -256,8 +264,66 @@ function showToast(msg) {
 
 let redirectingToLogin = false;
 
-export async function apiGet(path) {
-  const res = await fetch(path, { credentials: "same-origin" });
+export function createResponseCache({ ttlMs = 60_000, maxEntries = 32, nowFn = () => Date.now() } = {}) {
+  const store = new Map();
+  return {
+    get(key) {
+      const entry = store.get(key);
+      if (!entry) return undefined;
+      if (nowFn() - entry.ts > ttlMs) {
+        store.delete(key);
+        return undefined;
+      }
+      // Refresh LRU order
+      store.delete(key);
+      store.set(key, entry);
+      return entry.value;
+    },
+    set(key, value) {
+      if (store.has(key)) store.delete(key);
+      store.set(key, { value, ts: nowFn() });
+      while (store.size > maxEntries) {
+        const oldest = store.keys().next().value;
+        store.delete(oldest);
+      }
+    },
+    delete(key) {
+      store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
+    get size() {
+      return store.size;
+    },
+  };
+}
+
+const responseCache = createResponseCache({ ttlMs: 60_000, maxEntries: 40 });
+
+function isAbortError(err) {
+  return Boolean(err && (err.name === "AbortError" || err.code === 20));
+}
+
+function abortCompanyRequests() {
+  if (state.companyAbortController) {
+    state.companyAbortController.abort();
+    state.companyAbortController = null;
+  }
+}
+
+function nextCompanySignal() {
+  abortCompanyRequests();
+  if (typeof AbortController !== "undefined") {
+    state.companyAbortController = new AbortController();
+    return state.companyAbortController.signal;
+  }
+  return undefined;
+}
+
+export async function apiGet(path, { signal } = {}) {
+  const opts = signal ? { credentials: "same-origin", signal } : { credentials: "same-origin" };
+  const res = await fetch(path, opts);
   if (res.status === 401) {
     if (!redirectingToLogin) {
       redirectingToLogin = true;
@@ -270,6 +336,16 @@ export async function apiGet(path) {
     throw new Error(err.detail || `HTTP ${res.status}`);
   }
   return res.json();
+}
+
+async function apiGetCached(path, { signal, bypassCache = false } = {}) {
+  if (!bypassCache) {
+    const hit = responseCache.get(path);
+    if (hit !== undefined) return hit;
+  }
+  const data = await apiGet(path, { signal });
+  responseCache.set(path, data);
+  return data;
 }
 
 function currencyPrefix(ccy) {
@@ -621,6 +697,14 @@ function maxAllowedFilingDateIso() {
 
 async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
   const reqId = ++state.latestSeq;
+  ++state.companySeq;
+  ++state.docsSeq;
+  ++state.asReportedSeq;
+  ++state.factsSeq;
+  ++state.calendarSeq;
+  ++state.newsSeq;
+  ++state.marketSeq;
+  abortCompanyRequests();
   state.view = "companies";
   state.selectedCompany = null;
   state.unknownCompany = null;
@@ -630,7 +714,7 @@ async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
   if (!keepFamily) state.familyFilter = "";
   state.latestLoading = true;
   updateUrl(replaceUrl);
-  renderCompaniesView();
+  renderCompaniesView({ resetMatrixScroll: true });
   try {
     const data = await apiGet("/api/documents?exclude_family=webcast&limit=100");
     if (reqId !== state.latestSeq) return;
@@ -651,8 +735,33 @@ async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
   }
 }
 
-async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false, explicitTab = "" } = {}) {
-  const reqId = ++state.companySeq;
+async function selectCompany(
+  sourceKey,
+  { replaceUrl = true, keepFamily = false, explicitTab = "", force = false } = {}
+) {
+  if (
+    !force &&
+    !explicitTab &&
+    state.view === "companies" &&
+    state.selectedCompany === sourceKey &&
+    !state.unknownCompany
+  ) {
+    if (state.mobileShowList) {
+      state.mobileShowList = false;
+      renderCompaniesView();
+    }
+    return;
+  }
+
+  ++state.companySeq;
+  ++state.docsSeq;
+  ++state.asReportedSeq;
+  ++state.factsSeq;
+  ++state.calendarSeq;
+  ++state.newsSeq;
+  ++state.marketSeq;
+  const signal = nextCompanySignal();
+
   const switchingCompany = state.selectedCompany !== sourceKey;
   state.view = "companies";
   state.selectedCompany = sourceKey;
@@ -672,50 +781,53 @@ async function selectCompany(sourceKey, { replaceUrl = true, keepFamily = false,
   } else if (state.companyTab === "financials" && !activeComp?.has_company_facts) {
     state.companyTab = "filings";
   }
+
+  state.companyDocs = [];
+  state.companyDocsSourceKey = null;
+  state.companyDocsError = null;
+  state.companyDocsLoading = false;
   state.companyCalendar = null;
   state.companyNews = null;
-  state.companyMarket = null;
+  state.companyMarket = activeComp?.market ? { summary: activeComp.market } : null;
+  state.marketChartLoading = false;
   state.companyCapitalReturns = null;
-  state.activeArticle = null;
-  state.articleLoading = false;
-  updateUrl(replaceUrl);
-  const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
-  let docsError = null;
-  const [docsData, calData, mktData, capData] = await Promise.all([
-    apiGet(`/api/documents?${qs}`).catch((err) => {
-      docsError = err?.message || "Failed to load filings";
-      return null;
-    }),
-    apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`).catch(() => ({ unavailable: true })),
-    apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(state.marketRange)}`).catch(() => null),
-    apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/capital-returns`).catch(() => null),
-  ]);
-  if (reqId !== state.companySeq) return;
-  if (docsData && Array.isArray(docsData.documents)) {
-    state.companyDocs = docsData.documents;
-    state.companyDocsSourceKey = sourceKey;
-    state.companyDocsError = null;
-  } else {
-    state.companyDocs = [];
-    state.companyDocsSourceKey = null;
-    state.companyDocsError = docsError || "Failed to load filings";
-  }
-  state.companyCalendar = calData;
-  state.companyMarket = mktData;
-  state.companyCapitalReturns = capData;
   state.companyFinSubtab = "pnl";
   state.companyFinChartKeys = [];
   state.companyAsReported = null;
   state.companyAsReportedSourceKey = null;
   state.companyAsReportedError = null;
+  state.companyAsReportedLoading = false;
   state.companyAsReportedMetricMode = "values";
-  if (state.companyTab === "news") {
-    loadCompanyNews(sourceKey);
+  state.companyFacts = null;
+  state.companyFactsSourceKey = null;
+  state.companyFactsLoading = false;
+  state.activeArticle = null;
+  state.articleLoading = false;
+
+  updateUrl(replaceUrl);
+
+  const tasks = [];
+  if (state.companyTab === "filings") {
+    tasks.push(loadCompanyDocs(sourceKey, { signal, bypassCache: force, resetMatrixScroll: true }));
   } else if (state.companyTab === "financials") {
-    loadCompanyFinancialsForTab(sourceKey);
+    tasks.push(
+      loadCompanyFinancialsForTab(sourceKey, { signal, bypassCache: force, resetMatrixScroll: true })
+    );
+  } else if (state.companyTab === "events") {
+    tasks.push(
+      loadCompanyEventsTab(sourceKey, { signal, bypassCache: force, resetMatrixScroll: true })
+    );
+  } else if (state.companyTab === "news") {
+    tasks.push(loadCompanyNews(sourceKey, { signal, bypassCache: force, resetMatrixScroll: true }));
   } else {
-    renderCompaniesView();
+    renderCompaniesView({ resetMatrixScroll: true });
   }
+
+  if (state.marketChartOpen && state.companyTab !== "events") {
+    tasks.push(loadCompanyMarketRange(sourceKey, state.marketRange, { signal, bypassCache: force }));
+  }
+
+  await Promise.allSettled(tasks);
 }
 
 function renderCompanyListItems(filterVal) {
@@ -1627,6 +1739,9 @@ function formatSignedPct(val) {
 }
 
 function renderMarketChartSvg(marketData) {
+  if (state.marketChartLoading && !Array.isArray(marketData?.series)) {
+    return `<div class="doc-sub">Loading price chart…</div>`;
+  }
   const series = Array.isArray(marketData?.series) ? marketData.series : [];
   if (series.length < 2) {
     return `<div class="doc-sub">Not enough historical bars to plot chart.</div>`;
@@ -1930,18 +2045,47 @@ function renderEarningsReactionsSection(marketData) {
   `;
 }
 
-async function loadCompanyMarketRange(sourceKey, rangeKey) {
+async function loadCompanyMarketRange(sourceKey, rangeKey, { signal, bypassCache = false } = {}) {
+  const reqId = ++state.marketSeq;
   state.marketRange = rangeKey;
-  const data = await apiGet(
-    `/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(rangeKey)}`
-  ).catch(() => null);
-  if (state.selectedCompany === sourceKey) {
+  const effectiveSignal = signal ?? state.companyAbortController?.signal;
+  const url = `/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(rangeKey)}`;
+  if (!bypassCache) {
+    const cached = responseCache.get(url);
+    if (cached !== undefined) {
+      if (state.selectedCompany === sourceKey) {
+        state.companyMarket = cached;
+        state.marketChartLoading = false;
+        renderCompaniesView();
+      }
+      return;
+    }
+  }
+  state.marketChartLoading = true;
+  renderCompaniesView();
+  try {
+    const data = await apiGetCached(url, { signal: effectiveSignal, bypassCache });
+    if (reqId !== state.marketSeq || state.selectedCompany !== sourceKey) return;
     state.companyMarket = data;
+    state.marketChartLoading = false;
+    renderCompaniesView();
+  } catch (err) {
+    if (isAbortError(err) || reqId !== state.marketSeq || state.selectedCompany !== sourceKey) return;
+    state.marketChartLoading = false;
     renderCompaniesView();
   }
 }
 
-export function renderCompanyFilingsPaneHtml({ activeComp, companyDocs, familyFilter = "", companyDocsError = null }) {
+export function renderCompanyFilingsPaneHtml({
+  activeComp,
+  companyDocs,
+  familyFilter = "",
+  companyDocsError = null,
+  companyDocsLoading = false,
+}) {
+  if (companyDocsLoading) {
+    return `<div class="empty-state">Loading filings…</div>`;
+  }
   if (companyDocsError) {
     return `
       <div class="empty-state">
@@ -1989,9 +2133,21 @@ export function renderCompanyFilingsPaneHtml({ activeComp, companyDocs, familyFi
       `;
 }
 
-function renderCompaniesView() {
+export function syncCompanyRailActiveState(listEl, selectedCompany, unknownCompany) {
+  if (!listEl) return;
+  const isLatestActive = selectedCompany === null && !unknownCompany;
+  listEl.querySelectorAll("[data-select-latest]").forEach((el) => {
+    el.classList.toggle("active", isLatestActive);
+  });
+  listEl.querySelectorAll("[data-select-company]").forEach((el) => {
+    el.classList.toggle("active", Boolean(selectedCompany) && el.dataset.selectCompany === selectedCompany);
+  });
+}
+
+function renderCompaniesView({ resetMatrixScroll = false } = {}) {
   syncNavTabs();
   const main = document.getElementById("main-content");
+  if (!main) return;
   const filterVal = (document.getElementById("company-filter-input")?.value || "").toLowerCase();
   const activeComp = state.selectedCompany
     ? state.companies.find((c) => c.source_key === state.selectedCompany)
@@ -2045,98 +2201,125 @@ function renderCompaniesView() {
                   companyDocs: state.companyDocs,
                   familyFilter: state.familyFilter,
                   companyDocsError: state.companyDocsError,
+                  companyDocsLoading: state.companyDocsLoading,
                 })
       }
     `;
   }
 
-  const scopeFilterHtml = hasScopeFlags
-    ? `
-      <div class="rail-scope-tabs" role="group" aria-label="Filter companies by scope">
-        <button type="button" class="rail-scope-btn ${state.railScope === "all" ? "active" : ""}" data-rail-scope="all">All (${state.companies.length})</button>
-        <button type="button" class="rail-scope-btn ${state.railScope === "holdings" ? "active" : ""}" data-rail-scope="holdings">Holdings (${holdingsCount})</button>
-        <button type="button" class="rail-scope-btn ${state.railScope === "watchlist" ? "active" : ""}" data-rail-scope="watchlist">Watchlist (${watchlistCount})</button>
-      </div>
-    `
-    : "";
-
-  main.innerHTML = `
-    <div class="companies-layout ${state.mobileShowList ? "mobile-show-list" : ""}">
-      <aside class="company-list-pane">
-        <div class="pane-search">
-          <input id="company-filter-input" type="search" placeholder="Filter ${state.companies.length} companies…" value="${esc(filterVal)}" />
-          <div class="pane-search-meta">
-            <span>Companies</span>
-            <div class="pane-search-meta-right">
-              <span class="badge badge-green" id="coverage-badge">${esc(coverage.label)}</span>
-              ${state.me?.embedded ? `<a class="rail-manage-link" href="/?view=companies">Manage</a>` : ""}
-            </div>
-          </div>
-          ${scopeFilterHtml}
-        </div>
-        <div class="company-list">
-          ${renderCompanyListItems(filterVal)}
-        </div>
-      </aside>
-      <section class="matrix-pane">
-        <div class="mobile-rail-bar">
-          <button type="button" class="btn btn-xs mobile-rail-toggle" id="mobile-show-list-btn">← All ${state.companies.length} companies</button>
-        </div>
-        ${rightPaneHtml}
-      </section>
+  const matrixHtml = `
+    <div class="mobile-rail-bar">
+      <button type="button" class="btn btn-xs mobile-rail-toggle" id="mobile-show-list-btn">← All ${state.companies.length} companies</button>
     </div>
+    ${rightPaneHtml}
   `;
 
-  const inp = document.getElementById("company-filter-input");
-  const listEl = main.querySelector(".company-list");
-  const bindCompanyRowClicks = () => {
-    main.querySelectorAll("[data-select-latest]").forEach((el) => {
-      el.addEventListener("click", () => loadLatestFeed({ replaceUrl: false }));
-    });
-    main.querySelectorAll("[data-select-company]").forEach((el) => {
-      el.addEventListener("click", () => selectCompany(el.dataset.selectCompany, { replaceUrl: false }));
-    });
-  };
-  if (inp && listEl) {
-    inp.addEventListener("input", () => {
-      listEl.innerHTML = renderCompanyListItems(inp.value.toLowerCase());
-      bindCompanyRowClicks();
-    });
-  }
-  bindCompanyRowClicks();
+  const existingLayout = main.querySelector(".companies-layout");
+  let matrixPane = existingLayout?.querySelector(".matrix-pane") || null;
+  const renderKey = `${state.selectedCompany || "__latest__"}:${state.companyTab}`;
+  const shouldResetScroll = resetMatrixScroll || (state.lastRenderedKey && state.lastRenderedKey !== renderKey);
+  state.lastRenderedKey = renderKey;
 
-  main.querySelectorAll("[data-rail-scope]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.railScope = btn.dataset.railScope || "all";
-      main.querySelectorAll("[data-rail-scope]").forEach((b) => {
-        b.classList.toggle("active", b.dataset.railScope === state.railScope);
+  if (existingLayout && matrixPane) {
+    // Preserve the left company rail DOM, scroll position, filter input focus, and in-flight clicks.
+    const prevScrollTop = shouldResetScroll ? 0 : matrixPane.scrollTop;
+    existingLayout.classList.toggle("mobile-show-list", Boolean(state.mobileShowList));
+    syncCompanyRailActiveState(
+      existingLayout.querySelector(".company-list"),
+      state.selectedCompany,
+      state.unknownCompany
+    );
+    matrixPane.innerHTML = matrixHtml;
+    matrixPane.scrollTop = prevScrollTop;
+  } else {
+    const scopeFilterHtml = hasScopeFlags
+      ? `
+        <div class="rail-scope-tabs" role="group" aria-label="Filter companies by scope">
+          <button type="button" class="rail-scope-btn ${state.railScope === "all" ? "active" : ""}" data-rail-scope="all">All (${state.companies.length})</button>
+          <button type="button" class="rail-scope-btn ${state.railScope === "holdings" ? "active" : ""}" data-rail-scope="holdings">Holdings (${holdingsCount})</button>
+          <button type="button" class="rail-scope-btn ${state.railScope === "watchlist" ? "active" : ""}" data-rail-scope="watchlist">Watchlist (${watchlistCount})</button>
+        </div>
+      `
+      : "";
+
+    main.innerHTML = `
+      <div class="companies-layout ${state.mobileShowList ? "mobile-show-list" : ""}">
+        <aside class="company-list-pane">
+          <div class="pane-search">
+            <input id="company-filter-input" type="search" placeholder="Filter ${state.companies.length} companies…" value="${esc(filterVal)}" />
+            <div class="pane-search-meta">
+              <span>Companies</span>
+              <div class="pane-search-meta-right">
+                <span class="badge badge-green" id="coverage-badge">${esc(coverage.label)}</span>
+                ${state.me?.embedded ? `<a class="rail-manage-link" href="/?view=companies">Manage</a>` : ""}
+              </div>
+            </div>
+            ${scopeFilterHtml}
+          </div>
+          <div class="company-list">
+            ${renderCompanyListItems(filterVal)}
+          </div>
+        </aside>
+        <section class="matrix-pane">
+          ${matrixHtml}
+        </section>
+      </div>
+    `;
+
+    const inp = document.getElementById("company-filter-input");
+    const listEl = main.querySelector(".company-list");
+    if (listEl) {
+      listEl.addEventListener("click", (e) => {
+        const target = e.target?.closest?.("[data-select-company], [data-select-latest]");
+        if (!target) return;
+        if (target.hasAttribute("data-select-latest")) {
+          loadLatestFeed({ replaceUrl: false });
+        } else if (target.dataset.selectCompany) {
+          selectCompany(target.dataset.selectCompany, { replaceUrl: false });
+        }
       });
-      if (listEl) {
-        listEl.innerHTML = renderCompanyListItems((inp?.value || "").toLowerCase());
-        bindCompanyRowClicks();
-      }
+    }
+    if (inp && listEl) {
+      inp.addEventListener("input", () => {
+        listEl.innerHTML = renderCompanyListItems(inp.value.toLowerCase());
+      });
+    }
+    main.querySelectorAll("[data-rail-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.railScope = btn.dataset.railScope || "all";
+        main.querySelectorAll("[data-rail-scope]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.railScope === state.railScope);
+        });
+        if (listEl) {
+          listEl.innerHTML = renderCompanyListItems((inp?.value || "").toLowerCase());
+        }
+      });
     });
-  });
 
-  document.getElementById("mobile-show-list-btn")?.addEventListener("click", () => {
+    matrixPane = main.querySelector(".matrix-pane");
+  }
+
+  if (!matrixPane) return;
+
+  matrixPane.querySelector("#mobile-show-list-btn")?.addEventListener("click", () => {
     state.mobileShowList = true;
     renderCompaniesView();
   });
 
-  document.getElementById("unknown-back-latest")?.addEventListener("click", () => {
+  matrixPane.querySelector("#unknown-back-latest")?.addEventListener("click", () => {
     loadLatestFeed({ replaceUrl: false });
   });
 
-  document.getElementById("retry-company-docs-btn")?.addEventListener("click", () => {
+  matrixPane.querySelector("#retry-company-docs-btn")?.addEventListener("click", () => {
     if (state.selectedCompany) {
-      selectCompany(state.selectedCompany, { replaceUrl: true, keepFamily: true });
+      loadCompanyDocs(state.selectedCompany, { bypassCache: true });
     }
   });
-  document.getElementById("retry-as-reported-btn")?.addEventListener("click", () => {
+  matrixPane.querySelector("#retry-as-reported-btn")?.addEventListener("click", () => {
     if (state.selectedCompany) {
       state.companyAsReportedError = null;
       state.companyFinSubtab = "pnl";
-      loadCompanyFinancialsForTab(state.selectedCompany);
+      loadCompanyFinancialsForTab(state.selectedCompany, { bypassCache: true });
     }
   });
 
@@ -2145,33 +2328,39 @@ function renderCompaniesView() {
     state.activeArticle = null;
     state.articleLoading = false;
     updateUrl(true);
-    if (state.selectedCompany && state.companyTab === "events" && !state.companyCalendar) {
-      loadCompanyCalendar(state.selectedCompany);
+    if (state.selectedCompany && state.companyTab === "filings" && state.companyDocsSourceKey !== state.selectedCompany) {
+      loadCompanyDocs(state.selectedCompany, { resetMatrixScroll: true });
+    } else if (state.selectedCompany && state.companyTab === "events" && !state.companyCalendar) {
+      loadCompanyEventsTab(state.selectedCompany, { resetMatrixScroll: true });
     } else if (state.selectedCompany && state.companyTab === "news" && !state.companyNews) {
-      loadCompanyNews(state.selectedCompany);
+      loadCompanyNews(state.selectedCompany, { resetMatrixScroll: true });
     } else if (
       state.selectedCompany &&
       state.companyTab === "financials" &&
       state.companyAsReportedSourceKey !== state.selectedCompany &&
       state.companyFactsSourceKey !== state.selectedCompany
     ) {
-      loadCompanyFinancialsForTab(state.selectedCompany);
+      loadCompanyFinancialsForTab(state.selectedCompany, { resetMatrixScroll: true });
     } else {
-      renderCompaniesView();
+      renderCompaniesView({ resetMatrixScroll: true });
     }
   };
 
-  main.querySelectorAll("[data-company-tab]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-company-tab]").forEach((el) => {
     el.addEventListener("click", () => switchCompanyTab(el.dataset.companyTab));
   });
-  main.querySelectorAll("[data-jump-events]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-jump-events]").forEach((el) => {
     el.addEventListener("click", () => switchCompanyTab("events"));
   });
-  document.getElementById("toggle-mkt-chart-btn")?.addEventListener("click", () => {
+  matrixPane.querySelector("#toggle-mkt-chart-btn")?.addEventListener("click", () => {
     state.marketChartOpen = !state.marketChartOpen;
-    renderCompaniesView();
+    if (state.marketChartOpen && state.selectedCompany && !Array.isArray(state.companyMarket?.series)) {
+      loadCompanyMarketRange(state.selectedCompany, state.marketRange);
+    } else {
+      renderCompaniesView();
+    }
   });
-  main.querySelectorAll("[data-mkt-range]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-mkt-range]").forEach((el) => {
     el.addEventListener("click", () => {
       if (state.selectedCompany && el.dataset.mktRange) {
         loadCompanyMarketRange(state.selectedCompany, el.dataset.mktRange);
@@ -2179,7 +2368,7 @@ function renderCompaniesView() {
     });
   });
 
-  main.querySelectorAll("[data-family]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-family]").forEach((el) => {
     el.addEventListener("click", () => {
       state.familyFilter = el.dataset.family;
       updateUrl(true);
@@ -2187,10 +2376,10 @@ function renderCompaniesView() {
     });
   });
 
-  main.querySelectorAll("[data-open-doc]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-open-doc]").forEach((el) => {
     el.addEventListener("click", () => openDocument(el.dataset.openDoc));
   });
-  main.querySelectorAll("[data-open-external]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-open-external]").forEach((el) => {
     el.addEventListener("click", () => {
       const url = el.dataset.openExternal;
       if (isSafeHttpsUrl(url)) {
@@ -2198,13 +2387,13 @@ function renderCompaniesView() {
       }
     });
   });
-  main.querySelectorAll("[data-webcast-unavailable]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-webcast-unavailable]").forEach((el) => {
     el.addEventListener("click", () => {
       showToast("External webcast link unavailable");
     });
   });
 
-  main.querySelectorAll("[data-open-article]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-open-article]").forEach((el) => {
     el.addEventListener("click", () => openNewsArticle(el.dataset.openArticle));
     el.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
@@ -2213,16 +2402,16 @@ function renderCompaniesView() {
       }
     });
   });
-  main.querySelectorAll("[data-ext-link]").forEach((el) => {
+  matrixPane.querySelectorAll("[data-ext-link]").forEach((el) => {
     el.addEventListener("click", (e) => e.stopPropagation());
   });
-  document.getElementById("news-article-back")?.addEventListener("click", () => {
+  matrixPane.querySelector("#news-article-back")?.addEventListener("click", () => {
     state.activeArticle = null;
     state.articleLoading = false;
     renderCompaniesView();
   });
 
-  main.querySelectorAll("[data-fin-subtab]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-fin-subtab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.finSubtab || "pnl";
       if (next === state.companyFinSubtab) return;
@@ -2236,19 +2425,19 @@ function renderCompaniesView() {
       }
     });
   });
-  main.querySelectorAll("[data-fin-order]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-fin-order]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.companyFinOrder = btn.dataset.finOrder === "asc" ? "asc" : "desc";
       renderCompaniesView();
     });
   });
-  main.querySelectorAll("[data-inline-yoy]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-inline-yoy]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.companyFinInlineYoy = !state.companyFinInlineYoy;
       renderCompaniesView();
     });
   });
-  main.querySelectorAll("[data-chart-row]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-chart-row]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.chartRow || "";
       if (!key) return;
@@ -2264,18 +2453,18 @@ function renderCompaniesView() {
       renderCompaniesView();
     });
   });
-  main.querySelectorAll("[data-chart-remove]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-chart-remove]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.chartRemove || "";
       state.companyFinChartKeys = (state.companyFinChartKeys || []).filter((k) => k !== key);
       renderCompaniesView();
     });
   });
-  document.getElementById("fin-chart-clear")?.addEventListener("click", () => {
+  matrixPane.querySelector("#fin-chart-clear")?.addEventListener("click", () => {
     state.companyFinChartKeys = [];
     renderCompaniesView();
   });
-  main.querySelectorAll("[data-ar-periodicity]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-ar-periodicity]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.arPeriodicity === "quarterly" ? "quarterly" : "annual";
       if (next === state.companyAsReportedPeriodicity) return;
@@ -2285,7 +2474,7 @@ function renderCompaniesView() {
       }
     });
   });
-  main.querySelectorAll("[data-cf-mode]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-cf-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.cfMode === "standalone" ? "standalone" : "ytd";
       if (next === state.companyAsReportedCfMode) return;
@@ -2295,7 +2484,7 @@ function renderCompaniesView() {
       }
     });
   });
-  main.querySelectorAll("[data-metric-mode]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-metric-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.metricMode || "values";
       if (next === state.companyAsReportedMetricMode) return;
@@ -2303,7 +2492,7 @@ function renderCompaniesView() {
       renderCompaniesView();
     });
   });
-  main.querySelectorAll("[data-facts-periodicity]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-facts-periodicity]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = normalizeFactsPeriodicity(btn.dataset.factsPeriodicity);
       if (next === state.companyFactsPeriodicity && state.companyFactsSourceKey === state.selectedCompany) {
@@ -2315,21 +2504,21 @@ function renderCompaniesView() {
       }
     });
   });
-  document.getElementById("company-xbrl-copy-csv")?.addEventListener("click", async () => {
+  matrixPane.querySelector("#company-xbrl-copy-csv")?.addEventListener("click", async () => {
     const tbl = document.getElementById("company-xbrl-table");
     if (tbl) {
       await navigator.clipboard.writeText(tableToDelimited(tbl, ","));
       showToast("XBRL table copied as CSV");
     }
   });
-  document.getElementById("company-xbrl-copy-tsv")?.addEventListener("click", async () => {
+  matrixPane.querySelector("#company-xbrl-copy-tsv")?.addEventListener("click", async () => {
     const tbl = document.getElementById("company-xbrl-table");
     if (tbl) {
       await navigator.clipboard.writeText(tableToDelimited(tbl, "\t"));
       showToast("XBRL table copied for Excel");
     }
   });
-  main.querySelectorAll("[data-jump-doc]").forEach((btn) => {
+  matrixPane.querySelectorAll("[data-jump-doc]").forEach((btn) => {
     btn.addEventListener("click", () =>
       openDocument(btn.dataset.jumpDoc, { locator: btn.dataset.jumpLocator || "" })
     );
@@ -2740,84 +2929,224 @@ async function openNewsArticle(articleId) {
   }
 }
 
-async function loadCompanyCalendar(sourceKey) {
-  const reqId = ++state.companySeq;
-  try {
-    const data = await apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/calendar`);
-    if (reqId !== state.companySeq) return;
-    state.companyCalendar = data;
-  } catch {
-    if (reqId !== state.companySeq) return;
-    state.companyCalendar = { unavailable: true };
+async function loadCompanyDocs(
+  sourceKey,
+  { signal, bypassCache = false, resetMatrixScroll = false } = {}
+) {
+  const reqId = ++state.docsSeq;
+  const effectiveSignal = signal ?? state.companyAbortController?.signal;
+  const qs = new URLSearchParams({ source_key: sourceKey, limit: "200" });
+  const url = `/api/documents?${qs}`;
+
+  if (!bypassCache) {
+    const cached = responseCache.get(url);
+    if (cached && Array.isArray(cached.documents)) {
+      state.companyDocs = cached.documents;
+      state.companyDocsSourceKey = sourceKey;
+      state.companyDocsError = null;
+      state.companyDocsLoading = false;
+      renderCompaniesView({ resetMatrixScroll });
+      return;
+    }
   }
+
+  state.companyDocsLoading = true;
+  state.companyDocsError = null;
+  renderCompaniesView({ resetMatrixScroll });
+  try {
+    const docsData = await apiGetCached(url, { signal: effectiveSignal, bypassCache });
+    if (reqId !== state.docsSeq || state.selectedCompany !== sourceKey) return;
+    if (docsData && Array.isArray(docsData.documents)) {
+      state.companyDocs = docsData.documents;
+      state.companyDocsSourceKey = sourceKey;
+      state.companyDocsError = null;
+    } else {
+      state.companyDocs = [];
+      state.companyDocsSourceKey = null;
+      state.companyDocsError = "Failed to load filings";
+    }
+  } catch (err) {
+    if (isAbortError(err) || reqId !== state.docsSeq || state.selectedCompany !== sourceKey) return;
+    state.companyDocs = [];
+    state.companyDocsSourceKey = null;
+    state.companyDocsError = err?.message || "Failed to load filings";
+  } finally {
+    if (reqId === state.docsSeq && state.selectedCompany === sourceKey) {
+      state.companyDocsLoading = false;
+      if (state.companyTab === "filings") renderCompaniesView();
+    }
+  }
+}
+
+async function loadCompanyEventsTab(
+  sourceKey,
+  { signal, bypassCache = false, resetMatrixScroll = false } = {}
+) {
+  const reqId = ++state.calendarSeq;
+  const effectiveSignal = signal ?? state.companyAbortController?.signal;
+  const calUrl = `/api/companies/${encodeURIComponent(sourceKey)}/calendar`;
+  const capUrl = `/api/companies/${encodeURIComponent(sourceKey)}/capital-returns`;
+  const mktUrl = `/api/companies/${encodeURIComponent(sourceKey)}/market?range=${encodeURIComponent(state.marketRange)}`;
+
+  if (!bypassCache) {
+    const cachedCal = responseCache.get(calUrl);
+    const cachedCap = responseCache.get(capUrl);
+    const cachedMkt = responseCache.get(mktUrl);
+    if (cachedCal !== undefined && cachedCap !== undefined && cachedMkt !== undefined) {
+      state.companyCalendar = cachedCal;
+      state.companyCapitalReturns = cachedCap;
+      state.companyMarket = cachedMkt;
+      renderCompaniesView({ resetMatrixScroll });
+      return;
+    }
+  }
+
+  renderCompaniesView({ resetMatrixScroll });
+  const [calData, capData, mktData] = await Promise.all([
+    apiGetCached(calUrl, { signal: effectiveSignal, bypassCache }).catch((err) =>
+      isAbortError(err) ? null : { unavailable: true }
+    ),
+    apiGetCached(capUrl, { signal: effectiveSignal, bypassCache }).catch(() => null),
+    apiGetCached(mktUrl, { signal: effectiveSignal, bypassCache }).catch(() => null),
+  ]);
+  if (reqId !== state.calendarSeq || state.selectedCompany !== sourceKey) return;
+  if (calData !== null) state.companyCalendar = calData;
+  if (capData !== null) state.companyCapitalReturns = capData;
+  if (mktData !== null) state.companyMarket = mktData;
   renderCompaniesView();
 }
 
-async function loadCompanyNews(sourceKey) {
-  const reqId = ++state.companySeq;
+async function loadCompanyNews(
+  sourceKey,
+  { signal, bypassCache = false, resetMatrixScroll = false } = {}
+) {
+  const reqId = ++state.newsSeq;
+  const effectiveSignal = signal ?? state.companyAbortController?.signal;
+  const url = `/api/companies/${encodeURIComponent(sourceKey)}/news`;
+
+  if (!bypassCache) {
+    const cached = responseCache.get(url);
+    if (cached !== undefined) {
+      state.companyNews = cached;
+      renderCompaniesView({ resetMatrixScroll });
+      return;
+    }
+  }
+
+  renderCompaniesView({ resetMatrixScroll });
   try {
-    const data = await apiGet(`/api/companies/${encodeURIComponent(sourceKey)}/news`);
-    if (reqId !== state.companySeq) return;
+    const data = await apiGetCached(url, { signal: effectiveSignal, bypassCache });
+    if (reqId !== state.newsSeq || state.selectedCompany !== sourceKey) return;
     state.companyNews = data;
-  } catch {
-    if (reqId !== state.companySeq) return;
+  } catch (err) {
+    if (isAbortError(err) || reqId !== state.newsSeq || state.selectedCompany !== sourceKey) return;
     state.companyNews = { unavailable: true };
   }
   renderCompaniesView();
 }
 
-async function loadCompanyFinancialsForTab(sourceKey) {
+async function loadCompanyFinancialsForTab(
+  sourceKey,
+  { signal, bypassCache = false, resetMatrixScroll = false } = {}
+) {
   const subtab = state.companyFinSubtab || "pnl";
+  const effectiveSignal = signal ?? state.companyAbortController?.signal;
   if (subtab === "standardized" || subtab === "ratios") {
-    await loadCompanyFactsForTab(sourceKey);
+    await loadCompanyFactsForTab(sourceKey, {
+      signal: effectiveSignal,
+      bypassCache,
+      resetMatrixScroll,
+    });
     return;
   }
   const reqId = ++state.asReportedSeq;
+  const periodicity = state.companyAsReportedPeriodicity || "annual";
+  const cfMode = state.companyAsReportedCfMode || "ytd";
+  const url = `/api/companies/${encodeURIComponent(sourceKey)}/as-reported?statement=${encodeURIComponent(subtab)}&periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
+
+  if (!bypassCache) {
+    const cached = responseCache.get(url);
+    if (cached !== undefined) {
+      state.companyAsReported = cached;
+      state.companyAsReportedSourceKey = sourceKey;
+      state.companyAsReportedError = null;
+      state.companyAsReportedLoading = false;
+      const avail = Array.isArray(cached?.available_statements) ? cached.available_statements : [];
+      if (!cached?.has_as_reported && !avail.length) {
+        state.companyFinSubtab = "standardized";
+        await loadCompanyFactsForTab(sourceKey, {
+          signal: effectiveSignal,
+          bypassCache,
+          resetMatrixScroll,
+        });
+        return;
+      }
+      renderCompaniesView({ resetMatrixScroll });
+      return;
+    }
+  }
+
   state.companyAsReportedLoading = true;
   state.companyAsReportedError = null;
-  renderCompaniesView();
+  renderCompaniesView({ resetMatrixScroll });
   try {
-    const periodicity = state.companyAsReportedPeriodicity || "annual";
-    const cfMode = state.companyAsReportedCfMode || "ytd";
-    const url = `/api/companies/${encodeURIComponent(sourceKey)}/as-reported?statement=${encodeURIComponent(subtab)}&periodicity=${encodeURIComponent(periodicity)}&cf_mode=${encodeURIComponent(cfMode)}`;
-    const data = await apiGet(url);
-    if (reqId !== state.asReportedSeq) return;
+    const data = await apiGetCached(url, { signal: effectiveSignal, bypassCache });
+    if (reqId !== state.asReportedSeq || state.selectedCompany !== sourceKey) return;
     state.companyAsReported = data;
     state.companyAsReportedSourceKey = sourceKey;
     const avail = Array.isArray(data?.available_statements) ? data.available_statements : [];
     if (!data?.has_as_reported && !avail.length) {
       state.companyFinSubtab = "standardized";
       state.companyAsReportedLoading = false;
-      await loadCompanyFactsForTab(sourceKey);
+      await loadCompanyFactsForTab(sourceKey, { signal: effectiveSignal, bypassCache });
       return;
     }
   } catch (err) {
-    if (reqId !== state.asReportedSeq) return;
+    if (isAbortError(err) || reqId !== state.asReportedSeq || state.selectedCompany !== sourceKey) return;
     state.companyAsReported = null;
     state.companyAsReportedError = err?.message || "Request failed";
     state.companyFinSubtab = "standardized";
     state.companyAsReportedLoading = false;
-    await loadCompanyFactsForTab(sourceKey);
+    await loadCompanyFactsForTab(sourceKey, { signal: effectiveSignal, bypassCache });
     return;
   } finally {
-    if (reqId === state.asReportedSeq) {
+    if (reqId === state.asReportedSeq && state.selectedCompany === sourceKey) {
       state.companyAsReportedLoading = false;
       renderCompaniesView();
     }
   }
 }
 
-async function loadCompanyFactsForTab(sourceKey) {
+async function loadCompanyFactsForTab(
+  sourceKey,
+  { signal, bypassCache = false, resetMatrixScroll = false } = {}
+) {
   const reqId = ++state.factsSeq;
+  const effectiveSignal = signal ?? state.companyAbortController?.signal;
+  const norm = normalizeFactsPeriodicity(state.companyFactsPeriodicity);
+  const url = companyFactsRequestUrl(sourceKey, norm);
+
+  if (!bypassCache) {
+    const cached = responseCache.get(url);
+    if (cached !== undefined) {
+      state.companyFacts = cached;
+      state.companyFactsSourceKey = sourceKey;
+      state.companyFactsPeriodicity = norm;
+      state.companyFactsLoading = false;
+      renderCompaniesView({ resetMatrixScroll });
+      return;
+    }
+  }
+
   state.companyFactsLoading = true;
-  renderCompaniesView();
+  renderCompaniesView({ resetMatrixScroll });
   try {
-    await loadCompanyFacts(sourceKey);
-  } catch {
-    if (reqId !== state.factsSeq) return;
+    await loadCompanyFacts(sourceKey, norm, { signal: effectiveSignal, bypassCache });
+  } catch (err) {
+    if (isAbortError(err) || reqId !== state.factsSeq || state.selectedCompany !== sourceKey) return;
     state.companyFacts = null;
   } finally {
-    if (reqId === state.factsSeq) {
+    if (reqId === state.factsSeq && state.selectedCompany === sourceKey) {
       state.companyFactsLoading = false;
       renderCompaniesView();
     }
@@ -2856,6 +3185,7 @@ function renderDocSwitcherOptions(currentDoc) {
 }
 
 async function openDocument(documentId, { locator = "", query = "", replaceUrl = false } = {}) {
+  abortCompanyRequests();
   const reqId = ++state.openDocSeq;
   state.view = "reader";
   state.docId = documentId;
@@ -2916,10 +3246,16 @@ async function loadDiff() {
   }
 }
 
-async function loadCompanyFacts(sourceKey, periodicity = state.companyFactsPeriodicity) {
+async function loadCompanyFacts(
+  sourceKey,
+  periodicity = state.companyFactsPeriodicity,
+  { signal, bypassCache = false } = {}
+) {
   if (!sourceKey) return;
   const norm = normalizeFactsPeriodicity(periodicity);
-  state.companyFacts = await apiGet(companyFactsRequestUrl(sourceKey, norm));
+  const data = await apiGetCached(companyFactsRequestUrl(sourceKey, norm), { signal, bypassCache });
+  if (state.view === "companies" && state.selectedCompany !== sourceKey) return;
+  state.companyFacts = data;
   state.companyFactsSourceKey = sourceKey;
   state.companyFactsPeriodicity = norm;
 }

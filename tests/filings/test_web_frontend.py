@@ -787,3 +787,133 @@ def test_render_as_reported_error_banner_html() -> None:
         assert.ok(html.includes('id="retry-as-reported-btn"'));
         """
     )
+
+
+def test_render_company_filings_pane_loading_state() -> None:
+    _run_node(
+        """
+        const loadingHtml = app.renderCompanyFilingsPaneHtml({
+          activeComp: { source_key: "amazon", document_count: 10 },
+          companyDocs: [],
+          companyDocsLoading: true,
+        });
+        assert.ok(loadingHtml.includes("Loading filings…"));
+        assert.ok(!loadingHtml.includes("No filings stored"));
+        """
+    )
+
+
+def test_sync_company_rail_active_state_updates_classes_in_place() -> None:
+    _run_node(
+        """
+        const makeRow = (attrs, initiallyActive = false) => {
+          const classes = new Set(initiallyActive ? ["company-row", "active"] : ["company-row"]);
+          return {
+            dataset: { ...attrs },
+            classList: {
+              toggle(cls, on) {
+                if (on) classes.add(cls);
+                else classes.delete(cls);
+              },
+              contains(cls) {
+                return classes.has(cls);
+              },
+            },
+          };
+        };
+        const latestRow = makeRow({}, false);
+        const googRow = makeRow({ selectCompany: "alphabet" }, true);
+        const amznRow = makeRow({ selectCompany: "amazon" }, false);
+        const listEl = {
+          querySelectorAll(sel) {
+            if (sel === "[data-select-latest]") return [latestRow];
+            if (sel === "[data-select-company]") return [googRow, amznRow];
+            return [];
+          },
+        };
+
+        app.syncCompanyRailActiveState(listEl, "amazon", null);
+        assert.equal(latestRow.classList.contains("active"), false);
+        assert.equal(googRow.classList.contains("active"), false);
+        assert.equal(amznRow.classList.contains("active"), true);
+
+        app.syncCompanyRailActiveState(listEl, null, null);
+        assert.equal(latestRow.classList.contains("active"), true);
+        assert.equal(amznRow.classList.contains("active"), false);
+
+        app.syncCompanyRailActiveState(listEl, null, "unknown-co");
+        assert.equal(latestRow.classList.contains("active"), false);
+        """
+    )
+
+
+def test_api_get_forwards_abort_signal() -> None:
+    _run_node(
+        """
+        let seenOpts = null;
+        const ac = new AbortController();
+        globalThis.fetch = async (_url, opts) => {
+          seenOpts = opts;
+          return { status: 200, ok: true, json: async () => ({ ok: true }) };
+        };
+        const res = await app.apiGet("/api/test", { signal: ac.signal });
+        assert.deepEqual(res, { ok: true });
+        assert.equal(seenOpts.credentials, "same-origin");
+        assert.equal(seenOpts.signal, ac.signal);
+        """
+    )
+
+
+def test_create_response_cache_ttl_and_lru_eviction() -> None:
+    _run_node(
+        """
+        let now = 1000;
+        const cache = app.createResponseCache({ ttlMs: 500, maxEntries: 2, nowFn: () => now });
+        cache.set("a", { v: 1 });
+        cache.set("b", { v: 2 });
+        assert.deepEqual(cache.get("a"), { v: 1 }); // refreshes "a" as most recently used
+        cache.set("c", { v: 3 }); // evicts "b"
+        assert.equal(cache.get("b"), undefined);
+        assert.deepEqual(cache.get("a"), { v: 1 });
+        assert.deepEqual(cache.get("c"), { v: 3 });
+
+        now += 501;
+        assert.equal(cache.get("a"), undefined);
+        assert.equal(cache.get("c"), undefined);
+        """
+    )
+
+
+def test_select_company_lazy_loads_active_tab_and_preserves_sidebar_dom() -> None:
+    src = APP_JS.read_text(encoding="utf-8")
+    css = (
+        Path(__file__).resolve().parents[2] / "src/filings_library/web_static/assets/app.css"
+    ).read_text(encoding="utf-8")
+
+    # .company-row prevents micro-drag text selection from swallowing clicks
+    row_idx = css.index(".company-row {")
+    row_block = css[row_idx : css.index("}", row_idx)]
+    assert "user-select: none;" in row_block
+
+    # selectCompany short-circuits re-clicking the already-selected company, cancels in-flight
+    # fetches, and only loads the active tab (no eager 5-endpoint fanout).
+    sel_start = src.index("async function selectCompany(")
+    sel_end = src.index("function renderCompanyListItems(", sel_start)
+    sel_body = src[sel_start:sel_end]
+    assert "state.selectedCompany === sourceKey" in sel_body
+    assert "nextCompanySignal()" in sel_body
+    assert "loadCompanyDocs(" in sel_body
+    assert "loadCompanyFinancialsForTab(" in sel_body
+    assert "loadCompanyEventsTab(" in sel_body
+    assert "loadCompanyNews(" in sel_body
+    assert "/api/documents?" not in sel_body
+    assert "/calendar" not in sel_body
+    assert "/capital-returns" not in sel_body
+
+    # renderCompaniesView preserves .company-list-pane and .matrix-pane.scrollTop
+    rv_start = src.index("function renderCompaniesView(")
+    rv_body = src[rv_start : rv_start + 5500]
+    assert 'main.querySelector(".companies-layout")' in rv_body
+    assert "syncCompanyRailActiveState(" in rv_body
+    assert "matrixPane.innerHTML = matrixHtml;" in rv_body
+    assert "matrixPane.scrollTop = prevScrollTop;" in rv_body
