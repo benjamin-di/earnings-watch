@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.45.1] - 2026-12-03
+
+### Fixed
+- `filings_library/web_api` & `web_static`: serve fact-anchor location via `GET /api/documents/{document_id}/section?locate=1` so the Source Proof dock resolves SEC iXBRL and Databook cell anchors cleanly through the edge path allowlist.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.45.0` (zero schema changes).
+
 ## [0.45.0] - 2026-12-03
 
 ### Added
