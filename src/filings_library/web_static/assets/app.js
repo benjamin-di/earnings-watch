@@ -3230,23 +3230,18 @@ async function loadCompanyFinancialsForTab(
 ) {
   const subtab = state.companyFinSubtab || "pnl";
   const effectiveSignal = signal ?? state.companyAbortController?.signal;
+  if (!state.companyMarket?.valuation) {
+    loadCompanyMarketRange(sourceKey, state.marketRange, {
+      signal: effectiveSignal,
+      bypassCache,
+    }).catch(() => {});
+  }
   if (subtab === "standardized" || subtab === "ratios") {
-    const tasks = [
-      loadCompanyFactsForTab(sourceKey, {
-        signal: effectiveSignal,
-        bypassCache,
-        resetMatrixScroll,
-      }),
-    ];
-    if (subtab === "ratios" && !state.companyMarket?.valuation) {
-      tasks.push(
-        loadCompanyMarketRange(sourceKey, state.marketRange, {
-          signal: effectiveSignal,
-          bypassCache,
-        })
-      );
-    }
-    await Promise.allSettled(tasks);
+    await loadCompanyFactsForTab(sourceKey, {
+      signal: effectiveSignal,
+      bypassCache,
+      resetMatrixScroll,
+    });
     return;
   }
   const reqId = ++state.asReportedSeq;

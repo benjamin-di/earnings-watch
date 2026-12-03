@@ -6,7 +6,7 @@ import hashlib
 import io
 import math
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import openpyxl
@@ -34,28 +34,43 @@ _MON_TO_QUARTER: dict[str, tuple[str, int, int]] = {
     "dec": ("FY", 12, 31),
 }
 
-_QUARTER_WORD_MAP: dict[str, str] = {
-    "first quarter": "Q1",
-    "1st quarter": "Q1",
-    "q1": "Q1",
-    "1q": "Q1",
-    "second quarter": "Q2",
-    "2nd quarter": "Q2",
-    "q2": "Q2",
-    "2q": "Q2",
-    "third quarter": "Q3",
-    "3rd quarter": "Q3",
-    "q3": "Q3",
-    "3q": "Q3",
-    "fourth quarter": "Q4",
-    "4th quarter": "Q4",
-    "q4": "Q4",
-    "4q": "Q4",
-    "first half": "H1",
-    "1h": "H1",
-    "h1": "H1",
-    "full year": "FY",
-    "fy": "FY",
+_QUARTER_WORD_MAP: dict[str, tuple[str, str]] = {
+    "first quarter": ("Q1", "3M"),
+    "1st quarter": ("Q1", "3M"),
+    "q1": ("Q1", "3M"),
+    "1q": ("Q1", "3M"),
+    "mar": ("Q1", "3M"),
+    "march": ("Q1", "3M"),
+    "second quarter": ("Q2", "3M"),
+    "2nd quarter": ("Q2", "3M"),
+    "q2": ("Q2", "3M"),
+    "2q": ("Q2", "3M"),
+    "jun": ("Q2", "3M"),
+    "june": ("Q2", "3M"),
+    "third quarter": ("Q3", "3M"),
+    "3rd quarter": ("Q3", "3M"),
+    "q3": ("Q3", "3M"),
+    "3q": ("Q3", "3M"),
+    "sep": ("Q3", "3M"),
+    "sept": ("Q3", "3M"),
+    "september": ("Q3", "3M"),
+    "fourth quarter": ("Q4", "3M"),
+    "4th quarter": ("Q4", "3M"),
+    "q4": ("Q4", "3M"),
+    "4q": ("Q4", "3M"),
+    "dec": ("FY", "12M"),
+    "december": ("FY", "12M"),
+    "first half": ("H1", "6M"),
+    "1h": ("H1", "6M"),
+    "h1": ("H1", "6M"),
+    "q1-2": ("H1", "6M"),
+    "q1-q2": ("H1", "6M"),
+    "6m": ("H1", "6M"),
+    "q1-3": ("Q3", "9M"),
+    "q1-q3": ("Q3", "9M"),
+    "9m": ("Q3", "9M"),
+    "full year": ("FY", "12M"),
+    "fy": ("FY", "12M"),
 }
 
 # Built-in default row-label map for common corporate & European bank databooks.
@@ -353,19 +368,20 @@ def parse_period_column_header(
         dur = "instant" if is_balance_sheet else "6M"
         return fy, f"H{h}", dur, f"{fy:04d}-{'06-30' if h == '1' else '12-31'}"
 
-    # 4. Two-row merged header: top has year ("2026"), sub has quarter word ("Third quarter")
+    # 4. Two-row merged header: top has year ("2026"), sub has quarter/month/YTD word ("Q1-3", "Sep", "Third quarter")
     my = _YEAR_RE.search(top) or _YEAR_RE.search(sub)
     if my and sub in _QUARTER_WORD_MAP:
         fy = int(my.group(1))
-        fp = _QUARTER_WORD_MAP[sub]
+        fp, flow_dur = _QUARTER_WORD_MAP[sub]
+        dur = "instant" if is_balance_sheet else flow_dur
         if fp == "FY":
-            return fy, "FY", "instant" if is_balance_sheet else "12M", f"{fy:04d}-12-31"
+            return fy, "FY", dur, f"{fy:04d}-12-31"
         if fp == "H1":
-            return fy, "H1", "instant" if is_balance_sheet else "6M", f"{fy:04d}-06-30"
+            return fy, "H1", dur, f"{fy:04d}-06-30"
         q_num = int(fp[1])
         month = q_num * 3
         day = 31 if month in (3, 12) else 30
-        return fy, fp, "instant" if is_balance_sheet else "3M", f"{fy:04d}-{month:02d}-{day:02d}"
+        return fy, fp, dur, f"{fy:04d}-{month:02d}-{day:02d}"
 
     # 5. Date header like "30.09.2026" or "2026-09-30"
     mdot = _DOT_DATE_RE.search(combined)
@@ -413,9 +429,9 @@ def parse_period_column_header(
             dur = "instant" if is_balance_sheet else ("12M" if fp == "FY" else "3M")
             return fy, fp, dur, f"{fy:04d}-{month:02d}-{day:02d}"
 
-    # 6. Plain 4-digit year column ("2024", "2025")
-    if re.fullmatch(r"20\d{2}", combined):
-        fy = int(combined)
+    # 6. Plain 4-digit year column ("2024", "2025") — only when no unrecognized sub-header is present
+    if not sub and re.fullmatch(r"20\d{2}", top):
+        fy = int(top)
         return fy, "FY", "instant" if is_balance_sheet else "12M", f"{fy:04d}-12-31"
 
     return None
@@ -494,6 +510,12 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
         )
         for name in wb.sheetnames:
             norm_name = _norm_label(name)
+            if (
+                "segment" in norm_name
+                and "group" not in norm_name
+                and "consolidated" not in norm_name
+            ):
+                continue
             is_bs_sheet = "balance" in norm_name or _is_capital_sheet(norm_name)
             if has_consolidated and not is_bs_sheet and norm_name not in _CONSOLIDATED_SHEET_NAMES:
                 continue
@@ -549,6 +571,15 @@ def extract_databook_observations(
 
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=False)
     clean_filed = sanitize_filed_date(filed_date)
+    today_cutoff = date.today() + timedelta(days=15)
+    max_period_end = today_cutoff
+    if clean_filed:
+        try:
+            filed_cutoff = date.fromisoformat(clean_filed) + timedelta(days=15)
+            if filed_cutoff < max_period_end:
+                max_period_end = filed_cutoff
+        except ValueError:
+            pass
     observations: list[dict[str, Any]] = []
 
     try:
@@ -588,6 +619,11 @@ def extract_databook_observations(
                         fy_end_month=fy_end_month,
                     )
                     if parsed is not None:
+                        try:
+                            if date.fromisoformat(parsed[3]) > max_period_end:
+                                continue
+                        except ValueError:
+                            continue
                         found_in_pair[c_idx] = parsed
                 # Count distinct periods so a forward-filled year header ("2026", "2026")
                 # never outscores the actual (year, quarter) header pair below it.

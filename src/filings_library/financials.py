@@ -316,10 +316,30 @@ def select_winning_observations(
     Never lets `'undated'` outrank a real ISO date.
     """
     winners: dict[tuple[str, str, int, str, str, str], dict[str, Any]] = {}
+    from datetime import date as _date
+    from datetime import timedelta as _timedelta
+
+    today_cutoff = (_date.today() + _timedelta(days=15)).isoformat()
     for obs in observations:
         val = obs.get("value")
         if not isinstance(val, (int, float)) or not math.isfinite(val):
             continue
+        pe_iso = sanitize_filed_date(str(obs.get("period_end") or ""))
+        if pe_iso and pe_iso > today_cutoff:
+            continue
+        filed_iso = sanitize_filed_date(str(obs.get("filed_date") or ""))
+        if (
+            pe_iso
+            and filed_iso
+            and str(obs.get("source_method") or "") in ("databook_xlsx", "pdf_layout")
+        ):
+            try:
+                if _date.fromisoformat(pe_iso) > _date.fromisoformat(filed_iso) + _timedelta(
+                    days=15
+                ):
+                    continue
+            except ValueError:
+                pass
         stmt = LEGACY_STATEMENT_MAP.get(str(obs.get("statement") or ""), "kpi")
         key = (
             stmt,
