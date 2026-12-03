@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.45.2] - 2026-12-03
+
+### Fixed
+- `filings_library/esef_statements`, `esef_facts`, & `sec_statements`: keep ESEF As-Reported statement labels in English for non-English-only filers (e.g. `_lab-de.xml`, `_lab-it.xml`) and dual-package filers by filtering `parse_label_linkbase()` on `xml:lang="en"`, dropping non-English linkbase fallbacks, preferring English packages per period and probing sibling packages for `_lab-en.xml`, expanding `IFRS_STANDARD_LABELS`, sentence-casing/segmenting extension QNames, and bumping `ESEF_TREE_EXTRACTOR_VERSION` to `2.1.0` so cached ESEF statement trees rebuild automatically on sync.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.45.1` (zero schema changes).
+
 ## [0.45.1] - 2026-12-03
 
 ### Fixed
