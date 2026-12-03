@@ -178,9 +178,7 @@ def _matches_xml_lang(raw_lang: str, target_lang: str) -> bool:
     return cleaned == target or cleaned.startswith((f"{target}-", f"{target}_"))
 
 
-def parse_label_linkbase(
-    lab_xml: bytes, *, lang: str | None = None
-) -> dict[str, dict[str, str]]:
+def parse_label_linkbase(lab_xml: bytes, *, lang: str | None = None) -> dict[str, dict[str, str]]:
     """Parse XBRL `*_lab.xml` into `{concept: {role_suffix: label_text}}`.
 
     When `lang` is set (e.g. `"en"`), `<link:label>` elements declaring a different

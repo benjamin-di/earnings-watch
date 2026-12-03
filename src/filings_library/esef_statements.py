@@ -406,7 +406,9 @@ def _esef_humanize_concept(concept: str) -> str:
     out: list[str] = []
     for idx, tok in enumerate(tokens):
         if idx == 0:
-            out.append(tok if (tok.isupper() and len(tok) > 1) else tok[:1].upper() + tok[1:].lower())
+            out.append(
+                tok if (tok.isupper() and len(tok) > 1) else tok[:1].upper() + tok[1:].lower()
+            )
         elif tok.isupper() or any(ch.isdigit() for ch in tok):
             out.append(tok)
         else:

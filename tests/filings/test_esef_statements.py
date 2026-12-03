@@ -411,7 +411,13 @@ def test_esef_non_english_label_linkbase_filtered_and_clean_english_fallback() -
     assert parse_label_linkbase(lab_de_xml, lang="en") == {}
 
     facts = [
-        {"concept": c, "period": "2025-01-01T00:00:00/2026-01-01T00:00:00", "unit": "iso4217:EUR", "value": float(i * 100_000_000), "decimals": -6}
+        {
+            "concept": c,
+            "period": "2025-01-01T00:00:00/2026-01-01T00:00:00",
+            "unit": "iso4217:EUR",
+            "value": float(i * 100_000_000),
+            "decimals": -6,
+        }
         for i, c in enumerate(
             [
                 "ifrs-full:RevenueFromInterest",
@@ -436,7 +442,10 @@ def test_esef_non_english_label_linkbase_filtered_and_clean_english_fallback() -
     labels = {r["concept"]: r["label"] for r in tree["statements"]["pnl"]["rows"]}
     assert labels["ifrs-full:RevenueFromInterest"] == "Interest income"
     assert labels["ifrs-full:InterestExpense"] == "Interest expense"
-    assert labels["ext:InterestExpensecalculatedatamortisedcost"] == "Interest expense calculated at amortised cost"
+    assert (
+        labels["ext:InterestExpensecalculatedatamortisedcost"]
+        == "Interest expense calculated at amortised cost"
+    )
     assert labels["ext:NetInterestIncome"] == "Net interest income"
     assert labels["ifrs-full:FeeAndCommissionIncomeExpense"] == "Net fee and commission income"
     assert _esef_humanize_concept("ext:AdministrativeExpenses") == "Administrative expenses"
