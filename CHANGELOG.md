@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.39.0] - 2026-12-03
+
+### Added
+- `filings_library/financials` & `service`: add canonical `bank-analyst` Bank Equity → Book Value → Tangible Book Value (TBV) [→ CET1] bridge extraction from stitched BS trees (`extract_bank_equity_bridge_from_bs_tree`, with deterministic AT1 parent-equity tie-out and Societe Generale combined tangible+intangible exclusion) plus `compute_bank_valuation()` for `P/BV`, `P/TBV`, `RoTBV`, Dividend Yield, Buyback Yield, and Total Shareholder Yield (strictly `template == "bank"`).
+- `earnings_watch/connections`: attach bank `valuation` to `/api/companies/{source_key}/market`, falling back to `dividend_declarations` from filings when `yfinance` omits UK `.L` bank dividends (Barclays, NatWest) and incorporating active buyback authorizations.
+- `filings_library/web_static`: render bank valuation header chips (`P/TBV`, `P/BV`, `TBV`, `Total Yield` / `Div Yield`) and the **Bank Valuation & Equity → TBV → CET1 Bridge** card on the `Ratios & Valuation` sub-tab (corporates retain EV / Net Debt / EBITDA unchanged).
+
+### Fixed
+- `earnings_watch/engine/market`: add a 340-day calendar-shift deduplication guard in `build_market_summary` so ex-dates shifting a few days earlier year-over-year (e.g., UniCredit) no longer double-count a dividend inside the 365-day TTM window.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.38.1 (zero schema changes).
+
 ## [0.38.1] - 2026-12-03
 
 ### Fixed
