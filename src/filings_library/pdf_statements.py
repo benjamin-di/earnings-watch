@@ -1205,7 +1205,7 @@ def sync_pdf_statement_trees_for_company(
     rows = list(
         store.conn.execute(
             """
-            SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256, warnings_json
+            SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256
             FROM documents
             WHERE source_key = ?
               AND LOWER(source_mime) LIKE '%pdf%'
@@ -1220,7 +1220,7 @@ def sync_pdf_statement_trees_for_company(
     # prospectuses with Appendix I Accountant's Report) so post-IPO releases never evict them.
     offering_rows = store.conn.execute(
         """
-        SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256, warnings_json
+        SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256
         FROM documents
         WHERE source_key = ?
           AND LOWER(source_mime) LIKE '%pdf%'
@@ -1237,8 +1237,7 @@ def sync_pdf_statement_trees_for_company(
         if oid in seen_doc_ids:
             continue
         # Avoid repeatedly re-scanning non-HKEX or unparseable offering PDFs on every sync loop
-        warn_raw = str(orow["warnings_json"] or "")
-        if "pdf_statements:quarantined_no_verified_tables" in warn_raw:
+        if "pdf_statements:quarantined_no_verified_tables" in store.get_document_warnings(oid):
             continue
         rows.append(orow)
         seen_doc_ids.add(oid)
