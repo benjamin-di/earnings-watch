@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.47.1] - 2026-12-04
+
+### Fixed
+- `filings_library/financials`, `service`, & `databook_extract`: prevent bank EBIT / Operating Profit rows (`ProfitLossFromOperatingActivities`, `Operating result`, French `Operating income`) from substituting for Total Operating Income / Net Banking Income when computing bank Cost/Income and Operating Jaws.
+- `filings_library/financials`: fall back LTM bank Equity/TBV bridge to the latest full-year BS bridge when an interim BS bridge is absent, restoring LTM RoE/RoTBV.
+- `filings_library/financials`: expand `extract_bank_pnl_from_tree()` with IFRS/bank concept matching, Bank-of-Italy numeric row-prefix stripping, derived Total Operating Income (`NII + Noninterest Income`), and derived Operating Expenses (`OpInc - PPP` or `Staff + G&A + D&A`).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with `0.47.0` (zero schema changes).
+
 ## [0.47.0] - 2026-12-04
 
 ### Added
