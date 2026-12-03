@@ -155,6 +155,24 @@ const state = {
   companyAsReportedPeriodicity: "annual",
   companyAsReportedCfMode: "ytd",
   companyAsReportedMetricMode: "values",
+  // Source Proof bottom dock state
+  proofOpen: false,
+  proofTarget: null,
+  proofActiveOperandIdx: -1,
+  proofDocDetail: null,
+  proofSectionData: null,
+  proofLoading: false,
+  proofError: null,
+  proofViewMode: "extracted", // "extracted" | "pdf"
+  proofHeightPx: (() => {
+    try {
+      const saved = typeof localStorage !== "undefined" ? Number(localStorage.getItem("earnings_watch_proof_height")) : NaN;
+      return Number.isFinite(saved) && saved >= 200 && saved <= 700 ? Math.round(saved) : 340;
+    } catch {
+      return 340;
+    }
+  })(),
+  proofSeq: 0,
   hitIndex: -1,
   // Command palette state
   cmdOpen: false,
@@ -451,17 +469,237 @@ function normalizeHeadingText(text) {
     .toLowerCase();
 }
 
+export function buildPdfRawUrl(documentId, locator = "") {
+  const base = `/api/documents/${encodeURIComponent(String(documentId || ""))}/raw`;
+  const m = /^page:(\d+)$/i.exec(String(locator || "").trim());
+  if (!m) return base;
+  const pageNum = Number(m[1]);
+  return Number.isInteger(pageNum) && pageNum >= 1 ? `${base}#page=${pageNum}` : base;
+}
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeLabelWords(label) {
+  return String(label || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function formatWithCommas(num, decimals = 0) {
+  const fixed = Math.abs(num).toFixed(decimals);
+  const [intPart, fracPart] = fixed.split(".");
+  const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return fracPart !== undefined ? `${withCommas}.${fracPart}` : withCommas;
+}
+
+function buildCandidateNumberTokens({ printedValue = "", val = null, sourceScale = null } = {}) {
+  const out = [];
+  const seen = new Set();
+  const add = (tok) => {
+    const t = String(tok || "").trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  };
+  if (printedValue) {
+    add(printedValue);
+    const cleaned = String(printedValue).trim().replace(/^[$€£¥₩]+/, "").trim();
+    if (cleaned) add(cleaned);
+  }
+  if (typeof val === "number" && Number.isFinite(val)) {
+    const scales = [];
+    if (typeof sourceScale === "number" && sourceScale > 0) scales.push(sourceScale);
+    for (const sc of [1, 1000, 1_000_000, 1_000_000_000]) {
+      if (!scales.includes(sc) && (sc === 1 || Math.abs(val) >= sc / 10)) scales.push(sc);
+    }
+    for (const sc of scales) {
+      const scaled = val / sc;
+      const isNeg = scaled < 0;
+      const isInt = Math.abs(scaled - Math.round(scaled)) < 1e-6;
+      const decList = isInt ? [0] : [1, 2];
+      for (const dec of decList) {
+        const core = formatWithCommas(scaled, dec);
+        const plain = Math.abs(scaled).toFixed(dec);
+        if (isNeg) {
+          add(`(${core})`);
+          add(`-${core}`);
+          add(`(${plain})`);
+          add(`-${plain}`);
+        }
+        add(core);
+        add(plain);
+      }
+    }
+  }
+  return out;
+}
+
+function findTokenSpanInText(text, tokens) {
+  const str = String(text ?? "");
+  for (const tok of tokens) {
+    // Require non-digit / non-comma boundary so "14" never matches inside "14,820"
+    const re = new RegExp(`(?<![0-9,.])${escapeRegex(tok)}(?![0-9,.])`);
+    const m = re.exec(str);
+    if (m) return { start: m.index, end: m.index + m[0].length, match: m[0] };
+  }
+  return null;
+}
+
+function lineLabelScore(lineText, labelWords) {
+  if (!labelWords.length) return 0;
+  const low = String(lineText || "").toLowerCase();
+  let hits = 0;
+  for (const w of labelWords) {
+    if (low.includes(w)) hits += 1;
+  }
+  return hits / labelWords.length;
+}
+
+export function isPdfLayoutMarkdown(rawMd, { isPdfLayout = false } = {}) {
+  const s = String(rawMd || "");
+  if (/(?:^|\n)\s*\|?[\s:-]+\|[\s|:-]*(?:\n|$)/.test(s)) return false;
+  if (isPdfLayout) return true;
+  if (/^\s*<!--\s*page:\s*\d+\s*-->/i.test(s)) {
+    const body = s.replace(/<!--\s*page:[^>]*-->/gi, "");
+    if (/(?:^|\n)#{1,6}\s+/.test(body) || /(?:^|\n)\s*[-*]\s+/.test(body) || /(?:^|\n)\s*\d+\.\s+/.test(body)) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function renderPdfLayoutPre(strippedMd, query = "", highlightTarget = null) {
+  const lines = String(strippedMd || "").split("\n");
+  const tokens = highlightTarget ? buildCandidateNumberTokens(highlightTarget) : [];
+  const labelWords = highlightTarget ? normalizeLabelWords(highlightTarget.label) : [];
+
+  let bestLineIdx = -1;
+  let bestSpan = null;
+  let bestScore = -1;
+
+  if (tokens.length) {
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const span = findTokenSpanInText(lines[idx], tokens);
+      if (!span) continue;
+      // Check current line + previous line for wrapped labels
+      const prevLine = idx > 0 ? lines[idx - 1] : "";
+      const lScore = Math.max(
+        lineLabelScore(lines[idx], labelWords),
+        lineLabelScore(`${prevLine} ${lines[idx]}`, labelWords) * 0.9
+      );
+      const exactPrintedBonus =
+        highlightTarget.printedValue && span.match === String(highlightTarget.printedValue).trim()
+          ? 2
+          : 0;
+      const total = exactPrintedBonus + lScore * 4;
+      if (total > bestScore) {
+        bestScore = total;
+        bestLineIdx = idx;
+        bestSpan = span;
+      }
+    }
+  }
+
+  const renderedLines = lines.map((line, idx) => {
+    if (idx === bestLineIdx && bestSpan) {
+      const before = esc(line.slice(0, bestSpan.start));
+      const hit = esc(line.slice(bestSpan.start, bestSpan.end));
+      const after = esc(line.slice(bestSpan.end));
+      return `<span class="pdf-line pdf-line-hit">${before}<mark class="proof-hit">${hit}</mark>${after}</span>`;
+    }
+    return `<span class="pdf-line">${query ? highlightRaw(line, query) : esc(line)}</span>`;
+  });
+
+  return `<pre class="pdf-layout-pre">${renderedLines.join("\n")}</pre>`;
+}
+
+export function buildProofReconciliation({
+  printedValue = "",
+  sourceScale = null,
+  unit = "",
+  val = null,
+  displayedText = "",
+} = {}) {
+  const ccy = String(unit || "").trim();
+  const scaleTag = (() => {
+    if (sourceScale === 1000) return ccy ? `${ccy}'000` : "thousands";
+    if (sourceScale === 1_000_000) return ccy ? `${ccy}m` : "millions";
+    if (sourceScale === 1_000_000_000) return ccy ? `${ccy}bn` : "billions";
+    return ccy;
+  })();
+  const disp = String(displayedText || "").trim();
+  const pv = String(printedValue || "").trim();
+  if (pv) {
+    const left = scaleTag ? `Printed ${pv} (${scaleTag})` : `Printed ${pv}`;
+    return disp ? `${left} → ${disp}` : left;
+  }
+  if (typeof val === "number" && Number.isFinite(val)) {
+    const rawFmt = val.toLocaleString("en-US", { maximumFractionDigits: 2 });
+    const left = ccy ? `Reported ${rawFmt} ${ccy}` : `Reported ${rawFmt}`;
+    return disp ? `${left} → ${disp}` : left;
+  }
+  return disp ? `Displayed ${disp}` : "";
+}
+
+export function isComparativeSource({ filingPeriodEnd = "", periodEnd = "" } = {}) {
+  const fp = String(filingPeriodEnd || "").trim().slice(0, 10);
+  const pe = String(periodEnd || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fp) || !/^\d{4}-\d{2}-\d{2}$/.test(pe)) return false;
+  return fp > pe;
+}
+
+export function serializeProofParam({ documentId = "", locator = "", rowKey = "", period = "" } = {}) {
+  if (!documentId) return "";
+  return [documentId, locator || "", rowKey || "", period || ""]
+    .map((p) => encodeURIComponent(String(p)))
+    .join("|");
+}
+
+export function parseProofParam(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const parts = s.split("|").map((p) => {
+    try {
+      return decodeURIComponent(p);
+    } catch {
+      return p;
+    }
+  });
+  if (!parts[0]) return null;
+  return {
+    documentId: parts[0],
+    locator: parts[1] || "",
+    rowKey: parts[2] || "",
+    period: parts[3] || "",
+  };
+}
+
 // Safe Markdown -> HTML renderer with copyable financial table cards.
-export function renderMarkdown(md, query = "", sectionTitle = "") {
-  const stripped = String(md || "")
-    .replace(/\r\n/g, "\n")
-    .replace(/<!--\s*page:[^>]*-->/gi, "");
+export function renderMarkdown(md, query = "", sectionTitle = "", opts = {}) {
+  const rawMd = String(md || "").replace(/\r\n/g, "\n");
+  const stripped = rawMd.replace(/<!--\s*page:[^>]*-->/gi, "");
+  const highlightTarget = opts?.highlightTarget || null;
+
+  if (isPdfLayoutMarkdown(rawMd, { isPdfLayout: Boolean(opts?.isPdfLayout) })) {
+    return renderPdfLayoutPre(stripped.trim(), query, highlightTarget);
+  }
+
   const lines = stripped.split("\n");
   const out = [];
   let i = 0;
   let tableIdx = 0;
   let firstBlockChecked = false;
   const normSectionTitle = normalizeHeadingText(sectionTitle);
+  const targetTokens = highlightTarget ? buildCandidateNumberTokens(highlightTarget) : [];
+  const targetLabelWords = highlightTarget ? normalizeLabelWords(highlightTarget.label) : [];
+  let tableHitMatched = false;
 
   const inline = (text) => {
     const tokens = String(text ?? "").split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g);
@@ -504,9 +742,52 @@ export function renderMarkdown(md, query = "", sectionTitle = "") {
         i += 1;
       }
       const tid = `fin-table-${tableIdx++}`;
+      let bestRow = -1;
+      let bestCol = -1;
+      let bestSpan = null;
+      if (!tableHitMatched && targetTokens.length) {
+        let bestScore = -1;
+        for (let rIdx = 0; rIdx < rows.length; rIdx += 1) {
+          const row = rows[rIdx];
+          const lScore = lineLabelScore(row[0] ?? "", targetLabelWords);
+          for (let cIdx = 1; cIdx < headers.length; cIdx += 1) {
+            const cellText = String(row[cIdx] ?? "");
+            const span = findTokenSpanInText(cellText, targetTokens);
+            if (!span) continue;
+            const exactBonus =
+              highlightTarget.printedValue &&
+              span.match === String(highlightTarget.printedValue).trim()
+                ? 2
+                : 0;
+            const score = exactBonus + lScore * 4;
+            if (score > bestScore) {
+              bestScore = score;
+              bestRow = rIdx;
+              bestCol = cIdx;
+              bestSpan = span;
+            }
+          }
+        }
+        if (bestRow >= 0) tableHitMatched = true;
+      }
       const thead = `<tr>${headers.map((h) => `<th>${inline(h)}</th>`).join("")}</tr>`;
       const tbody = rows
-        .map((r) => `<tr>${headers.map((_, idx) => `<td>${inline(r[idx] ?? "")}</td>`).join("")}</tr>`)
+        .map((r, rIdx) => {
+          const rowCls = rIdx === bestRow ? ' class="proof-row-hit"' : "";
+          const cells = headers
+            .map((_, cIdx) => {
+              const rawCell = String(r[cIdx] ?? "");
+              if (rIdx === bestRow && cIdx === bestCol && bestSpan) {
+                const before = esc(rawCell.slice(0, bestSpan.start));
+                const hit = esc(rawCell.slice(bestSpan.start, bestSpan.end));
+                const after = esc(rawCell.slice(bestSpan.end));
+                return `<td class="proof-cell-hit">${before}<mark class="proof-hit">${hit}</mark>${after}</td>`;
+              }
+              return `<td>${inline(rawCell)}</td>`;
+            })
+            .join("");
+          return `<tr${rowCls}>${cells}</tr>`;
+        })
         .join("");
       out.push(`
         <div class="table-card" data-table-id="${tid}">
@@ -625,6 +906,10 @@ function updateUrl(replace = false) {
     }
     if (state.familyFilter) {
       params.set("family", state.familyFilter);
+    }
+    if (state.companyTab === "financials" && state.proofOpen && state.proofTarget?.documentId) {
+      const encoded = serializeProofParam(state.proofTarget);
+      if (encoded) params.set("proof", encoded);
     }
     url = `${SPA_BASE}?${params.toString()}`;
   } else {
@@ -845,6 +1130,14 @@ async function selectCompany(
   state.companyFactsLoading = false;
   state.activeArticle = null;
   state.articleLoading = false;
+  ++state.proofSeq;
+  state.proofOpen = false;
+  state.proofTarget = null;
+  state.proofActiveOperandIdx = -1;
+  state.proofDocDetail = null;
+  state.proofSectionData = null;
+  state.proofLoading = false;
+  state.proofError = null;
 
   updateUrl(replaceUrl);
 
@@ -1767,10 +2060,17 @@ export function renderAsReportedTableHtml(
             cell.tie_out === "warn"
               ? ` <span class="fin-tieout-warn" title="Calculation subtotal mismatch">⚠</span>`
               : "";
-          const title = `${r.concept || ""} · ${cell.duration || ""} · ${cell.end || ""}${cell.document_id ? " · Click to open source filing" : ""}`;
+          const title = `${r.concept || ""} · ${cell.duration || ""} · ${cell.end || ""}${cell.document_id ? " · Click to inspect source" : ""}`;
           const locAttr = cell.locator ? ` data-jump-locator="${esc(cell.locator)}"` : "";
+          const cellId = `ar:${rKey}:${p}`;
+          const isActiveProof =
+            Boolean(state.proofOpen && state.proofTarget?.cellId === cellId);
+          const activeCls = isActiveProof ? " proof-cell-active" : "";
+          const proofAttrs = cell.document_id
+            ? ` data-proof-cell="${esc(cellId)}" data-proof-row="${esc(rKey)}" data-proof-period="${esc(p)}" data-proof-label="${esc(r.label || "")}" data-proof-val="${cell.val ?? ""}" data-proof-displayed="${esc(txt)}" data-proof-printed="${esc(cell.printed_value || "")}" data-proof-scale="${cell.source_scale ?? ""}" data-proof-unit="${esc(cell.unit || data?.unit || "")}" data-proof-form="${esc(cell.form_type || periodMeta[p]?.form_type || "")}" data-proof-filed="${esc(cell.filing_date || "")}" data-proof-fpe="${esc(cell.filing_period_end || "")}" data-proof-end="${esc(cell.end || "")}" data-proof-derived="${cell.derived ? "1" : ""}" data-proof-concept="${esc(r.concept || "")}"`
+            : "";
           return cell.document_id
-            ? `<td class="${numCls}"><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${locAttr}>${esc(txt)}</button>${tieMark}${inlineYoyHtml}</td>`
+            ? `<td class="${numCls}"><button type="button" class="xbrl-link${activeCls}" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${locAttr}${proofAttrs}>${esc(txt)}</button>${tieMark}${inlineYoyHtml}</td>`
             : `<td class="${numCls}" title="${esc(title)}">${esc(txt)}${tieMark}${inlineYoyHtml}</td>`;
         })
         .join("");
@@ -2062,8 +2362,15 @@ export function renderCompanyFinancialsPaneHtml({
                       cell.locator && !String(cell.locator).startsWith("esef:")
                         ? String(cell.locator)
                         : "";
+                    const cellId = `std:${rKey}:${p}`;
+                    const isActiveProof =
+                      Boolean(state.proofOpen && state.proofTarget?.cellId === cellId);
+                    const activeCls = isActiveProof ? " proof-cell-active" : "";
+                    const proofAttrs = cell.document_id
+                      ? ` data-proof-cell="${esc(cellId)}" data-proof-row="${esc(rKey)}" data-proof-period="${esc(p)}" data-proof-label="${esc(r.label || "")}" data-proof-val="${cell.val ?? ""}" data-proof-displayed="${esc(txt + badge)}" data-proof-printed="${esc(cell.printed_value || "")}" data-proof-scale="${cell.scale ?? ""}" data-proof-unit="${esc(cell.unit || "")}" data-proof-form="${esc(cell.form || "")}" data-proof-filed="${esc(cell.filed || "")}" data-proof-fpe="" data-proof-end="${esc(cell.end || "")}" data-proof-derived="${cell.basis === "derived" ? "1" : ""}" data-proof-concept="${esc(r.concept || "")}"`
+                      : "";
                     return cell.document_id
-                      ? `<td${clsAttr}><button type="button" class="xbrl-link" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}>${esc(txt + badge)}</button></td>`
+                      ? `<td${clsAttr}><button type="button" class="xbrl-link${activeCls}" title="${esc(title)}" data-jump-doc="${esc(cell.document_id)}"${jumpLoc ? ` data-jump-locator="${esc(jumpLoc)}"` : ""}${proofAttrs}>${esc(txt + badge)}</button></td>`
                       : `<td${clsAttr} title="${esc(title)}">${esc(txt + badge)}</td>`;
                   })
                   .join("")}
@@ -2083,6 +2390,252 @@ export function renderCompanyFinancialsPaneHtml({
           }</div>`
     }
   `;
+}
+
+function findProofCellComponents(rowKey, period) {
+  const ar =
+    state.companyAsReportedSourceKey === state.selectedCompany ? state.companyAsReported : null;
+  if (!ar || !Array.isArray(ar.rows)) return null;
+  const row = ar.rows.find((r) => String(r.key || r.concept || r.label || "") === String(rowKey));
+  const cell = row?.values?.[period];
+  return Array.isArray(cell?.components) && cell.components.length ? cell.components : null;
+}
+
+export function renderSourceProofDockHtml({
+  open = false,
+  heightPx = 340,
+  viewMode = "extracted",
+  loading = false,
+  error = null,
+  target = null,
+  activeOperandIdx = -1,
+  docDetail = null,
+  sectionData = null,
+} = {}) {
+  if (!open || !target) return "";
+  const doc = docDetail?.document || null;
+  const mime = String(doc?.source_mime || "").toLowerCase();
+  const isPdf = mime.includes("pdf");
+  const hasRaw = Boolean(doc?.has_raw_artifact);
+  const activeOp =
+    activeOperandIdx >= 0 && Array.isArray(target.components) && target.components[activeOperandIdx]
+      ? target.components[activeOperandIdx]
+      : null;
+
+  const effDocId = activeOp?.document_id || target.documentId || "";
+  const effLocator = activeOp ? activeOp.locator || "" : target.locator || "";
+  const effPrinted = activeOp ? activeOp.printed_value || "" : target.printedValue || "";
+  const effScale = activeOp
+    ? activeOp.source_scale ?? target.sourceScale
+    : target.sourceScale ?? null;
+  const effUnit = activeOp?.unit || target.unit || "";
+  const effVal = activeOp ? activeOp.val : target.val;
+  const effDisplayed = activeOp
+    ? formatNumber(activeOp.val, effUnit)
+    : target.displayedText || "";
+  const effForm = activeOp?.form_type || doc?.display_form_type || target.formType || "";
+  const effFiled = activeOp?.filing_date || doc?.filing_date || target.filingDate || "";
+  const effFpe = activeOp?.filing_period_end || doc?.period_end || target.filingPeriodEnd || "";
+  const effEnd = activeOp?.end || target.periodEnd || "";
+
+  const recLine = buildProofReconciliation({
+    printedValue: effPrinted,
+    sourceScale: effScale,
+    unit: effUnit,
+    val: effVal,
+    displayedText: effDisplayed,
+  });
+  const isComp = isComparativeSource({ filingPeriodEnd: effFpe, periodEnd: effEnd });
+  const locText = effLocator || sectionData?.locator || "";
+  const provParts = [effForm, effFiled ? `Filed ${effFiled}` : "", locText].filter(Boolean);
+  const pdfRawUrl = isPdf && effDocId ? buildPdfRawUrl(effDocId, locText) : "";
+  const pdfPageMatch = /^page:(\d+)$/i.exec(String(locText || ""));
+  const pdfBtnLabel = pdfPageMatch ? `Open PDF p. ${pdfPageMatch[1]} ↗` : "Open PDF ↗";
+  const safeExtUrl = isSafeHttpsUrl(doc?.source_url) ? doc.source_url : "";
+  const modeToggleHtml =
+    isPdf && hasRaw
+      ? `
+        <div class="segmented" role="group" aria-label="Proof view mode">
+          <button type="button" class="seg-btn ${viewMode === "extracted" ? "active" : ""}" data-proof-mode="extracted">Highlighted Text</button>
+          <button type="button" class="seg-btn ${viewMode === "pdf" ? "active" : ""}" data-proof-mode="pdf">Original PDF</button>
+        </div>
+      `
+      : "";
+
+  const operandsHtml =
+    Array.isArray(target.components) && target.components.length
+      ? `
+        <div class="proof-dock-operands" role="group" aria-label="Derived formula operands">
+          <span class="proof-prov-chip">Derived formula:</span>
+          ${target.components
+            .map((op, idx) => {
+              const sign = idx === 0 && op.operator === "+" ? "" : `${op.operator || "+"} `;
+              const isAct = idx === activeOperandIdx;
+              const opVal = op.printed_value || formatNumber(op.val, op.unit || effUnit);
+              return `<button type="button" class="proof-operand-btn${isAct ? " active" : ""}" data-proof-operand="${idx}">${esc(`${sign}${op.label}: ${opVal}`)}</button>`;
+            })
+            .join("")}
+        </div>
+      `
+      : "";
+
+  let bodyHtml = "";
+  if (loading) {
+    bodyHtml = `<div class="empty-state">Loading source proof…</div>`;
+  } else if (error) {
+    bodyHtml = `<div class="empty-state">Unable to load source filing: ${esc(error)}</div>`;
+  } else if (viewMode === "pdf" && isPdf && hasRaw && pdfRawUrl) {
+    bodyHtml = `<iframe class="proof-dock-frame" data-proof-frame-key="${esc(pdfRawUrl)}" src="${esc(pdfRawUrl)}" title="Source filing PDF"></iframe>`;
+  } else if (sectionData?.markdown) {
+    const noticeParts = [];
+    if (target.derived && !activeOp) {
+      noticeParts.push("Derived figure — verify against underlying components or filing.");
+    }
+    if (!locText) {
+      noticeParts.push("Section-level anchor unavailable for this filing; showing opening section.");
+    } else if (isPdf && !effPrinted && !effVal) {
+      noticeParts.push("Page-level anchor only.");
+    }
+    if (!hasRaw && isPdf) {
+      noticeParts.push("Original PDF artifact unavailable locally.");
+    }
+    const noticeHtml = noticeParts.length
+      ? `<div class="proof-dock-notice">${esc(noticeParts.join(" "))}</div>`
+      : "";
+    const rendered = renderMarkdown(
+      sectionData.markdown,
+      "",
+      sectionData.title || "",
+      {
+        isPdfLayout: isPdf,
+        highlightTarget: {
+          label: target.label || "",
+          printedValue: effPrinted,
+          val: typeof effVal === "number" ? effVal : null,
+          sourceScale: typeof effScale === "number" ? effScale : null,
+        },
+      }
+    );
+    bodyHtml = `${noticeHtml}<div class="md-content">${rendered}</div>`;
+  } else {
+    bodyHtml = `<div class="empty-state">No extracted section text available for this filing.${safeExtUrl ? ` <a href="${esc(safeExtUrl)}" target="_blank" rel="noopener noreferrer">View at source ↗</a>` : ""}</div>`;
+  }
+
+  return `
+    <section class="proof-dock" id="source-proof-dock" aria-label="Source proof" style="height:${Math.max(200, Math.min(700, Number(heightPx) || 340))}px">
+      <div class="proof-dock-resize" id="proof-dock-resize" role="separator" aria-orientation="horizontal" aria-label="Resize source proof panel"></div>
+      <div class="proof-dock-head">
+        <div class="proof-dock-meta">
+          <span class="proof-dock-title">${esc(target.label || "Source Proof")}${target.period ? ` · ${esc(target.period)}` : ""}</span>
+          ${recLine ? `<span class="proof-rec-pill">${esc(recLine)}</span>` : ""}
+          ${provParts.length ? `<span class="proof-prov-chip">${esc(provParts.join(" · "))}</span>` : ""}
+          ${isComp ? `<span class="badge badge-amber">Comparative column in later filing</span>` : ""}
+          ${target.derived ? `<span class="badge badge-muted">Derived</span>` : ""}
+        </div>
+        <div class="toolbar-actions">
+          ${modeToggleHtml}
+          ${pdfRawUrl && hasRaw ? `<a href="${esc(pdfRawUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">${esc(pdfBtnLabel)}</a>` : ""}
+          ${sectionData?.citation ? `<button type="button" class="btn btn-xs" id="proof-copy-citation-btn">Copy Citation</button>` : ""}
+          ${effDocId ? `<button type="button" class="btn btn-xs" id="proof-open-reader-btn">Open full filing ↗</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-xs" id="proof-close-btn" aria-label="Close source proof">×</button>
+        </div>
+      </div>
+      ${operandsHtml}
+      <div class="proof-dock-body" id="proof-dock-body">${bodyHtml}</div>
+    </section>
+  `;
+}
+
+function scrollProofHitIntoView() {
+  const body = document.getElementById("proof-dock-body");
+  if (!body) return;
+  const hit = body.querySelector("mark.proof-hit, .pdf-line-hit, .proof-cell-hit");
+  if (hit && typeof hit.scrollIntoView === "function") {
+    hit.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
+  }
+}
+
+function closeSourceProof({ replaceUrl = true } = {}) {
+  if (!state.proofOpen) return;
+  ++state.proofSeq;
+  state.proofOpen = false;
+  state.proofTarget = null;
+  state.proofActiveOperandIdx = -1;
+  state.proofDocDetail = null;
+  state.proofSectionData = null;
+  state.proofLoading = false;
+  state.proofError = null;
+  updateUrl(replaceUrl);
+  renderCompaniesView();
+}
+
+async function openSourceProof(target, { operandIdx = -1, replaceUrl = true } = {}) {
+  if (!target?.documentId) return;
+  const reqId = ++state.proofSeq;
+  state.proofOpen = true;
+  state.proofTarget = target;
+  state.proofActiveOperandIdx = operandIdx;
+  state.proofLoading = true;
+  state.proofError = null;
+  state.proofViewMode = "extracted";
+  updateUrl(replaceUrl);
+  renderCompaniesView();
+
+  const activeOp =
+    operandIdx >= 0 && Array.isArray(target.components) && target.components[operandIdx]
+      ? target.components[operandIdx]
+      : null;
+  const docId = activeOp?.document_id || target.documentId;
+  const locator = activeOp ? activeOp.locator || "" : target.locator || "";
+
+  try {
+    const detail = await apiGetCached(`/api/documents/${encodeURIComponent(docId)}`);
+    if (reqId !== state.proofSeq) return;
+    state.proofDocDetail = detail;
+    const chosenLoc = locator || chooseInitialSection(detail.outline || [], "");
+    const secQs = new URLSearchParams();
+    if (chosenLoc) secQs.set("locator", chosenLoc);
+    const secData = await apiGetCached(`/api/documents/${encodeURIComponent(docId)}/section?${secQs}`);
+    if (reqId !== state.proofSeq) return;
+    state.proofSectionData = secData;
+    state.proofLoading = false;
+    renderCompaniesView();
+    scrollProofHitIntoView();
+  } catch (err) {
+    if (reqId !== state.proofSeq) return;
+    state.proofLoading = false;
+    state.proofError = err.message || "Request failed";
+    renderCompaniesView();
+  }
+}
+
+function extractProofTargetFromButton(btn) {
+  const rowKey = btn.dataset.proofRow || "";
+  const period = btn.dataset.proofPeriod || "";
+  const rawVal = btn.dataset.proofVal;
+  const rawScale = btn.dataset.proofScale;
+  const parsedVal = rawVal !== undefined && rawVal !== "" ? Number(rawVal) : null;
+  const parsedScale = rawScale !== undefined && rawScale !== "" ? Number(rawScale) : null;
+  return {
+    cellId: btn.dataset.proofCell || "",
+    documentId: btn.dataset.jumpDoc || "",
+    locator: btn.dataset.jumpLocator || "",
+    rowKey,
+    period,
+    label: btn.dataset.proofLabel || "",
+    val: Number.isFinite(parsedVal) ? parsedVal : null,
+    displayedText: btn.dataset.proofDisplayed || btn.textContent.trim(),
+    printedValue: btn.dataset.proofPrinted || "",
+    sourceScale: Number.isFinite(parsedScale) && parsedScale > 0 ? parsedScale : null,
+    unit: btn.dataset.proofUnit || "",
+    formType: btn.dataset.proofForm || "",
+    filingDate: btn.dataset.proofFiled || "",
+    filingPeriodEnd: btn.dataset.proofFpe || "",
+    periodEnd: btn.dataset.proofEnd || "",
+    derived: btn.dataset.proofDerived === "1",
+    concept: btn.dataset.proofConcept || "",
+    components: findProofCellComponents(rowKey, period),
+  };
 }
 
 function renderCompanyFinancialsPane() {
@@ -2643,12 +3196,32 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
     `;
   }
 
-  const matrixHtml = `
+  const showProofDock = Boolean(
+    state.companyTab === "financials" && state.proofOpen && state.proofTarget
+  );
+  const proofDockHtml = showProofDock
+    ? renderSourceProofDockHtml({
+        open: true,
+        heightPx: state.proofHeightPx,
+        viewMode: state.proofViewMode,
+        loading: state.proofLoading,
+        error: state.proofError,
+        target: state.proofTarget,
+        activeOperandIdx: state.proofActiveOperandIdx,
+        docDetail: state.proofDocDetail,
+        sectionData: state.proofSectionData,
+      })
+    : "";
+
+  const innerMatrixHtml = `
     <div class="mobile-rail-bar">
       <button type="button" class="btn btn-xs mobile-rail-toggle" id="mobile-show-list-btn">← All ${state.companies.length} companies</button>
     </div>
     ${rightPaneHtml}
   `;
+  const matrixHtml = showProofDock
+    ? `<div class="matrix-scroll-area">${innerMatrixHtml}</div>${proofDockHtml}`
+    : innerMatrixHtml;
 
   const existingLayout = main.querySelector(".companies-layout");
   let matrixPane = existingLayout?.querySelector(".matrix-pane") || null;
@@ -2658,15 +3231,22 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
 
   if (existingLayout && matrixPane) {
     // Preserve the left company rail DOM, scroll position, filter input focus, and in-flight clicks.
-    const prevScrollTop = shouldResetScroll ? 0 : matrixPane.scrollTop;
+    const prevScroller = matrixPane.querySelector(".matrix-scroll-area") || matrixPane;
+    const prevScrollTop = shouldResetScroll ? 0 : prevScroller.scrollTop;
     existingLayout.classList.toggle("mobile-show-list", Boolean(state.mobileShowList));
     syncCompanyRailActiveState(
       existingLayout.querySelector(".company-list"),
       state.selectedCompany,
       state.unknownCompany
     );
+    matrixPane.classList.toggle("has-proof-dock", showProofDock);
     matrixPane.innerHTML = matrixHtml;
-    matrixPane.scrollTop = prevScrollTop;
+    if (showProofDock) {
+      const nextScroller = matrixPane.querySelector(".matrix-scroll-area");
+      if (nextScroller) nextScroller.scrollTop = prevScrollTop;
+    } else {
+      matrixPane.scrollTop = prevScrollTop;
+    }
   } else {
     const scopeFilterHtml = hasScopeFlags
       ? `
@@ -2696,7 +3276,7 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
             ${renderCompanyListItems(filterVal)}
           </div>
         </aside>
-        <section class="matrix-pane">
+        <section class="matrix-pane${showProofDock ? " has-proof-dock" : ""}">
           ${matrixHtml}
         </section>
       </div>
@@ -2994,10 +3574,121 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
     }
   });
   matrixPane.querySelectorAll("[data-jump-doc]").forEach((btn) => {
-    btn.addEventListener("click", () =>
-      openDocument(btn.dataset.jumpDoc, { locator: btn.dataset.jumpLocator || "" })
-    );
+    btn.addEventListener("click", () => {
+      if (state.companyTab === "financials" && btn.dataset.proofCell) {
+        openSourceProof(extractProofTargetFromButton(btn), { replaceUrl: true });
+      } else {
+        openDocument(btn.dataset.jumpDoc, { locator: btn.dataset.jumpLocator || "" });
+      }
+    });
   });
+
+  // Grid keyboard traversal (arrow keys move between financial cells and update open dock in place)
+  const finTable = matrixPane.querySelector("#company-xbrl-table");
+  if (finTable && state.companyTab === "financials") {
+    const finRows = [...finTable.querySelectorAll("tbody tr")];
+    finTable.addEventListener("keydown", (e) => {
+      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+      const curBtn = e.target?.closest?.("button[data-proof-cell]");
+      if (!curBtn) return;
+      const curTd = curBtn.closest("td");
+      const curTr = curBtn.closest("tr");
+      if (!curTd || !curTr) return;
+      const rIdx = finRows.indexOf(curTr);
+      const cells = [...curTr.children];
+      const cIdx = cells.indexOf(curTd);
+      if (rIdx < 0 || cIdx < 0) return;
+
+      let nextBtn = null;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        const step = e.key === "ArrowRight" ? 1 : -1;
+        for (let c = cIdx + step; c >= 0 && c < cells.length; c += step) {
+          const cand = cells[c]?.querySelector("button[data-proof-cell]");
+          if (cand) {
+            nextBtn = cand;
+            break;
+          }
+        }
+      } else {
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        for (let r = rIdx + step; r >= 0 && r < finRows.length; r += step) {
+          const cand = finRows[r]?.children[cIdx]?.querySelector("button[data-proof-cell]");
+          if (cand) {
+            nextBtn = cand;
+            break;
+          }
+        }
+      }
+      if (!nextBtn) return;
+      e.preventDefault();
+      nextBtn.focus();
+      if (state.proofOpen) {
+        openSourceProof(extractProofTargetFromButton(nextBtn), { replaceUrl: true });
+      }
+    });
+  }
+
+  // Wire Source Proof dock controls
+  const proofDockEl = matrixPane.querySelector("#source-proof-dock");
+  if (proofDockEl) {
+    proofDockEl.querySelector("#proof-close-btn")?.addEventListener("click", () => {
+      closeSourceProof({ replaceUrl: true });
+    });
+    proofDockEl.querySelector("#proof-open-reader-btn")?.addEventListener("click", () => {
+      const t = state.proofTarget;
+      const activeOp =
+        state.proofActiveOperandIdx >= 0 && t?.components?.[state.proofActiveOperandIdx]
+          ? t.components[state.proofActiveOperandIdx]
+          : null;
+      const docId = activeOp?.document_id || t?.documentId;
+      const loc = activeOp ? activeOp.locator || "" : state.proofSectionData?.locator || t?.locator || "";
+      if (docId) openDocument(docId, { locator: loc });
+    });
+    proofDockEl.querySelector("#proof-copy-citation-btn")?.addEventListener("click", async () => {
+      const sec = state.proofSectionData;
+      const text = [sec?.citation, sec?.viewer_url || window.location.href].filter(Boolean).join(" ");
+      await navigator.clipboard.writeText(text);
+      showToast("Citation copied to clipboard");
+    });
+    proofDockEl.querySelectorAll("[data-proof-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.proofMode === "pdf" ? "pdf" : "extracted";
+        if (nextMode === state.proofViewMode) return;
+        state.proofViewMode = nextMode;
+        renderCompaniesView();
+        if (nextMode === "extracted") scrollProofHitIntoView();
+      });
+    });
+    proofDockEl.querySelectorAll("[data-proof-operand]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.proofOperand);
+        if (!Number.isInteger(idx) || !state.proofTarget) return;
+        openSourceProof(state.proofTarget, { operandIdx: idx, replaceUrl: true });
+      });
+    });
+    const resizeHandle = proofDockEl.querySelector("#proof-dock-resize");
+    resizeHandle?.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = proofDockEl.getBoundingClientRect().height;
+      const onMove = (ev) => {
+        const nextH = Math.max(200, Math.min(Math.round(window.innerHeight * 0.72), Math.round(startH + (startY - ev.clientY))));
+        state.proofHeightPx = nextH;
+        proofDockEl.style.height = `${nextH}px`;
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        try {
+          localStorage.setItem("earnings_watch_proof_height", String(state.proofHeightPx));
+        } catch {
+          // Ignore storage restrictions.
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
 }
 
 const EVENT_TYPE_LABELS = {
@@ -3834,7 +4525,11 @@ function renderReaderView() {
   const isPdfRaw = mime.includes("pdf");
   const isHtmlRaw = mime.includes("html");
   const inlineHtmlDisallowed = state.me?.allow_inline_html === false;
-  const rawUrl = `/api/documents/${encodeURIComponent(doc.document_id)}/raw`;
+  const rawUrl = isPdfRaw
+    ? buildPdfRawUrl(doc.document_id, state.activeLocator)
+    : `/api/documents/${encodeURIComponent(doc.document_id)}/raw`;
+  const pdfPageMatch = isPdfRaw ? /^page:(\d+)$/i.exec(String(state.activeLocator || "")) : null;
+  const pdfPageLabel = pdfPageMatch ? `Open PDF p. ${pdfPageMatch[1]} ↗` : "Open PDF ↗";
   const safeSourceUrl = isSafeHttpsUrl(doc.source_url) ? doc.source_url : "";
   const activeComp = state.companies.find((c) => c.source_key === doc.source_key);
   const canRedline = isComparableFamily(doc.form_family) && (doc.peer_documents || []).length > 0;
@@ -3874,7 +4569,7 @@ function renderReaderView() {
         <button type="button" class="seg-btn ${state.readerMode === "raw" ? "active" : ""}" data-mode="raw">Original PDF</button>
         <button type="button" class="seg-btn ${state.readerMode === "structured" ? "active" : ""}" data-mode="structured">Extracted Text</button>
       </div>
-      <a href="${rawUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">Open PDF ↗</a>
+      <a href="${rawUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-xs">${esc(pdfPageLabel)}</a>
     `;
   } else if (isHtmlRaw && inlineHtmlDisallowed) {
     modeControlsHtml = `
@@ -3982,7 +4677,7 @@ function renderReaderView() {
               <span>${esc(sec?.citation || "")}</span>
               ${sec?.ocr_used ? '<span class="badge badge-amber">OCR</span>' : ""}
             </div>
-            <div class="md-content">${renderMarkdown(sec?.markdown || "", state.activeQuery, secDisplayTitle)}</div>
+            <div class="md-content">${renderMarkdown(sec?.markdown || "", state.activeQuery, secDisplayTitle, { isPdfLayout: isPdfRaw })}</div>
             ${
               outline.length > 1
                 ? `
@@ -4493,6 +5188,20 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
         keepFamily: true,
         explicitTab: rawTabParam,
       });
+      const proofParam = parseProofParam(params.get("proof"));
+      if (proofParam && state.companyTab === "financials") {
+        await openSourceProof(
+          {
+            documentId: proofParam.documentId,
+            locator: proofParam.locator,
+            rowKey: proofParam.rowKey,
+            period: proofParam.period,
+            label: proofParam.rowKey,
+            cellId: proofParam.rowKey && proofParam.period ? `ar:${proofParam.rowKey}:${proofParam.period}` : "",
+          },
+          { replaceUrl: true }
+        );
+      }
     } else {
       state.familyFilter = familyParam;
       await loadLatestFeed({ replaceUrl, keepFamily: true });
@@ -4623,6 +5332,11 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
     }
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "Escape" && state.view === "companies" && state.proofOpen) {
+      e.preventDefault();
+      closeSourceProof({ replaceUrl: true });
+      return;
+    }
     if (e.key === "/") {
       e.preventDefault();
       openCmdPalette();

@@ -1278,3 +1278,146 @@ def test_quarterly_time_series_grouped_headers_range_slicer_export_and_chart_thi
         assert.ok(emptyQArHtml.includes("View Standardized (Quarterly)"));
         """
     )
+
+
+def test_slice_a_pdf_page_url_pre_highlight_reconciliation_and_proof_dock() -> None:
+    _run_node(
+        """
+        // 1. PDF raw URL appends #page=N only for valid page:N locators
+        assert.equal(app.buildPdfRawUrl("doc-1", "page:117"), "/api/documents/doc-1/raw#page=117");
+        assert.equal(app.buildPdfRawUrl("doc-1", "page:1"), "/api/documents/doc-1/raw#page=1");
+        assert.equal(app.buildPdfRawUrl("doc-1", "item:8#p2"), "/api/documents/doc-1/raw");
+        assert.equal(app.buildPdfRawUrl("doc-1", ""), "/api/documents/doc-1/raw");
+
+        // 2. pdftotext -layout page renders inside <pre class="pdf-layout-pre"> (never collapsed to <p>)
+        //    and highlights the exact printed token on the matching row without comma-splitting
+        const pdfPageMd = [
+          "<!-- page: 117 -->",
+          "Consolidated Statement of Profit or Loss",
+          "                                              2025         2024",
+          "Revenue                              5    45,456,166   39,241,431",
+          "Cost of sales                            (24,077,056) (23,225,309)",
+          "Gross profit                              21,379,110   16,016,122",
+        ].join("\\n");
+        const renderedPdf = app.renderMarkdown(pdfPageMd, "", "Page 117", {
+          isPdfLayout: true,
+          highlightTarget: {
+            label: "Cost of sales",
+            printedValue: "(24,077,056)",
+            val: -24077056000,
+            sourceScale: 1000,
+          },
+        });
+        assert.ok(renderedPdf.includes('<pre class="pdf-layout-pre">'), "PDF layout must render in <pre>");
+        assert.ok(!renderedPdf.includes("<p>Consolidated Statement"), "PDF layout must not collapse into <p>");
+        assert.ok(
+          renderedPdf.includes('<span class="pdf-line pdf-line-hit">') &&
+            renderedPdf.includes('<mark class="proof-hit">(24,077,056)</mark>'),
+          "exact printed value on matching row must be highlighted"
+        );
+        // Must not comma-split into separate 24 / 077 / 056 marks
+        assert.ok(!renderedPdf.includes('<mark class="proof-hit">24</mark>'));
+
+        // 3. Pipe table row + cell highlighting works for Databook / HTML tables
+        const pipeMd = [
+          "| Line Item | FY2025 | FY2024 |",
+          "| --- | --- | --- |",
+          "| Revenue | 14,820 | 12,345 |",
+          "| Cost of sales | (9,100) | (7,800) |",
+        ].join("\\n");
+        const renderedTable = app.renderMarkdown(pipeMd, "", "Income Statement", {
+          highlightTarget: {
+            label: "Cost of sales",
+            printedValue: "(9,100)",
+            val: -9100000000,
+            sourceScale: 1000000,
+          },
+        });
+        assert.ok(renderedTable.includes('class="proof-row-hit"'));
+        assert.ok(renderedTable.includes('class="proof-cell-hit"'));
+        assert.ok(renderedTable.includes('<mark class="proof-hit">(9,100)</mark>'));
+
+        // 4. Reconciliation & comparative helpers
+        const rec = app.buildProofReconciliation({
+          printedValue: "(24,077,056)",
+          sourceScale: 1000,
+          unit: "RMB",
+          displayedText: "-24,077.1M",
+        });
+        assert.ok(rec.includes("(24,077,056)"));
+        assert.ok(rec.includes("RMB'000") || rec.includes("thousands"));
+        assert.ok(rec.includes("-24,077.1M"));
+
+        assert.equal(
+          app.isComparativeSource({ filingPeriodEnd: "2026-09-30", periodEnd: "2025-12-31" }),
+          true
+        );
+        assert.equal(
+          app.isComparativeSource({ filingPeriodEnd: "2025-12-31", periodEnd: "2025-12-31" }),
+          false
+        );
+
+        // 5. Proof URL serialization round-trip
+        const encoded = app.serializeProofParam({
+          documentId: "doc-123",
+          locator: "page:117",
+          rowKey: "pdf:pnl:cost_of_revenue",
+          period: "FY2025",
+        });
+        assert.deepEqual(app.parseProofParam(encoded), {
+          documentId: "doc-123",
+          locator: "page:117",
+          rowKey: "pdf:pnl:cost_of_revenue",
+          period: "FY2025",
+        });
+
+        // 6. Proof dock HTML renders reconciliation strip, provenance chip, comparative badge, and operand chips
+        const dockHtml = app.renderSourceProofDockHtml({
+          open: true,
+          heightPx: 320,
+          viewMode: "extracted",
+          loading: false,
+          error: null,
+          target: {
+            documentId: "doc-ar-2025",
+            locator: "page:117",
+            label: "Cost of sales",
+            period: "FY2024",
+            displayedText: "-23,225.3M",
+            printedValue: "(23,225,309)",
+            sourceScale: 1000,
+            unit: "RMB",
+            formType: "Annual Report",
+            filingDate: "2026-04-01",
+            filingPeriodEnd: "2025-12-31",
+            periodEnd: "2024-12-31",
+            derived: true,
+            components: [
+              { label: "Q2 6M", val: 240e6, unit: "USD", document_id: "doc-q2", locator: "page:18", printed_value: "240", operator: "+" },
+              { label: "Q1 3M", val: 110e6, unit: "USD", document_id: "doc-q1", locator: "page:14", printed_value: "110", operator: "-" },
+            ],
+          },
+          docDetail: {
+            document: {
+              document_id: "doc-ar-2025",
+              source_mime: "application/pdf",
+              has_raw_artifact: true,
+              display_form_type: "Annual Report",
+              filing_date: "2026-04-01",
+              source_url: "https://example.com/ar2025.pdf",
+            },
+          },
+          sectionData: {
+            locator: "page:117",
+            title: "Page 117",
+            markdown: pdfPageMd,
+            citation: "[2359 Annual Report 2025 · page:117]",
+          },
+        });
+        assert.ok(dockHtml.includes("proof-dock"));
+        assert.ok(dockHtml.includes("Comparative column in later filing"));
+        assert.ok(dockHtml.includes("/api/documents/doc-ar-2025/raw#page=117"));
+        assert.ok(dockHtml.includes("data-proof-operand"));
+        assert.ok(dockHtml.includes('<pre class="pdf-layout-pre">'));
+        """
+    )

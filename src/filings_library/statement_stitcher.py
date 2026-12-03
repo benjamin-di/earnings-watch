@@ -537,9 +537,15 @@ def stitch_as_reported_statement(
         form_family = _classify_tree_family(tree)
         fam_prio = _form_family_priority(form_family)
         filing_date = sanitize_filed_date(str(tree.get("filing_date") or ""))
+        filing_period_end = str(tree.get("period_end") or "").strip()[:10] or None
         doc_id = str(tree.get("document_id") or "")
         tree_calcs = stmt_block.get("calculations") or []
         stmt_source_scale = stmt_block.get("source_scale")
+        stmt_scale_int = (
+            int(stmt_source_scale)
+            if isinstance(stmt_source_scale, (int, float)) and stmt_source_scale > 0
+            else None
+        )
         stmt_source_decimals = int(stmt_block.get("source_decimals") or 0)
         stmt_precision: float | None = None
         if isinstance(stmt_source_scale, (int, float)) and stmt_source_scale > 0:
@@ -613,6 +619,7 @@ def stitch_as_reported_statement(
                 unit = str(v.get("unit") or dominant_unit)
                 end = str(v.get("end") or "").strip()[:10]
                 loc = str(v.get("locator") or "").strip() or None
+                printed_val = str(v.get("printed_value") or "").strip() or None
                 rank = (fam_prio, filing_date, end)
 
                 if statement == "cf" and periodicity == "quarterly" and cf_mode == "standalone":
@@ -631,10 +638,13 @@ def stitch_as_reported_statement(
                                     "unit": unit,
                                     "document_id": doc_id or None,
                                     "locator": loc,
+                                    "printed_value": printed_val,
+                                    "source_scale": stmt_scale_int,
                                     "end": end,
                                     "duration": eff_dur,
-                                    "form_type": form_type,
-                                    "filing_date": filing_date,
+                                    "form_type": form_type or None,
+                                    "filing_date": filing_date or None,
+                                    "filing_period_end": filing_period_end,
                                 },
                             )
                     continue
@@ -671,6 +681,11 @@ def stitch_as_reported_statement(
                         "unit": unit,
                         "document_id": doc_id or None,
                         "locator": loc,
+                        "printed_value": printed_val,
+                        "source_scale": stmt_scale_int,
+                        "form_type": form_type or None,
+                        "filing_date": filing_date or None,
+                        "filing_period_end": filing_period_end,
                         "end": end,
                         "duration": eff_dur,
                         "derived": False,
@@ -716,11 +731,22 @@ def stitch_as_reported_statement(
             q3_3m = cf_ytd_slots.get((r_i, fy_i, "Q3", "3M"))
             q3_9m = cf_ytd_slots.get((r_i, fy_i, "Q3", "9M"))
 
-            def _emit_cf(pkey: str, cell: dict[str, Any], derived: bool) -> None:
-                rows_out[r_i]["values"][pkey] = {
+            def _emit_cf(
+                pkey: str,
+                cell: dict[str, Any],
+                derived: bool,
+                components: list[dict[str, Any]] | None = None,
+            ) -> None:
+                emitted: dict[str, Any] = {
                     "val": round(float(cell["val"]), 6),
                     "unit": cell["unit"],
                     "document_id": cell["document_id"],
+                    "locator": cell.get("locator"),
+                    "printed_value": None if derived else cell.get("printed_value"),
+                    "source_scale": cell.get("source_scale"),
+                    "form_type": cell.get("form_type"),
+                    "filing_date": cell.get("filing_date"),
+                    "filing_period_end": cell.get("filing_period_end"),
                     "end": cell["end"],
                     "duration": "3M",
                     "derived": derived,
@@ -728,17 +754,38 @@ def stitch_as_reported_statement(
                     "yoy_pct": None,
                     "tie_out": None,
                 }
+                if components:
+                    emitted["components"] = components
+                rows_out[r_i]["values"][pkey] = emitted
                 prev_pm = period_meta_map.get(pkey)
-                if prev_pm is None or cell["filing_date"] > str(prev_pm.get("_filed") or ""):
+                if prev_pm is None or str(cell.get("filing_date") or "") > str(
+                    prev_pm.get("_filed") or ""
+                ):
                     period_meta_map[pkey] = {
                         "label": pkey,
                         "period_end": cell["end"],
                         "duration": "3M",
-                        "form_type": cell["form_type"],
+                        "form_type": cell.get("form_type") or "",
                         "document_id": cell["document_id"],
                         "tie_out": None,
-                        "_filed": cell["filing_date"],
+                        "_filed": cell.get("filing_date") or "",
                     }
+
+            def _cf_comp(label_s: str, c: dict[str, Any], op: str) -> dict[str, Any]:
+                return {
+                    "label": label_s,
+                    "val": round(float(c["val"]), 6),
+                    "unit": c["unit"],
+                    "document_id": c["document_id"],
+                    "locator": c.get("locator"),
+                    "printed_value": c.get("printed_value"),
+                    "source_scale": c.get("source_scale"),
+                    "form_type": c.get("form_type"),
+                    "filing_date": c.get("filing_date"),
+                    "filing_period_end": c.get("filing_period_end"),
+                    "end": c["end"],
+                    "operator": op,
+                }
 
             if q1 is not None:
                 _emit_cf(f"{fy_i}-Q1", q1[1], derived=False)
@@ -749,6 +796,10 @@ def stitch_as_reported_statement(
                     f"{fy_i}-Q2",
                     {**q2_6m[1], "val": q2_6m[1]["val"] - q1[1]["val"]},
                     derived=True,
+                    components=[
+                        _cf_comp(f"{fy_i}-Q2 (6M)", q2_6m[1], "+"),
+                        _cf_comp(f"{fy_i}-Q1 (3M)", q1[1], "-"),
+                    ],
                 )
             if q3_3m is not None:
                 _emit_cf(f"{fy_i}-Q3", q3_3m[1], derived=False)
@@ -757,6 +808,10 @@ def stitch_as_reported_statement(
                     f"{fy_i}-Q3",
                     {**q3_9m[1], "val": q3_9m[1]["val"] - q2_6m[1]["val"]},
                     derived=True,
+                    components=[
+                        _cf_comp(f"{fy_i}-Q3 (9M)", q3_9m[1], "+"),
+                        _cf_comp(f"{fy_i}-Q2 (6M)", q2_6m[1], "-"),
+                    ],
                 )
 
     # Prune sparse "ghost" columns (< 25% of widest column's populated cells when widest >= 4)

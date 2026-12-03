@@ -412,3 +412,165 @@ def test_as_reported_api_auth_boundaries_and_xlsx_export(tmp_path: Path) -> None
     assert "Cash Flow" in wb.sheetnames
     assert "Tie-Out Checks" in wb.sheetnames
     wb.close()
+
+
+def test_stitcher_preserves_printed_value_scale_comparative_and_standalone_cf_provenance() -> None:
+    """Slice A: stitcher preserves printed_value/source_scale/filing metadata and standalone CF locator + components."""
+    trees = [
+        {
+            "schema": 1,
+            "accession": "pdf-ar-2025",
+            "document_id": "doc-ar-2025",
+            "form_type": "Annual Report",
+            "filing_date": "2026-04-01",
+            "period_end": "2025-12-31",
+            "statements": {
+                "pnl": {
+                    "role": "pdf:pnl",
+                    "title": "Consolidated Statement of Profit or Loss",
+                    "unit": "RMB",
+                    "source_scale": 1000,
+                    "rows": [
+                        {
+                            "concept": "pdf:pnl:cost_of_revenue",
+                            "label": "Cost of sales",
+                            "depth": 0,
+                            "is_abstract": False,
+                            "is_total": False,
+                            "parent_concept": "",
+                            "values": [
+                                {
+                                    "end": "2025-12-31",
+                                    "duration": "12M",
+                                    "val": -24_077_056_000.0,
+                                    "unit": "RMB",
+                                    "locator": "page:117",
+                                    "printed_value": "(24,077,056)",
+                                },
+                                {
+                                    "end": "2024-12-31",
+                                    "duration": "12M",
+                                    "val": -23_225_309_000.0,
+                                    "unit": "RMB",
+                                    "locator": "page:117",
+                                    "printed_value": "(23,225,309)",
+                                },
+                            ],
+                        }
+                    ],
+                    "calculations": [],
+                },
+            },
+        },
+        # Standalone quarterly CF: Q1 3M + Q2 6M -> derived Q2 3M
+        {
+            "schema": 1,
+            "accession": "q1-2026",
+            "document_id": "doc-q1-2026",
+            "form_type": "10-Q",
+            "filing_date": "2026-05-01",
+            "period_end": "2026-03-31",
+            "statements": {
+                "cf": {
+                    "role": "pdf:cf",
+                    "title": "Consolidated Statements of Cash Flows",
+                    "unit": "USD",
+                    "source_scale": 1_000_000,
+                    "rows": [
+                        {
+                            "concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+                            "label": "Operating cash flow",
+                            "depth": 0,
+                            "is_abstract": False,
+                            "is_total": True,
+                            "parent_concept": "",
+                            "values": [
+                                {
+                                    "end": "2026-03-31",
+                                    "duration": "3M",
+                                    "val": 110_000_000.0,
+                                    "unit": "USD",
+                                    "locator": "page:14",
+                                    "printed_value": "110",
+                                }
+                            ],
+                        }
+                    ],
+                    "calculations": [],
+                }
+            },
+        },
+        {
+            "schema": 1,
+            "accession": "q2-2026",
+            "document_id": "doc-q2-2026",
+            "form_type": "10-Q",
+            "filing_date": "2026-08-01",
+            "period_end": "2026-06-30",
+            "statements": {
+                "cf": {
+                    "role": "pdf:cf",
+                    "title": "Consolidated Statements of Cash Flows",
+                    "unit": "USD",
+                    "source_scale": 1_000_000,
+                    "rows": [
+                        {
+                            "concept": "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+                            "label": "Operating cash flow",
+                            "depth": 0,
+                            "is_abstract": False,
+                            "is_total": True,
+                            "parent_concept": "",
+                            "values": [
+                                {
+                                    "end": "2026-06-30",
+                                    "duration": "6M",
+                                    "val": 240_000_000.0,
+                                    "unit": "USD",
+                                    "locator": "page:18",
+                                    "printed_value": "240",
+                                }
+                            ],
+                        }
+                    ],
+                    "calculations": [],
+                }
+            },
+        },
+    ]
+
+    pnl = stitch_as_reported_statement(trees, statement="pnl", periodicity="annual")
+    row = pnl["rows"][0]
+    fy25 = row["values"]["FY2025"]
+    fy24 = row["values"]["FY2024"]
+    assert fy25["printed_value"] == "(24,077,056)"
+    assert fy25["source_scale"] == 1000
+    assert fy25["form_type"] == "Annual Report"
+    assert fy25["filing_date"] == "2026-04-01"
+    assert fy25["filing_period_end"] == "2025-12-31"
+    # Comparative column in FY2025 filing carries filing_period_end > end
+    assert fy24["printed_value"] == "(23,225,309)"
+    assert fy24["filing_period_end"] == "2025-12-31"
+    assert fy24["end"] == "2024-12-31"
+
+    cf_q = stitch_as_reported_statement(
+        trees, statement="cf", periodicity="quarterly", cf_mode="standalone"
+    )
+    cf_row = cf_q["rows"][0]
+    q1 = cf_row["values"]["2026-Q1"]
+    q2 = cf_row["values"]["2026-Q2"]
+    assert q1["locator"] == "page:14"
+    assert q1["printed_value"] == "110"
+    assert q1["source_scale"] == 1_000_000
+    assert q2["derived"] is True
+    assert q2["locator"] == "page:18"
+    assert q2["printed_value"] is None
+    assert len(q2["components"]) == 2
+    assert q2["components"][0]["operator"] == "+"
+    assert q2["components"][0]["document_id"] == "doc-q2-2026"
+    assert q2["components"][0]["locator"] == "page:18"
+    assert q2["components"][0]["printed_value"] == "240"
+    assert q2["components"][1]["operator"] == "-"
+    assert q2["components"][1]["document_id"] == "doc-q1-2026"
+    assert q2["components"][1]["locator"] == "page:14"
+    assert q2["components"][1]["printed_value"] == "110"
