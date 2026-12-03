@@ -2033,3 +2033,26 @@ mark.proof-hit {
   .suite-menu ul { grid-template-columns: 1fr; }
   .matrix-title { font-size: 19px; }
 }
+
+/* ==================== BANK PEER COMPS ==================== */
+.bank-comps-card { margin-bottom: 14px; }
+.bank-comps-scatter-svg { width: 100%; height: auto; max-height: 280px; display: block; }
+.bank-scatter-pt { cursor: pointer; }
+.bank-scatter-pt:hover circle { r: 6.5; }
+.bank-comps-table th { white-space: nowrap; }
+.fin-sort-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fin-sort-btn:hover { color: var(--accent); }
+.bank-comps-median-row td {
+  border-top: 2px solid var(--rule-2);
+  background: var(--raised);
+  font-weight: 600;
+}

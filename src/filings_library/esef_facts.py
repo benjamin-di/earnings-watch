@@ -54,6 +54,12 @@ ESEF_IFRS_CONCEPT_MAP: dict[str, tuple[str, str, str]] = {
     "InterestExpense": ("_interest_expense", "Interest Expense", "pnl"),
     "FeeAndCommissionIncome": ("net_fee_income", "Net Fee & Commission Income", "pnl"),
     "NetFeeAndCommissionIncome": ("net_fee_income", "Net Fee & Commission Income", "pnl"),
+    "TotalOperatingIncome": ("operating_income", "Total Operating Income", "pnl"),
+    "OperatingIncome": ("operating_income", "Total Operating Income", "pnl"),
+    "NetBankingIncome": ("operating_income", "Total Operating Income", "pnl"),
+    "OperatingExpense": ("operating_expenses", "Operating Expenses", "pnl"),
+    "AdministrativeExpense": ("operating_expenses", "Operating Expenses", "pnl"),
+    "GeneralAndAdministrativeExpense": ("operating_expenses", "Operating Expenses", "pnl"),
     "ImpairmentLossImpairmentGainAndReversalOfImpairmentLossDeterminedInAccordanceWithIFRS9": (
         "loan_loss_provisions",
         "Loan Loss Provisions",

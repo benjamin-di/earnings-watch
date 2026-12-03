@@ -183,10 +183,10 @@ def test_bank_ltm_reported_9m_and_ratios() -> None:
     ratios_by_key = {r["key"]: r for r in built["ratios"]}
     assert ratios_by_key["book_value"]["values"]["LTM"]["val"] == 4_940_000_000.0
     assert ratios_by_key["tangible_book_value"]["values"]["LTM"]["val"] == 3_940_000_000.0
-    # RoE = 800M / 4940M * 100 = 16.19%
-    assert ratios_by_key["roe_pct"]["values"]["LTM"]["val"] == round(800 / 4940 * 100, 2)
-    # RoTBV = 800M / 3940M * 100 = 20.30%
-    assert ratios_by_key["rotbv_pct"]["values"]["LTM"]["val"] == round(800 / 3940 * 100, 2)
+    # Average-balance RoE = 800M / avg(4400M, 4940M) = 800 / 4670 = 17.13%
+    assert ratios_by_key["roe_pct"]["values"]["LTM"]["val"] == round(800 / 4670 * 100, 2)
+    # Average-balance RoTBV = 800M / avg(3400M, 3940M) = 800 / 3670 = 21.80%
+    assert ratios_by_key["rotbv_pct"]["values"]["LTM"]["val"] == round(800 / 3670 * 100, 2)
     assert built["valuation_inputs"]["net_income"] == 800_000_000.0
     assert built["valuation_inputs"]["net_income_period"] == "LTM"
 
@@ -394,11 +394,11 @@ def test_service_statements_combined_bank_interim_bridge_and_ltm_ratios(tmp_path
             assert ratios_by_key["tangible_book_value"]["values"][pkey]["val"] == expected_tbv
             assert ratios_by_key["at1_equity"]["values"][pkey]["val"] == 500_000_000.0
 
-        # LTM RoE & RoTBV populated from LTM Net Income (800M) / 2026-Q3 BV & TBV
+        # LTM RoE & RoTBV on average FY2025 / 2026-Q3 balances (4670M / 3670M)
         assert ratios_by_key["book_value"]["values"]["LTM"]["val"] == 4_940_000_000.0
         assert ratios_by_key["tangible_book_value"]["values"]["LTM"]["val"] == 3_940_000_000.0
-        assert ratios_by_key["roe_pct"]["values"]["LTM"]["val"] == round(800 / 4940 * 100, 2)
-        assert ratios_by_key["rotbv_pct"]["values"]["LTM"]["val"] == round(800 / 3940 * 100, 2)
+        assert ratios_by_key["roe_pct"]["values"]["LTM"]["val"] == round(800 / 4670 * 100, 2)
+        assert ratios_by_key["rotbv_pct"]["values"]["LTM"]["val"] == round(800 / 3670 * 100, 2)
         assert payload["valuation_inputs"]["bs_period"] == "2026-Q3"
         assert payload["valuation_inputs"]["net_income_period"] == "LTM"
     finally:

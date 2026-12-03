@@ -99,12 +99,15 @@ BANK_METRICS: tuple[MetricSpec, ...] = (
     MetricSpec("trading_and_other_income", "Trading & Other Income", "pnl", is_flow=True),
     MetricSpec("operating_income", "Total Operating Income", "pnl", is_flow=True),
     MetricSpec("operating_expenses", "Operating Expenses", "pnl", is_flow=True),
+    MetricSpec("regulatory_charges", "Regulatory Charges / Bank Levies", "pnl", is_flow=True),
     MetricSpec("pre_provision_profit", "Pre-Provision Profit", "pnl", is_flow=True),
     MetricSpec("loan_loss_provisions", "Loan Loss Provisions", "pnl", is_flow=True),
     MetricSpec("pretax_income", "Pre-Tax Profit", "pnl", is_flow=True),
     MetricSpec("income_tax", "Income Tax", "pnl", is_flow=True),
     MetricSpec("net_income", "Net Profit", "pnl", is_flow=True),
+    MetricSpec("at1_coupon", "AT1 Coupon / Distribution", "pnl", is_flow=True),
     MetricSpec("eps_diluted", "Diluted EPS", "pnl", is_flow=True, is_per_share=True),
+    MetricSpec("diluted_shares", "Diluted Shares", "pnl", is_flow=True),
     # Balance Sheet
     MetricSpec("cash_and_central_bank", "Cash & Central Bank Balances", "bs", is_flow=False),
     MetricSpec("loans_and_advances", "Loans & Advances to Customers", "bs", is_flow=False),
@@ -153,6 +156,8 @@ BANK_METRICS: tuple[MetricSpec, ...] = (
     MetricSpec("npl_ratio_net", "Net NPL / NPE Ratio", "capital", is_flow=False, is_ratio=True),
     MetricSpec("stage2_loans", "Stage 2 Gross Loans (IFRS 9)", "capital", is_flow=False),
     MetricSpec("loan_loss_allowances", "Loan Loss Allowances (ECL)", "capital", is_flow=False),
+    MetricSpec("lcr", "Liquidity Coverage Ratio (LCR)", "capital", is_flow=False, is_ratio=True),
+    MetricSpec("nsfr", "Net Stable Funding Ratio (NSFR)", "capital", is_flow=False, is_ratio=True),
     MetricSpec("rote", "Return on Tangible Equity (RoTE)", "capital", is_flow=True, is_ratio=True),
 )
 
@@ -1363,13 +1368,21 @@ def build_ratios_and_valuation_inputs(
         key: str,
         label: str,
         section: str,
-        fmt: Literal["currency", "pct", "multiple"],
+        fmt: Literal["currency", "pct", "multiple", "bps", "pp"],
         formula: str,
         values: dict[str, dict[str, Any]],
     ) -> None:
         if not values:
             return
-        unit = "%" if fmt == "pct" else ("x" if fmt == "multiple" else "")
+        unit = (
+            "%"
+            if fmt == "pct"
+            else (
+                "x"
+                if fmt == "multiple"
+                else ("bps" if fmt == "bps" else ("pp" if fmt == "pp" else ""))
+            )
+        )
         if fmt == "currency":
             for v in values.values():
                 if v.get("unit"):
@@ -1388,25 +1401,11 @@ def build_ratios_and_valuation_inputs(
         )
 
     if template == "bank":
-        # Bank-only analytics: Equity -> BV -> TBV [-> CET1] bridge + RoE / RoTBV.
+        # Bank-only analytics: Equity -> BV -> TBV [-> CET1] bridge, average-balance returns,
+        # operating leverage (Jaws, C/I, PPP margin), capital/funding, asset quality (bps), and APMs.
         # Strictly no EBITDA, Total Debt, Net Debt, or EV.
 
-        tot_eq_vals: dict[str, dict[str, Any]] = {}
-        nci_vals: dict[str, dict[str, Any]] = {}
-        at1_vals: dict[str, dict[str, Any]] = {}
-        bv_vals: dict[str, dict[str, Any]] = {}
-        intang_vals: dict[str, dict[str, Any]] = {}
-        tbv_vals: dict[str, dict[str, Any]] = {}
-        cet1_vals: dict[str, dict[str, Any]] = {}
-        roe_vals: dict[str, dict[str, Any]] = {}
-        rotbv_vals: dict[str, dict[str, Any]] = {}
-        npl_rat_vals: dict[str, dict[str, Any]] = {}
-        npl_cov_vals: dict[str, dict[str, Any]] = {}
-        cor_vals: dict[str, dict[str, Any]] = {}
-        stage2_rat_vals: dict[str, dict[str, Any]] = {}
-        ecl_loans_vals: dict[str, dict[str, Any]] = {}
-
-        for p in ratios_periods:
+        def _bridge_for(p: str) -> Mapping[str, Any]:
             if p == "LTM":
                 b = bridge_map.get("LTM") or {}
                 if not b and ltm_meta:
@@ -1417,15 +1416,133 @@ def build_ratios_and_valuation_inputs(
                         or (bridge_map.get(f"{as_of[:-3]}-H1") if as_of.endswith("-Q2") else None)
                         or {}
                     )
+                return b
+            b = bridge_map.get(p) or {}
+            if not b:
+                if p.endswith("-Q2"):
+                    b = bridge_map.get(f"{p[:-3]}-H1") or {}
+                elif p.endswith("-H1"):
+                    b = bridge_map.get(f"{p[:-3]}-Q2") or {}
+                elif p.startswith("FY"):
+                    b = bridge_map.get(f"{p[2:]}-Q4") or {}
+            return b
+
+        def _prior_yoy(p: str) -> str | None:
+            if p.startswith("FY") and p[2:].isdigit():
+                return f"FY{int(p[2:]) - 1}"
+            parsed = _parse_period_label(p)
+            if parsed is not None and parsed[1] != "FY":
+                return format_period_key(parsed[0] - 1, parsed[1])
+            return None
+
+        # Full stock maps across all available periods (including prior opening years) for average balances
+        all_stock_periods: set[str] = set(ratios_periods) | set(bridge_map.keys())
+        all_collapsed_by_mp: dict[tuple[str, str], float] = {}
+        for (_stmt, mk, fy, fp), obs in collapsed.items():
+            pk = format_period_key(fy, fp)
+            all_stock_periods.add(pk)
+            v = obs.get("value")
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                all_collapsed_by_mp[(mk, pk)] = float(v)
+        if ltm_metrics:
+            for mk, cell in ltm_metrics.items():
+                v = cell.get("val")
+                if isinstance(v, (int, float)) and math.isfinite(v):
+                    all_collapsed_by_mp[(mk, "LTM")] = float(v)
+
+        def _any_val(mk: str, pk: str) -> float | None:
+            v = _val(mk, pk)
+            if v is not None:
+                return v
+            return all_collapsed_by_mp.get((mk, pk))
+
+        bv_stock: dict[str, float] = {}
+        tbv_stock: dict[str, float] = {}
+        assets_stock: dict[str, float] = {}
+        rwa_stock: dict[str, float] = {}
+        loans_stock: dict[str, float] = {}
+        for pk in all_stock_periods:
+            b = _bridge_for(pk)
+            bv_v = b.get("book_value")
+            if bv_v is None:
+                bv_v = _any_val("stockholders_equity", pk)
+            if isinstance(bv_v, (int, float)) and math.isfinite(bv_v) and bv_v > 0:
+                bv_stock[pk] = float(bv_v)
+            tbv_v = b.get("tangible_book_value")
+            if tbv_v is None:
+                tbv_v = _any_val("tangible_equity", pk)
+            if isinstance(tbv_v, (int, float)) and math.isfinite(tbv_v) and tbv_v > 0:
+                tbv_stock[pk] = float(tbv_v)
+            ta_v = _any_val("total_assets", pk)
+            if ta_v is not None and ta_v > 0:
+                assets_stock[pk] = ta_v
+            rwa_v_p = _any_val("rwa", pk)
+            if rwa_v_p is not None and rwa_v_p > 0:
+                rwa_stock[pk] = rwa_v_p
+            ln_v = _any_val("loans_and_advances", pk)
+            if ln_v is not None and ln_v > 0:
+                loans_stock[pk] = ln_v
+
+        def _avg_stock(stock: Mapping[str, float], p: str) -> tuple[float | None, str]:
+            closing = stock.get(p)
+            if closing is None or closing <= 0:
+                return None, "eop"
+            opening: float | None = None
+            if p == "LTM":
+                as_of = str(ltm_meta.get("as_of_period") or "") if ltm_meta else ""
+                prior_as_of = _prior_yoy(as_of) if as_of else None
+                if prior_as_of and prior_as_of in stock:
+                    opening = stock[prior_as_of]
+                elif ltm_meta and str(ltm_meta.get("base_fy") or "") in stock:
+                    base_fy_k = str(ltm_meta["base_fy"])
+                    if base_fy_k != as_of:
+                        opening = stock[base_fy_k]
             else:
-                b = bridge_map.get(p) or {}
-                if not b:
-                    if p.endswith("-Q2"):
-                        b = bridge_map.get(f"{p[:-3]}-H1") or {}
-                    elif p.endswith("-H1"):
-                        b = bridge_map.get(f"{p[:-3]}-Q2") or {}
-                    elif p.startswith("FY"):
-                        b = bridge_map.get(f"{p[2:]}-Q4") or {}
+                prior_p = _prior_yoy(p)
+                if prior_p and prior_p in stock:
+                    opening = stock[prior_p]
+            if opening is not None and opening > 0:
+                return (opening + closing) / 2.0, "avg"
+            return closing, "eop"
+
+        def _norm_pct(raw: float) -> float:
+            return raw * 100.0 if 0 < abs(raw) <= 1.0 else raw
+
+        tot_eq_vals: dict[str, dict[str, Any]] = {}
+        nci_vals: dict[str, dict[str, Any]] = {}
+        at1_vals: dict[str, dict[str, Any]] = {}
+        bv_vals: dict[str, dict[str, Any]] = {}
+        intang_vals: dict[str, dict[str, Any]] = {}
+        tbv_vals: dict[str, dict[str, Any]] = {}
+        cet1_vals: dict[str, dict[str, Any]] = {}
+        cet1_rat_vals: dict[str, dict[str, Any]] = {}
+        mda_headroom_vals: dict[str, dict[str, Any]] = {}
+        rwa_dens_vals: dict[str, dict[str, Any]] = {}
+        lev_rat_vals: dict[str, dict[str, Any]] = {}
+        ldr_vals: dict[str, dict[str, Any]] = {}
+        lcr_vals: dict[str, dict[str, Any]] = {}
+        nsfr_vals: dict[str, dict[str, Any]] = {}
+        cir_comp_vals: dict[str, dict[str, Any]] = {}
+        jaws_vals: dict[str, dict[str, Any]] = {}
+        ppp_margin_vals: dict[str, dict[str, Any]] = {}
+        nii_share_vals: dict[str, dict[str, Any]] = {}
+        fee_share_vals: dict[str, dict[str, Any]] = {}
+        roe_vals: dict[str, dict[str, Any]] = {}
+        rotbv_vals: dict[str, dict[str, Any]] = {}
+        roa_vals: dict[str, dict[str, Any]] = {}
+        rorwa_vals: dict[str, dict[str, Any]] = {}
+        npl_rat_vals: dict[str, dict[str, Any]] = {}
+        npl_cov_vals: dict[str, dict[str, Any]] = {}
+        cor_bps_vals: dict[str, dict[str, Any]] = {}
+        prov_ppp_vals: dict[str, dict[str, Any]] = {}
+        stage2_rat_vals: dict[str, dict[str, Any]] = {}
+        ecl_loans_vals: dict[str, dict[str, Any]] = {}
+        apm_cir_vals: dict[str, dict[str, Any]] = {}
+        apm_rote_vals: dict[str, dict[str, Any]] = {}
+        apm_nim_vals: dict[str, dict[str, Any]] = {}
+
+        for p in ratios_periods:
+            b = _bridge_for(p)
             b_ccy = str(
                 b.get("currency") or _unit("stockholders_equity", p) or _unit("net_income", p) or ""
             )
@@ -1448,22 +1565,129 @@ def build_ratios_and_valuation_inputs(
                 tbv = _val("tangible_equity", p)
             if tbv is not None:
                 tbv_vals[p] = {"val": float(tbv), "unit": b_ccy, "end": b_end}
+
+            # Capital & Funding
             cet1 = _val("cet1_capital", p)
-            if cet1 is None:
-                cet1_rat_p = _val("cet1_ratio", p)
-                rwa_p = _val("rwa", p)
-                if cet1_rat_p is not None and rwa_p is not None and rwa_p > 0:
-                    cet1 = round(
-                        (cet1_rat_p / 100.0 if cet1_rat_p > 1.0 else cet1_rat_p) * rwa_p, 2
-                    )
+            cet1_rat_p = _val("cet1_ratio", p)
+            rwa_p = _val("rwa", p)
+            if cet1 is None and cet1_rat_p is not None and rwa_p is not None and rwa_p > 0:
+                cet1 = round((cet1_rat_p / 100.0 if cet1_rat_p > 1.0 else cet1_rat_p) * rwa_p, 2)
             if cet1 is not None:
                 cet1_vals[p] = {"val": float(cet1), "unit": b_ccy, "end": b_end}
+            if cet1_rat_p is not None:
+                cet1_pct_p = round(_norm_pct(cet1_rat_p), 2)
+                cet1_rat_vals[p] = {"val": cet1_pct_p, "unit": "%", "end": b_end}
+                mda_p = _val("cet1_mda_requirement", p)
+                if mda_p is not None:
+                    mda_pct_p = round(_norm_pct(mda_p), 2)
+                    mda_headroom_vals[p] = {
+                        "val": round((cet1_pct_p - mda_pct_p) * 100.0),
+                        "unit": "bps",
+                        "end": b_end,
+                        "formula": f"CET1 ({cet1_pct_p:.2f}%) - MDA ({mda_pct_p:.2f}%)",
+                    }
+            ta_p = _val("total_assets", p)
+            if rwa_p is not None and ta_p is not None and ta_p > 0:
+                rwa_dens_vals[p] = {
+                    "val": round(rwa_p / ta_p * 100.0, 1),
+                    "unit": "%",
+                    "end": b_end,
+                }
+            lev_p = _val("leverage_ratio", p)
+            if lev_p is not None:
+                lev_rat_vals[p] = {"val": round(_norm_pct(lev_p), 2), "unit": "%", "end": b_end}
+            loans_p = _val("loans_and_advances", p)
+            deps_p = _val("customer_deposits", p)
+            if loans_p is not None and deps_p is not None and deps_p > 0:
+                ldr_vals[p] = {
+                    "val": round(loans_p / deps_p * 100.0, 1),
+                    "unit": "%",
+                    "end": b_end,
+                }
+            lcr_p = _val("lcr", p)
+            if lcr_p is not None:
+                lcr_vals[p] = {
+                    "val": round(lcr_p if abs(lcr_p) > 5.0 else lcr_p * 100.0, 1),
+                    "unit": "%",
+                    "end": b_end,
+                }
+            nsfr_p = _val("nsfr", p)
+            if nsfr_p is not None:
+                nsfr_vals[p] = {
+                    "val": round(nsfr_p if abs(nsfr_p) > 5.0 else nsfr_p * 100.0, 1),
+                    "unit": "%",
+                    "end": b_end,
+                }
+
+            # Profitability & Operating Efficiency (flow-over-flow: never annualized)
+            opinc_p = _val("operating_income", p)
+            opex_p = _val("operating_expenses", p)
+            ppp_p = _val("pre_provision_profit", p)
+            if ppp_p is None and opinc_p is not None and opex_p is not None:
+                ppp_p = opinc_p - abs(opex_p)
+            nii_p = _val("net_interest_income", p)
+            fee_p = _val("net_fee_income", p)
+            llp_p = _val("loan_loss_provisions", p)
+
+            if opinc_p is not None and opinc_p > 0:
+                if opex_p is not None:
+                    cir_comp_vals[p] = {
+                        "val": round(abs(opex_p) / opinc_p * 100.0, 1),
+                        "unit": "%",
+                        "end": b_end,
+                        "formula": "|Operating Expenses| / Operating Income",
+                    }
+                    # Operating Jaws (YoY OpInc % - YoY |OpEx| %)
+                    prior_p = _prior_yoy(p)
+                    if prior_p is not None:
+                        prev_opinc = _any_val("operating_income", prior_p)
+                        prev_opex = _any_val("operating_expenses", prior_p)
+                        if (
+                            prev_opinc is not None
+                            and prev_opinc > 0
+                            and prev_opex is not None
+                            and abs(prev_opex) > 0
+                        ):
+                            opinc_yoy = (opinc_p - prev_opinc) / prev_opinc * 100.0
+                            opex_yoy = (abs(opex_p) - abs(prev_opex)) / abs(prev_opex) * 100.0
+                            jaws_vals[p] = {
+                                "val": round(opinc_yoy - opex_yoy, 1),
+                                "unit": "pp",
+                                "end": b_end,
+                                "formula": f"OpInc YoY ({opinc_yoy:+.1f}%) - OpEx YoY ({opex_yoy:+.1f}%)",
+                            }
+                if ppp_p is not None:
+                    ppp_margin_vals[p] = {
+                        "val": round(ppp_p / opinc_p * 100.0, 1),
+                        "unit": "%",
+                        "end": b_end,
+                    }
+                if nii_p is not None:
+                    nii_share_vals[p] = {
+                        "val": round(nii_p / opinc_p * 100.0, 1),
+                        "unit": "%",
+                        "end": b_end,
+                    }
+                if fee_p is not None:
+                    fee_share_vals[p] = {
+                        "val": round(fee_p / opinc_p * 100.0, 1),
+                        "unit": "%",
+                        "end": b_end,
+                    }
+
+            if llp_p is not None and ppp_p is not None and ppp_p > 0:
+                prov_ppp_vals[p] = {
+                    "val": round(abs(llp_p) / ppp_p * 100.0, 1),
+                    "unit": "%",
+                    "end": b_end,
+                    "formula": "|Loan Loss Provisions| / Pre-Provision Profit",
+                }
 
             # Asset Quality ratios per period
             npl_r = _val("npl_ratio", p)
             if npl_r is not None:
                 npl_rat_vals[p] = {
-                    "val": round(npl_r * 100.0 if 0 < npl_r <= 1.0 else npl_r, 2),
+                    "val": round(_norm_pct(npl_r), 2),
                     "unit": "%",
                     "end": b_end,
                 }
@@ -1478,8 +1702,21 @@ def build_ratios_and_valuation_inputs(
             cor_v = _val("cost_of_risk", p)
             if cor_v is not None:
                 cor_pct = cor_v * 100.0 if abs(cor_v) <= 1.0 else cor_v
-                cor_vals[p] = {"val": round(cor_pct, 2), "unit": "%", "end": b_end}
-            loans_p = _val("loans_and_advances", p)
+                cor_bps_vals[p] = {
+                    "val": round(cor_pct * 100.0),
+                    "unit": "bps",
+                    "end": b_end,
+                    "formula": "Reported Cost of Risk (annualised)",
+                }
+            elif _is_annual_or_ltm(p) and llp_p is not None:
+                avg_ln, ln_basis = _avg_stock(loans_stock, p)
+                if avg_ln is not None and avg_ln > 0:
+                    cor_bps_vals[p] = {
+                        "val": round(abs(llp_p) / avg_ln * 10_000.0),
+                        "unit": "bps",
+                        "end": b_end,
+                        "formula": f"|Loan Loss Provisions| / {'Avg' if ln_basis == 'avg' else 'EoP'} Loans",
+                    }
             s2_p = _val("stage2_loans", p)
             if s2_p is not None and loans_p is not None and loans_p > 0:
                 stage2_rat_vals[p] = {
@@ -1495,16 +1732,77 @@ def build_ratios_and_valuation_inputs(
                     "end": b_end,
                 }
 
+            # Issuer-Reported APMs (kept separate from computed standardized ratios)
+            rep_cir = _val("cost_to_income", p)
+            if rep_cir is not None:
+                apm_cir_vals[p] = {
+                    "val": round(_norm_pct(rep_cir), 1),
+                    "unit": "%",
+                    "end": b_end,
+                    "formula": "Issuer-reported APM",
+                }
+            rep_rote = _val("rote", p)
+            if rep_rote is not None:
+                apm_rote_vals[p] = {
+                    "val": round(_norm_pct(rep_rote), 1),
+                    "unit": "%",
+                    "end": b_end,
+                    "formula": "Issuer-reported APM",
+                }
+            rep_nim = _val("nim", p)
+            if rep_nim is not None:
+                apm_nim_vals[p] = {
+                    "val": round(_norm_pct(rep_nim), 2),
+                    "unit": "%",
+                    "end": b_end,
+                    "formula": "Issuer-reported APM",
+                }
+
+            # Annual / LTM flow-over-stock returns on AVERAGE balances (post-AT1 coupon when disclosed)
             if _is_annual_or_ltm(p):
                 ni = _val("net_income", p)
-                if ni is not None and bv is not None and float(bv) > 0:
-                    roe_vals[p] = {"val": round(ni / float(bv) * 100, 2), "unit": "%", "end": b_end}
-                if ni is not None and tbv is not None and float(tbv) > 0:
-                    rotbv_vals[p] = {
-                        "val": round(ni / float(tbv) * 100, 2),
-                        "unit": "%",
-                        "end": b_end,
-                    }
+                if ni is not None:
+                    at1_cpn = _val("at1_coupon", p)
+                    ord_ni = ni - abs(at1_cpn) if at1_cpn is not None else ni
+                    num_lbl = (
+                        "Ordinary Net Profit (post-AT1)" if at1_cpn is not None else "Net Profit"
+                    )
+                    avg_bv, bv_basis = _avg_stock(bv_stock, p)
+                    if avg_bv is not None and avg_bv > 0:
+                        roe_vals[p] = {
+                            "val": round(ord_ni / avg_bv * 100.0, 2),
+                            "unit": "%",
+                            "end": b_end,
+                            "basis": bv_basis,
+                            "formula": f"{num_lbl} / {'Avg' if bv_basis == 'avg' else 'EoP'} Book Value",
+                        }
+                    avg_tbv, tbv_basis = _avg_stock(tbv_stock, p)
+                    if avg_tbv is not None and avg_tbv > 0:
+                        rotbv_vals[p] = {
+                            "val": round(ord_ni / avg_tbv * 100.0, 2),
+                            "unit": "%",
+                            "end": b_end,
+                            "basis": tbv_basis,
+                            "formula": f"{num_lbl} / {'Avg' if tbv_basis == 'avg' else 'EoP'} TBV",
+                        }
+                    avg_ta, ta_basis = _avg_stock(assets_stock, p)
+                    if avg_ta is not None and avg_ta > 0:
+                        roa_vals[p] = {
+                            "val": round(ni / avg_ta * 100.0, 2),
+                            "unit": "%",
+                            "end": b_end,
+                            "basis": ta_basis,
+                            "formula": f"Net Profit / {'Avg' if ta_basis == 'avg' else 'EoP'} Total Assets",
+                        }
+                    avg_rwa, rwa_basis = _avg_stock(rwa_stock, p)
+                    if avg_rwa is not None and avg_rwa > 0:
+                        rorwa_vals[p] = {
+                            "val": round(ni / avg_rwa * 100.0, 2),
+                            "unit": "%",
+                            "end": b_end,
+                            "basis": rwa_basis,
+                            "formula": f"Net Profit / {'Avg' if rwa_basis == 'avg' else 'EoP'} RWA",
+                        }
 
         _add_ratio_row(
             "total_equity",
@@ -1555,28 +1853,140 @@ def build_ratios_and_valuation_inputs(
             tbv_vals,
         )
         _add_ratio_row(
-            "cet1_capital",
-            "CET1 Capital",
-            "Capital",
-            "currency",
-            "Regulatory Common Equity Tier 1 Capital",
-            cet1_vals,
+            "cost_to_income_computed_pct",
+            "Cost / Income Ratio (Computed)",
+            "Profitability & Efficiency",
+            "pct",
+            "|Operating Expenses| / Total Operating Income (incl. levies)",
+            cir_comp_vals,
+        )
+        _add_ratio_row(
+            "operating_jaws_pp",
+            "Operating Jaws (Rev − Cost YoY)",
+            "Profitability & Efficiency",
+            "pp",
+            "Operating Income YoY % − Operating Expenses YoY %",
+            jaws_vals,
+        )
+        _add_ratio_row(
+            "ppp_margin_pct",
+            "Pre-Provision Profit Margin",
+            "Profitability & Efficiency",
+            "pct",
+            "Pre-Provision Profit / Total Operating Income",
+            ppp_margin_vals,
+        )
+        _add_ratio_row(
+            "nii_share_pct",
+            "NII % of Operating Income",
+            "Profitability & Efficiency",
+            "pct",
+            "Net Interest Income / Total Operating Income",
+            nii_share_vals,
+        )
+        _add_ratio_row(
+            "fee_share_pct",
+            "Net Fee % of Operating Income",
+            "Profitability & Efficiency",
+            "pct",
+            "Net Fee & Commission Income / Total Operating Income",
+            fee_share_vals,
         )
         _add_ratio_row(
             "roe_pct",
             "Return on Equity (RoE)",
-            "Returns",
+            "Profitability & Efficiency",
             "pct",
-            "Net Profit / Book Value",
+            "Ordinary Net Profit / Average Book Value",
             roe_vals,
         )
         _add_ratio_row(
             "rotbv_pct",
             "Return on Tangible Book Value (RoTBV)",
-            "Returns",
+            "Profitability & Efficiency",
             "pct",
-            "Net Profit / Tangible Book Value",
+            "Ordinary Net Profit / Average Tangible Book Value",
             rotbv_vals,
+        )
+        _add_ratio_row(
+            "roa_pct",
+            "Return on Assets (RoA)",
+            "Profitability & Efficiency",
+            "pct",
+            "Net Profit / Average Total Assets",
+            roa_vals,
+        )
+        _add_ratio_row(
+            "rorwa_pct",
+            "Return on RWA (RoRWA)",
+            "Profitability & Efficiency",
+            "pct",
+            "Net Profit / Average Risk-Weighted Assets",
+            rorwa_vals,
+        )
+        _add_ratio_row(
+            "cet1_capital",
+            "CET1 Capital",
+            "Capital & Funding",
+            "currency",
+            "Regulatory Common Equity Tier 1 Capital",
+            cet1_vals,
+        )
+        _add_ratio_row(
+            "cet1_ratio_pct",
+            "CET1 Ratio",
+            "Capital & Funding",
+            "pct",
+            "CET1 Capital / Risk-Weighted Assets",
+            cet1_rat_vals,
+        )
+        _add_ratio_row(
+            "cet1_mda_headroom_bps",
+            "CET1 MDA Headroom",
+            "Capital & Funding",
+            "bps",
+            "CET1 Ratio − SREP MDA Requirement (bps)",
+            mda_headroom_vals,
+        )
+        _add_ratio_row(
+            "rwa_density_pct",
+            "RWA Density (RWA / Assets)",
+            "Capital & Funding",
+            "pct",
+            "Risk-Weighted Assets / Total Assets",
+            rwa_dens_vals,
+        )
+        _add_ratio_row(
+            "leverage_ratio_pct",
+            "Leverage Ratio",
+            "Capital & Funding",
+            "pct",
+            "Tier 1 Capital / Total Leverage Exposure",
+            lev_rat_vals,
+        )
+        _add_ratio_row(
+            "ldr_pct",
+            "Loan-to-Deposit Ratio (LDR)",
+            "Capital & Funding",
+            "pct",
+            "Customer Loans / Customer Deposits",
+            ldr_vals,
+        )
+        _add_ratio_row(
+            "lcr_pct",
+            "Liquidity Coverage Ratio (LCR)",
+            "Capital & Funding",
+            "pct",
+            "HQLA / 30-Day Net Cash Outflows",
+            lcr_vals,
+        )
+        _add_ratio_row(
+            "nsfr_pct",
+            "Net Stable Funding Ratio (NSFR)",
+            "Capital & Funding",
+            "pct",
+            "Available Stable Funding / Required Stable Funding",
+            nsfr_vals,
         )
         _add_ratio_row(
             "npl_ratio_pct",
@@ -1595,12 +2005,20 @@ def build_ratios_and_valuation_inputs(
             npl_cov_vals,
         )
         _add_ratio_row(
-            "cost_of_risk_pct",
+            "cost_of_risk_bps",
             "Cost of Risk (CoR)",
             "Asset Quality",
+            "bps",
+            "Annualised Loan Loss Provisions / Average Loans (bps)",
+            cor_bps_vals,
+        )
+        _add_ratio_row(
+            "provisions_to_ppp_pct",
+            "Provisions / Pre-Provision Profit",
+            "Asset Quality",
             "pct",
-            "Annualised Loan Loss Provisions / Average Loans",
-            cor_vals,
+            "|Loan Loss Provisions| / Pre-Provision Profit",
+            prov_ppp_vals,
         )
         _add_ratio_row(
             "stage2_ratio_pct",
@@ -1617,6 +2035,30 @@ def build_ratios_and_valuation_inputs(
             "pct",
             "Total ECL Allowances / Customer Loans",
             ecl_loans_vals,
+        )
+        _add_ratio_row(
+            "reported_cost_to_income_pct",
+            "Cost / Income (Issuer APM)",
+            "Issuer-Reported (APM)",
+            "pct",
+            "Cost / Income ratio as reported by issuer",
+            apm_cir_vals,
+        )
+        _add_ratio_row(
+            "reported_rote_pct",
+            "RoTE (Issuer APM)",
+            "Issuer-Reported (APM)",
+            "pct",
+            "Return on Tangible Equity as reported by issuer",
+            apm_rote_vals,
+        )
+        _add_ratio_row(
+            "reported_nim_pct",
+            "Net Interest Margin (Issuer APM)",
+            "Issuer-Reported (APM)",
+            "pct",
+            "Net Interest Margin as reported by issuer",
+            apm_nim_vals,
         )
 
         latest_bridge: dict[str, Any] | None = None
@@ -1742,8 +2184,18 @@ def build_ratios_and_valuation_inputs(
 
             npl_ratio_latest = _latest_aq(npl_rat_vals)
             npl_cov_latest = _latest_aq(npl_cov_vals)
-            cor_pct_latest = _latest_aq(cor_vals)
-            cor_bps_latest = round(cor_pct_latest * 100.0) if cor_pct_latest is not None else None
+            cor_bps_raw = _latest_aq(cor_bps_vals)
+            cor_bps_latest = round(cor_bps_raw) if cor_bps_raw is not None else None
+            cir_latest = _latest_aq(cir_comp_vals) or _latest_aq(apm_cir_vals)
+            jaws_latest = _latest_aq(jaws_vals)
+            latest_rotbv_cell = rotbv_vals.get(latest_ni_period) if latest_ni_period else None
+            latest_roe_cell = roe_vals.get(latest_ni_period) if latest_ni_period else None
+            diluted_sh = _val("diluted_shares", latest_ni_period) if latest_ni_period else None
+            if diluted_sh is None:
+                for p_cand in ratios_periods:
+                    if _val("diluted_shares", p_cand) is not None:
+                        diluted_sh = _val("diluted_shares", p_cand)
+                        break
             bank_val_inputs = {
                 "template": "bank",
                 "currency": str(latest_bridge.get("currency") or ""),
@@ -1767,6 +2219,14 @@ def build_ratios_and_valuation_inputs(
                 "npl_ratio_pct": npl_ratio_latest,
                 "npl_coverage_pct": npl_cov_latest,
                 "cost_of_risk_bps": cor_bps_latest,
+                "cost_to_income_pct": cir_latest,
+                "operating_jaws_pp": jaws_latest,
+                "avg_roe_pct": float(latest_roe_cell["val"]) if latest_roe_cell else None,
+                "avg_rotbv_pct": float(latest_rotbv_cell["val"]) if latest_rotbv_cell else None,
+                "rotbv_basis": str(latest_rotbv_cell.get("basis") or "eop")
+                if latest_rotbv_cell
+                else "eop",
+                "diluted_shares": diluted_sh,
                 "net_income": latest_ni,
                 "net_income_period": latest_ni_period,
             }
@@ -2598,6 +3058,198 @@ def extract_bank_equity_bridge_from_bs_tree(
     return out
 
 
+def extract_bank_pnl_from_tree(
+    pnl_payload: Mapping[str, Any] | None,
+    *,
+    source_key: str = "",
+) -> list[dict[str, Any]]:
+    """Extract canonical bank P&L fallback observations from a stitched As-Reported P&L tree.
+
+    Emits Tier-2 `source_method='pnl_tree'` observations for missing bank P&L lines
+    (`net_interest_income`, `net_fee_income`, `operating_income`, `operating_expenses`,
+    `pre_provision_profit`, `loan_loss_provisions`, `pretax_income`, `income_tax`,
+    `net_income`, `at1_coupon`, `regulatory_charges`) without overwriting Tier-1 facts.
+    """
+    if not pnl_payload or not pnl_payload.get("has_as_reported"):
+        return []
+    periods = [str(p) for p in (pnl_payload.get("periods") or ())]
+    rows = pnl_payload.get("rows") or ()
+    period_meta = pnl_payload.get("period_meta") or {}
+    default_ccy = str(pnl_payload.get("unit") or "").upper()
+    if not periods or not rows:
+        return []
+
+    label_rules: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        (
+            "net_interest_income",
+            "Net Interest Income",
+            ("net interest income", "net interest revenue"),
+        ),
+        (
+            "net_fee_income",
+            "Net Fee & Commission Income",
+            (
+                "net fee and commission income",
+                "net fee & commission income",
+                "net fees and commissions",
+                "net commission income",
+            ),
+        ),
+        (
+            "operating_income",
+            "Total Operating Income",
+            (
+                "total operating income",
+                "operating income",
+                "net banking income",
+                "total income",
+                "net operating income",
+                "total net revenues",
+                "total revenues",
+            ),
+        ),
+        (
+            "operating_expenses",
+            "Operating Expenses",
+            (
+                "total operating expenses",
+                "operating expenses",
+                "operating costs",
+                "total operating costs",
+                "general and administrative expenses",
+                "non-interest expense",
+                "total non-interest expenses",
+            ),
+        ),
+        (
+            "regulatory_charges",
+            "Regulatory Charges / Bank Levies",
+            ("regulatory charges", "bank levies", "bank levy", "compulsory contributions"),
+        ),
+        (
+            "pre_provision_profit",
+            "Pre-Provision Profit",
+            (
+                "pre-provision profit",
+                "pre-provision operating profit",
+                "gross operating profit",
+                "operating profit before credit impairment",
+                "profit before credit impairment",
+            ),
+        ),
+        (
+            "loan_loss_provisions",
+            "Loan Loss Provisions",
+            (
+                "loan loss provisions",
+                "credit impairment charges",
+                "credit impairment losses",
+                "impairment losses on financial assets",
+                "net cost of risk",
+                "risk result",
+                "provision for credit losses",
+                "net adjustments to loans",
+            ),
+        ),
+        (
+            "pretax_income",
+            "Pre-Tax Profit",
+            (
+                "profit before tax",
+                "profit before taxes",
+                "profit (loss) before tax",
+                "income before income taxes",
+                "profit before income tax",
+            ),
+        ),
+        (
+            "income_tax",
+            "Income Tax",
+            ("income tax", "income taxes", "income tax expense", "taxation", "tax"),
+        ),
+        (
+            "net_income",
+            "Net Profit",
+            (
+                "profit attributable to owners of the parent",
+                "profit attributable to shareholders",
+                "net profit attributable to shareholders",
+                "net income attributable to shareholders",
+                "group net income",
+                "net profit",
+                "net income",
+                "profit for the period",
+                "profit for the year",
+            ),
+        ),
+        (
+            "at1_coupon",
+            "AT1 Coupon / Distribution",
+            ("at1 coupon", "at1 coupons", "distributions on additional tier 1", "at1 distribution"),
+        ),
+    )
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str, str]] = set()
+    for p in periods:
+        parsed = _parse_period_label(p)
+        if parsed is None:
+            continue
+        fy, fp = parsed
+        p_meta = period_meta.get(p) or {}
+        p_end = sanitize_filed_date(str(p_meta.get("period_end") or ""))
+        for r in rows:
+            if r.get("is_abstract") or r.get("is_per_share") or r.get("is_shares"):
+                continue
+            cell = (r.get("values") or {}).get(p)
+            if not isinstance(cell, Mapping):
+                continue
+            raw_v = cell.get("val")
+            if not isinstance(raw_v, (int, float)) or not math.isfinite(raw_v):
+                continue
+            lbl = re.sub(r"\s+", " ", str(r.get("label") or "").strip().lower())
+            if not lbl:
+                continue
+            matched_key: str | None = None
+            matched_label: str = ""
+            for mkey, mlabel, exacts in label_rules:
+                if lbl in exacts:
+                    matched_key = mkey
+                    matched_label = mlabel
+                    break
+            if matched_key is None:
+                continue
+            dur = str(cell.get("duration") or ("12M" if fp == "FY" else "3M"))
+            slot = (matched_key, fy, fp, dur)
+            if slot in seen:
+                continue
+            seen.add(slot)
+            ccy = str(cell.get("unit") or default_ccy).upper()
+            out.append(
+                {
+                    "source_key": source_key,
+                    "statement": "pnl",
+                    "metric_key": matched_key,
+                    "label": matched_label,
+                    "fiscal_year": fy,
+                    "fiscal_period": fp,
+                    "period_end": sanitize_filed_date(str(cell.get("end") or p_end)),
+                    "duration": dur,
+                    "basis": "reported",
+                    "value": float(raw_v),
+                    "currency": ccy,
+                    "tier": 2,
+                    "source_method": "pnl_tree",
+                    "verification_status": "verified",
+                    "document_id": cell.get("document_id"),
+                    "locator": str(cell.get("locator") or ""),
+                    "concept": str(r.get("concept") or ""),
+                    "filed_date": sanitize_filed_date(str(cell.get("filing_date") or "")),
+                }
+            )
+    return out
+
+
 def compute_bank_valuation(
     valuation_inputs: Mapping[str, Any] | None,
     *,
@@ -2658,14 +3310,51 @@ def compute_bank_valuation(
 
     p_to_bv = _ratio(converted_mcap, bv)
     p_to_tbv = _ratio(converted_mcap, tbv)
+    avg_roe = valuation_inputs.get("avg_roe_pct")
+    avg_rotbv = valuation_inputs.get("avg_rotbv_pct")
     roe_pct = (
-        round(float(ni) / float(bv) * 100.0, 2)
-        if isinstance(ni, (int, float)) and isinstance(bv, (int, float)) and bv > 0
-        else None
+        round(float(avg_roe), 2)
+        if isinstance(avg_roe, (int, float)) and math.isfinite(avg_roe)
+        else (
+            round(float(ni) / float(bv) * 100.0, 2)
+            if isinstance(ni, (int, float)) and isinstance(bv, (int, float)) and bv > 0
+            else None
+        )
     )
     rotbv_pct = (
-        round(float(ni) / float(tbv) * 100.0, 2)
-        if isinstance(ni, (int, float)) and isinstance(tbv, (int, float)) and tbv > 0
+        round(float(avg_rotbv), 2)
+        if isinstance(avg_rotbv, (int, float)) and math.isfinite(avg_rotbv)
+        else (
+            round(float(ni) / float(tbv) * 100.0, 2)
+            if isinstance(ni, (int, float)) and isinstance(tbv, (int, float)) and tbv > 0
+            else None
+        )
+    )
+    pe_ltm: float | None = None
+    pe_ltm_nm = False
+    if (
+        converted_mcap is not None
+        and converted_mcap > 0
+        and isinstance(ni, (int, float))
+        and math.isfinite(ni)
+    ):
+        if ni > 0:
+            pe_ltm = round(converted_mcap / float(ni), 1)
+        else:
+            pe_ltm_nm = True
+
+    implied_coe_pct: float | None = None
+    if rotbv_pct is not None and rotbv_pct > 0 and p_to_tbv is not None and p_to_tbv > 0:
+        # g = 0% institutional baseline: Implied CoE = RoTBV / (P/TBV)
+        implied_coe_pct = round(rotbv_pct / p_to_tbv, 2)
+
+    diluted_sh = valuation_inputs.get("diluted_shares")
+    tbv_per_share: float | None = (
+        round(float(tbv) / float(diluted_sh), 2)
+        if isinstance(tbv, (int, float))
+        and isinstance(diluted_sh, (int, float))
+        and math.isfinite(diluted_sh)
+        and diluted_sh > 0
         else None
     )
 
@@ -2736,10 +3425,17 @@ def compute_bank_valuation(
         "npl_ratio_pct": valuation_inputs.get("npl_ratio_pct"),
         "npl_coverage_pct": valuation_inputs.get("npl_coverage_pct"),
         "cost_of_risk_bps": valuation_inputs.get("cost_of_risk_bps"),
+        "cost_to_income_pct": valuation_inputs.get("cost_to_income_pct"),
+        "operating_jaws_pp": valuation_inputs.get("operating_jaws_pp"),
         "p_to_bv": p_to_bv,
         "p_to_tbv": p_to_tbv,
+        "pe_ltm": pe_ltm,
+        "pe_ltm_nm": pe_ltm_nm,
+        "implied_coe_pct": implied_coe_pct,
+        "tbv_per_share": tbv_per_share,
         "roe_pct": roe_pct,
         "rotbv_pct": rotbv_pct,
+        "rotbv_basis": valuation_inputs.get("rotbv_basis") or "eop",
         "net_income_period": valuation_inputs.get("net_income_period"),
         "dividend_yield_pct": div_y,
         "dividend_yield_source": dividend_yield_source if div_y is not None else None,
@@ -2781,6 +3477,7 @@ __all__ = [
     "evaluate_statement_checks",
     "extract_all_numeric_tokens",
     "extract_bank_equity_bridge_from_bs_tree",
+    "extract_bank_pnl_from_tree",
     "format_period_key",
     "list_template_sections",
     "number_occurs_in_text",

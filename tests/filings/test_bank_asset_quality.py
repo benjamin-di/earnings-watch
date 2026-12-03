@@ -194,7 +194,8 @@ def test_asset_quality_coverage_over_100_pct_and_derived_ratios() -> None:
     ratios_by_key = {r["key"]: r for r in built["ratios"]}
     assert ratios_by_key["npl_ratio_pct"]["values"]["FY2025"]["val"] == 1.27
     assert ratios_by_key["npl_coverage_pct"]["values"]["FY2025"]["val"] == 144.4
-    assert ratios_by_key["cost_of_risk_pct"]["values"]["FY2025"]["val"] == 0.35
+    assert ratios_by_key["cost_of_risk_bps"]["format"] == "bps"
+    assert ratios_by_key["cost_of_risk_bps"]["values"]["FY2025"]["val"] == 35
     assert ratios_by_key["stage2_ratio_pct"]["values"]["FY2025"]["val"] == 8.0
     assert ratios_by_key["allowance_to_loans_pct"]["values"]["FY2025"]["val"] == 1.83
 

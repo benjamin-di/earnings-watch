@@ -1,0 +1,356 @@
+"""Tests for institutional bank KPIs, average-balance returns, P&L tree fallback,
+sign normalization, valuation tiles (P/E, Implied CoE), bank-native UI, and Bank Peer Comps.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from filings_library.financials import (
+    build_financial_statements,
+    compute_bank_valuation,
+    extract_bank_pnl_from_tree,
+)
+
+APP_JS = (
+    Path(__file__).resolve().parents[2]
+    / "src"
+    / "filings_library"
+    / "web_static"
+    / "assets"
+    / "app.js"
+)
+
+
+def _obs(
+    metric_key: str,
+    fy: int,
+    fp: str,
+    dur: str,
+    value: float,
+    period_end: str,
+    *,
+    statement: str = "pnl",
+    currency: str = "EUR",
+    tier: int = 1,
+) -> dict[str, Any]:
+    return {
+        "source_key": "synth-bank",
+        "statement": statement,
+        "metric_key": metric_key,
+        "label": metric_key.replace("_", " ").title(),
+        "fiscal_year": fy,
+        "fiscal_period": fp,
+        "period_end": period_end,
+        "duration": dur,
+        "basis": "reported",
+        "value": float(value),
+        "currency": currency,
+        "tier": tier,
+        "source_method": "databook_xlsx",
+        "verification_status": "verified",
+        "filed_date": "2026-11-01",
+    }
+
+
+def _run_node(script: str) -> str:
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    return proc.stdout
+
+
+def test_bank_avg_denominators_at1_deduction_jaws_and_sign_normalization() -> None:
+    """Verify average-balance RoE/RoTBV/RoA/RoRWA, AT1 coupon deduction, mixed-sign OpEx,
+    Operating Jaws, LDR, RWA density, MDA headroom (bps), CoR (bps), and APM separation."""
+    obs = [
+        # FY2024: positive OpEx convention (like Commerzbank)
+        _obs("net_interest_income", 2024, "FY", "12M", 1_000e6, "2024-12-31"),
+        _obs("net_fee_income", 2024, "FY", "12M", 400e6, "2024-12-31"),
+        _obs("operating_income", 2024, "FY", "12M", 1_500e6, "2024-12-31"),
+        _obs("operating_expenses", 2024, "FY", "12M", 750e6, "2024-12-31"),
+        _obs("loan_loss_provisions", 2024, "FY", "12M", 100e6, "2024-12-31"),
+        _obs("net_income", 2024, "FY", "12M", 500e6, "2024-12-31"),
+        _obs("at1_coupon", 2024, "FY", "12M", 25e6, "2024-12-31"),
+        _obs("total_assets", 2024, "FY", "instant", 50_000e6, "2024-12-31", statement="bs"),
+        _obs("loans_and_advances", 2024, "FY", "instant", 36_000e6, "2024-12-31", statement="bs"),
+        _obs("customer_deposits", 2024, "FY", "instant", 40_000e6, "2024-12-31", statement="bs"),
+        _obs("rwa", 2024, "FY", "instant", 20_000e6, "2024-12-31", statement="capital"),
+        # FY2025: negative OpEx & negative LLP convention (mixed-sign stress test)
+        _obs("net_interest_income", 2025, "FY", "12M", 1_100e6, "2025-12-31"),
+        _obs("net_fee_income", 2025, "FY", "12M", 550e6, "2025-12-31"),
+        _obs("operating_income", 2025, "FY", "12M", 1_650e6, "2025-12-31"),  # +10.0% YoY
+        _obs("operating_expenses", 2025, "FY", "12M", -787.5e6, "2025-12-31"),  # +5.0% YoY
+        _obs("loan_loss_provisions", 2025, "FY", "12M", -156e6, "2025-12-31"),
+        _obs("net_income", 2025, "FY", "12M", 650e6, "2025-12-31"),
+        _obs("at1_coupon", 2025, "FY", "12M", -50e6, "2025-12-31"),  # ordinary NI = 600M
+        _obs("diluted_shares", 2025, "FY", "12M", 100e6, "2025-12-31", currency="shares"),
+        _obs("total_assets", 2025, "FY", "instant", 54_000e6, "2025-12-31", statement="bs"),
+        _obs("loans_and_advances", 2025, "FY", "instant", 42_000e6, "2025-12-31", statement="bs"),
+        _obs("customer_deposits", 2025, "FY", "instant", 42_000e6, "2025-12-31", statement="bs"),
+        _obs("rwa", 2025, "FY", "instant", 24_000e6, "2025-12-31", statement="capital"),
+        _obs(
+            "cet1_ratio",
+            2025,
+            "FY",
+            "instant",
+            0.145,
+            "2025-12-31",
+            statement="capital",
+            currency="ratio",
+        ),
+        _obs(
+            "cet1_mda_requirement",
+            2025,
+            "FY",
+            "instant",
+            0.105,
+            "2025-12-31",
+            statement="capital",
+            currency="ratio",
+        ),
+        _obs(
+            "cost_to_income",
+            2025,
+            "FY",
+            "12M",
+            0.44,
+            "2025-12-31",
+            statement="capital",
+            currency="ratio",
+        ),
+    ]
+    bridge = {
+        "FY2024": {
+            "period_end": "2024-12-31",
+            "currency": "EUR",
+            "total_equity": 4_000e6,
+            "nci": 0.0,
+            "at1_equity": 400e6,
+            "book_value": 3_600e6,
+            "intangibles": 600e6,
+            "tangible_book_value": 3_000e6,
+        },
+        "FY2025": {
+            "period_end": "2025-12-31",
+            "currency": "EUR",
+            "total_equity": 5_000e6,
+            "nci": 0.0,
+            "at1_equity": 400e6,
+            "book_value": 4_600e6,
+            "intangibles": 600e6,
+            "tangible_book_value": 4_000e6,
+        },
+    }
+
+    built = build_financial_statements(
+        obs, periodicity="annual", template="bank", bank_bs_bridge=bridge
+    )
+    ratios = {r["key"]: r for r in built["ratios"]}
+
+    # Average TBV = (3000 + 4000) / 2 = 3500; Ordinary NI = 650 - 50 = 600 -> 17.14% (not 650/4000=16.25%)
+    assert ratios["rotbv_pct"]["values"]["FY2025"]["val"] == round(600 / 3500 * 100, 2)
+    assert ratios["rotbv_pct"]["values"]["FY2025"]["basis"] == "avg"
+    # FY2024 has no opening balance -> falls back to EoP (475 / 3000 = 15.83%)
+    assert ratios["rotbv_pct"]["values"]["FY2024"]["val"] == round(475 / 3000 * 100, 2)
+    assert ratios["rotbv_pct"]["values"]["FY2024"]["basis"] == "eop"
+
+    # Mixed-sign OpEx normalized: |−787.5| / 1650 = 47.7%
+    assert ratios["cost_to_income_computed_pct"]["values"]["FY2025"]["val"] == 47.7
+    # Operating Jaws: +10.0% OpInc YoY - +5.0% OpEx YoY = +5.0 pp
+    assert ratios["operating_jaws_pp"]["format"] == "pp"
+    assert ratios["operating_jaws_pp"]["values"]["FY2025"]["val"] == 5.0
+    # Issuer APM kept strictly separate from computed C/I
+    assert ratios["reported_cost_to_income_pct"]["section"] == "Issuer-Reported (APM)"
+    assert ratios["reported_cost_to_income_pct"]["values"]["FY2025"]["val"] == 44.0
+
+    # RoRWA = 650 / avg(20000, 24000) = 650 / 22000 = 2.95%
+    assert ratios["rorwa_pct"]["values"]["FY2025"]["val"] == round(650 / 22000 * 100, 2)
+    # RWA Density = 24000 / 54000 = 44.4%
+    assert ratios["rwa_density_pct"]["values"]["FY2025"]["val"] == 44.4
+    # LDR = 42000 / 42000 = 100.0%
+    assert ratios["ldr_pct"]["values"]["FY2025"]["val"] == 100.0
+    # MDA Headroom = (14.5% - 10.5%) * 100 = +400 bps
+    assert ratios["cet1_mda_headroom_bps"]["format"] == "bps"
+    assert ratios["cet1_mda_headroom_bps"]["values"]["FY2025"]["val"] == 400
+    # Computed CoR fallback = 156 / avg(36000, 42000) = 156 / 39000 = 40 bps
+    assert ratios["cost_of_risk_bps"]["format"] == "bps"
+    assert ratios["cost_of_risk_bps"]["values"]["FY2025"]["val"] == 40
+
+    # Valuation: P/TBV, P/E, Implied CoE (g=0%), TBV/sh
+    val = compute_bank_valuation(
+        built["valuation_inputs"],
+        market_cap=5_200e6,
+        market_currency="EUR",
+    )
+    assert val is not None
+    assert val["p_to_tbv"] == 1.3
+    assert val["pe_ltm"] == round(5_200 / 650, 1)
+    assert val["pe_ltm_nm"] is False
+    assert val["rotbv_pct"] == round(600 / 3500 * 100, 2)
+    assert val["rotbv_basis"] == "avg"
+    assert val["implied_coe_pct"] == round(val["rotbv_pct"] / 1.3, 2)
+    assert val["tbv_per_share"] == 40.0
+
+    # Negative earnings P/E guard -> n/m
+    neg_inputs = {**built["valuation_inputs"], "net_income": -120e6}
+    val_neg = compute_bank_valuation(neg_inputs, market_cap=5_200e6, market_currency="EUR")
+    assert val_neg is not None
+    assert val_neg["pe_ltm"] is None
+    assert val_neg["pe_ltm_nm"] is True
+
+
+def test_extract_bank_pnl_from_tree_fills_missing_bank_lines() -> None:
+    """P&L tree fallback extracts operating_income, operating_expenses, NII, and net_income."""
+    pnl_tree = {
+        "has_as_reported": True,
+        "unit": "EUR",
+        "periods": ["FY2024", "FY2025"],
+        "period_meta": {
+            "FY2024": {"period_end": "2024-12-31"},
+            "FY2025": {"period_end": "2025-12-31"},
+        },
+        "rows": [
+            {
+                "label": "Net interest income",
+                "concept": "ifrs:NII",
+                "is_abstract": False,
+                "values": {
+                    "FY2025": {
+                        "val": 14_000e6,
+                        "unit": "EUR",
+                        "duration": "12M",
+                        "end": "2025-12-31",
+                    }
+                },
+            },
+            {
+                "label": "Total operating income",
+                "concept": "bank:TotalOperatingIncome",
+                "is_abstract": False,
+                "values": {
+                    "FY2025": {
+                        "val": 24_500e6,
+                        "unit": "EUR",
+                        "duration": "12M",
+                        "end": "2025-12-31",
+                    }
+                },
+            },
+            {
+                "label": "Total operating expenses",
+                "concept": "bank:TotalOperatingExpenses",
+                "is_abstract": False,
+                "values": {
+                    "FY2025": {
+                        "val": -11_200e6,
+                        "unit": "EUR",
+                        "duration": "12M",
+                        "end": "2025-12-31",
+                    }
+                },
+            },
+            {
+                "label": "Profit attributable to owners of the parent",
+                "concept": "ifrs:ProfitLossAttributableToOwnersOfParent",
+                "is_abstract": False,
+                "values": {
+                    "FY2025": {
+                        "val": 9_300e6,
+                        "unit": "EUR",
+                        "duration": "12M",
+                        "end": "2025-12-31",
+                    }
+                },
+            },
+        ],
+    }
+    extracted = extract_bank_pnl_from_tree(pnl_tree, source_key="synth-bank")
+    by_key = {o["metric_key"]: o for o in extracted}
+    assert set(by_key) == {
+        "net_interest_income",
+        "operating_income",
+        "operating_expenses",
+        "net_income",
+    }
+    assert by_key["operating_income"]["value"] == 24_500e6
+    assert by_key["operating_expenses"]["value"] == -11_200e6
+    assert by_key["net_income"]["source_method"] == "pnl_tree"
+
+
+def test_frontend_bank_native_ui_bps_pp_and_bank_comps_scatter() -> None:
+    """Verify bps/pp formatting, P/E + Implied CoE tiles, bank subtabs (% OpInc, CF demoted),
+    and Bank Comps scatter + sortable table with median row."""
+    script = f"""
+import assert from "node:assert/strict";
+globalThis.window = {{ location: {{ origin: "http://localhost", pathname: "/filings", search: "" }}, addEventListener: () => {{}} }};
+globalThis.document = {{ querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, addEventListener: () => {{}} }};
+const app = await import({json.dumps(APP_JS.as_uri())});
+
+// 1. Bank Valuation tiles (P/E, Implied CoE, TBV/sh) + bps/pp ratio cells
+const facts = {{
+  template: "bank",
+  ratios_periods: ["FY2025"],
+  ratios: [
+    {{ key: "operating_jaws_pp", label: "Operating Jaws", section: "Profitability & Efficiency", format: "pp", values: {{ FY2025: {{ val: 4.5 }} }} }},
+    {{ key: "cet1_mda_headroom_bps", label: "CET1 MDA Headroom", section: "Capital & Funding", format: "bps", values: {{ FY2025: {{ val: 280 }} }} }},
+    {{ key: "cost_of_risk_bps", label: "Cost of Risk (CoR)", section: "Asset Quality", format: "bps", values: {{ FY2025: {{ val: 38 }} }} }},
+  ],
+}};
+const val = {{
+  template: "bank",
+  currency: "EUR",
+  bs_period: "FY2025",
+  p_to_tbv: 1.25,
+  tangible_book_value: 4e9,
+  tbv_per_share: 40.0,
+  rotbv_pct: 17.5,
+  rotbv_basis: "avg",
+  pe_ltm: 8.2,
+  implied_coe_pct: 14.0,
+  net_income_period: "LTM",
+}};
+const ratiosHtml = app.renderRatiosValuationPaneHtml(facts, val);
+assert.ok(ratiosHtml.includes("8.2x"), "P/E tile should render");
+assert.ok(ratiosHtml.includes("14.0%"), "Implied CoE tile should render");
+assert.ok(ratiosHtml.includes("avg TBV"), "RoTBV tile should show avg TBV basis");
+assert.ok(ratiosHtml.includes("+4.5 pp"), "Operating Jaws should render in pp");
+assert.ok(ratiosHtml.includes("+280 bps"), "MDA headroom should render in signed bps");
+assert.ok(ratiosHtml.includes("38 bps"), "Cost of Risk should render in bps");
+
+// 2. Bank-native subtabs: Capital/Ratios promoted, % OpInc label, Cash Flow hidden when absent
+const paneHtml = app.renderCompanyFinancialsPaneHtml({{
+  activeComp: {{ has_as_reported: true, has_company_facts: true }},
+  selectedCompany: "bawag",
+  subtab: "pnl",
+  ar: {{ has_as_reported: true, available_statements: ["pnl", "bs"], periods: ["FY2025"], rows: [{{ label: "NII", values: {{ FY2025: {{ val: 1000 }} }} }}] }},
+  facts: {{ template: "bank", periodicity: "annual", has_facts: true }},
+  valuation: {{ template: "bank" }},
+}});
+assert.ok(paneHtml.includes("Capital, Ratios &amp; Valuation"), "Bank ratios subtab label should be promoted");
+assert.ok(paneHtml.includes("% OpInc"), "Bank P&L should label % Rev toggle as % OpInc");
+assert.ok(!paneHtml.includes('data-fin-subtab="cf"'), "Cash Flow tab should be hidden for banks without CF");
+
+// 3. Bank Peer Comps scatter + sortable table + median footer
+const compsHtml = app.renderBankCompsPaneHtml({{
+  data: {{
+    banks: [
+      {{ source_key: "bawag", ticker: "BGAV", name: "BAWAG Group", p_to_tbv: 1.85, rotbv_pct: 21.2, pe_ltm: 8.7, implied_coe_pct: 11.5, cet1_ratio_pct: 17.1, cet1_mda_headroom_bps: 350, cost_to_income_pct: 36.2, operating_jaws_pp: 3.1, cost_of_risk_bps: 28, npl_ratio_pct: 1.13, bs_period: "2026-Q3" }},
+      {{ source_key: "natwest", ticker: "NWG", name: "NatWest Group", p_to_tbv: 1.35, rotbv_pct: 20.4, pe_ltm: 7.4, implied_coe_pct: 15.1, cet1_ratio_pct: 14.0, cost_of_risk_bps: 13, bs_period: "FY2025" }},
+    ],
+    medians: {{ p_to_tbv: 1.6, rotbv_pct: 20.8, pe_ltm: 8.05, implied_coe_pct: 13.3, cet1_ratio_pct: 15.55, cost_of_risk_bps: 20.5 }},
+  }},
+}});
+assert.ok(compsHtml.includes("P / TBV vs. RoTBV Regression (2 Banks)"), "Scatter plot should render for >=2 banks");
+assert.ok(compsHtml.includes("bank-comps-scatter-svg"), "Scatter SVG should be present");
+assert.ok(compsHtml.includes("Median (2)"), "Median footer row should render");
+assert.ok(compsHtml.includes("+3.1 pp"), "Jaws column should render in pp");
+"""
+    _run_node(script)

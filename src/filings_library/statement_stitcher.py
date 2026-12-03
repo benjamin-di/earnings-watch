@@ -373,6 +373,11 @@ def _is_revenue_row(row: Mapping[str, Any]) -> bool:
         "total revenues",
         "net revenue",
         "net revenues",
+        "total operating income",
+        "operating income",
+        "net banking income",
+        "total income",
+        "net operating income",
     )
 
 

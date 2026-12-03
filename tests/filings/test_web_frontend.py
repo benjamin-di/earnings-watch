@@ -967,7 +967,7 @@ def test_select_company_lazy_loads_active_tab_and_preserves_sidebar_dom() -> Non
 
     # renderCompaniesView preserves .company-list-pane and .matrix-pane.scrollTop
     rv_start = src.index("function renderCompaniesView(")
-    rv_body = src[rv_start : rv_start + 5500]
+    rv_body = src[rv_start : rv_start + 6200]
     assert 'main.querySelector(".companies-layout")' in rv_body
     assert "syncCompanyRailActiveState(" in rv_body
     assert "matrixPane.innerHTML = matrixHtml;" in rv_body

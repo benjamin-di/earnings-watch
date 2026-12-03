@@ -608,6 +608,7 @@ class FilingsService:
         from filings_library.financials import (
             detect_template_kind,
             extract_bank_equity_bridge_from_bs_tree,
+            extract_bank_pnl_from_tree,
         )
 
         detected_template = detect_template_kind(all_obs)
@@ -658,6 +659,48 @@ class FilingsService:
                     quarterly_bridge = extract_bank_equity_bridge_from_bs_tree(bs_quarterly)
                     for pkey, bval in quarterly_bridge.items():
                         bank_bs_bridge.setdefault(pkey, bval)
+                    # Gap-fill missing bank P&L lines (e.g. operating_income, operating_expenses,
+                    # net_income) from already-stitched as-reported P&L trees without overriding Tier-1.
+                    existing_pnl_slots = {
+                        (
+                            str(o.get("metric_key") or ""),
+                            int(o.get("fiscal_year") or 0),
+                            str(o.get("fiscal_period") or "").upper(),
+                            str(o.get("duration") or ""),
+                        )
+                        for o in all_obs
+                        if str(o.get("statement") or "") in ("pnl", "income")
+                    }
+                    pnl_annual = stitch_as_reported_statement(
+                        trees,
+                        statement="pnl",
+                        periodicity="annual",
+                        fy_end_month=company.fy_end_month if company else 12,
+                        period_scheme=company.period_scheme if company else "calendar-q",
+                        max_periods=8,
+                    )
+                    pnl_quarterly = stitch_as_reported_statement(
+                        trees,
+                        statement="pnl",
+                        periodicity="quarterly",
+                        fy_end_month=company.fy_end_month if company else 12,
+                        period_scheme=company.period_scheme if company else "calendar-q",
+                        max_periods=16,
+                    )
+                    fallback_obs: list[dict[str, Any]] = []
+                    for tree_payload in (pnl_annual, pnl_quarterly):
+                        for obs in extract_bank_pnl_from_tree(tree_payload, source_key=resolved):
+                            slot = (
+                                str(obs["metric_key"]),
+                                int(obs["fiscal_year"]),
+                                str(obs["fiscal_period"]).upper(),
+                                str(obs["duration"]),
+                            )
+                            if slot not in existing_pnl_slots:
+                                existing_pnl_slots.add(slot)
+                                fallback_obs.append(obs)
+                    if fallback_obs:
+                        all_obs = [*all_obs, *fallback_obs]
             except Exception:
                 bank_bs_bridge = None
 

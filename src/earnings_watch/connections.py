@@ -2682,6 +2682,184 @@ def create_app(
             payload["valuation"] = valuation
             return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
 
+        async def api_bank_comps(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            from statistics import median
+            from typing import Any
+
+            from filings_library.financials import compute_bank_valuation
+            from filings_library.targets_client import HubUnavailableError
+
+            from .engine.market import build_market_payload
+            from .store.market import (
+                read_bars,
+                read_corporate_actions,
+                read_fx_rate,
+                read_instrument,
+            )
+
+            try:
+                allowed = sorted(await filings_svc._allowed_keys(subject))
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+
+            rows: list[dict[str, Any]] = []
+            for sk in allowed:
+                try:
+                    stmts = await filings_svc.statements(
+                        subject, sk, periodicity="combined", max_periods=8
+                    )
+                except Exception:
+                    continue
+                if stmts.get("template") != "bank":
+                    continue
+                val_inputs = stmts.get("valuation_inputs")
+                if not val_inputs or val_inputs.get("template") != "bank":
+                    continue
+
+                def _load_mkt(key: str = sk) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                    inst = read_instrument(settings.market_db, key)
+                    bars = read_bars(settings.market_db, key)
+                    actions = read_corporate_actions(settings.market_db, key)
+                    mkt = build_market_payload(
+                        source_key=key,
+                        instrument=inst,
+                        bars=bars,
+                        actions=actions,
+                        events=[],
+                        range_key="1y",
+                    )
+                    return mkt, inst
+
+                try:
+                    mkt_payload, instrument = await asyncio.to_thread(_load_mkt)
+                except Exception:
+                    mkt_payload, instrument = {}, None
+
+                mcap = instrument.get("market_cap") if isinstance(instrument, dict) else None
+                mkt_ccy = (
+                    str(instrument.get("currency") or "") if isinstance(instrument, dict) else ""
+                )
+                rep_ccy = str(val_inputs.get("currency") or "")
+                fx_rate: float | None = None
+                fx_date: str | None = None
+                if mkt_ccy and rep_ccy and mkt_ccy.upper() != rep_ccy.upper():
+                    try:
+                        fx_hit = await asyncio.to_thread(
+                            read_fx_rate, settings.market_db, mkt_ccy, rep_ccy
+                        )
+                        if fx_hit is not None:
+                            fx_rate, fx_date = fx_hit
+                    except Exception:
+                        pass
+
+                summary = mkt_payload.get("summary") or {}
+                div_y = summary.get("ttm_yield_pct")
+                div_src: str | None = "market" if div_y is not None else None
+                bb_amt: float | None = None
+                bb_ccy: str | None = None
+                bb_fx: float | None = None
+                bb_lbl: str | None = None
+                try:
+                    cap = await filings_svc.get_company_capital_returns(subject, sk)
+                except Exception:
+                    cap = None
+                if isinstance(cap, dict):
+                    active_bbs = cap.get("active_buybacks") or []
+                    if active_bbs:
+                        top_bb = active_bbs[0]
+                        raw_bb = top_bb.get("authorized_amount")
+                        if isinstance(raw_bb, (int, float)) and raw_bb > 0:
+                            bb_amt = float(raw_bb)
+                            bb_ccy = str(top_bb.get("currency") or rep_ccy).upper()
+                            bb_lbl = "Active auth."
+                            if bb_ccy and rep_ccy and bb_ccy != rep_ccy.upper():
+                                try:
+                                    bb_hit = await asyncio.to_thread(
+                                        read_fx_rate, settings.market_db, bb_ccy, rep_ccy
+                                    )
+                                    if bb_hit is not None:
+                                        bb_fx = bb_hit[0]
+                                except Exception:
+                                    pass
+
+                val = compute_bank_valuation(
+                    val_inputs,
+                    market_cap=float(mcap) if isinstance(mcap, (int, float)) else None,
+                    market_currency=mkt_ccy or None,
+                    fx_rate=fx_rate,
+                    fx_date=fx_date,
+                    dividend_yield_pct=float(div_y) if isinstance(div_y, (int, float)) else None,
+                    dividend_yield_source=div_src,
+                    buyback_amount=bb_amt,
+                    buyback_currency=bb_ccy,
+                    buyback_fx_rate=bb_fx,
+                    buyback_label=bb_lbl,
+                )
+                if not val:
+                    continue
+                rows.append(
+                    {
+                        "source_key": sk,
+                        "ticker": str(stmts.get("ticker") or sk.upper()),
+                        "name": str(stmts.get("name") or sk),
+                        "currency": val.get("currency") or "",
+                        "market_cap": val.get("market_cap"),
+                        "p_to_tbv": val.get("p_to_tbv"),
+                        "p_to_bv": val.get("p_to_bv"),
+                        "rotbv_pct": val.get("rotbv_pct"),
+                        "rotbv_basis": val.get("rotbv_basis") or "eop",
+                        "pe_ltm": val.get("pe_ltm"),
+                        "pe_ltm_nm": bool(val.get("pe_ltm_nm")),
+                        "implied_coe_pct": val.get("implied_coe_pct"),
+                        "total_shareholder_yield_pct": val.get("total_shareholder_yield_pct"),
+                        "dividend_yield_pct": val.get("dividend_yield_pct"),
+                        "buyback_yield_pct": val.get("buyback_yield_pct"),
+                        "cet1_ratio_pct": val.get("cet1_ratio_pct"),
+                        "cet1_mda_headroom_bps": val.get("cet1_mda_headroom_bps"),
+                        "cost_to_income_pct": val.get("cost_to_income_pct"),
+                        "operating_jaws_pp": val.get("operating_jaws_pp"),
+                        "cost_of_risk_bps": val.get("cost_of_risk_bps"),
+                        "npl_ratio_pct": val.get("npl_ratio_pct"),
+                        "npl_coverage_pct": val.get("npl_coverage_pct"),
+                        "bs_period": val.get("bs_period") or "",
+                        "net_income_period": val.get("net_income_period") or "",
+                    }
+                )
+
+            metric_cols = (
+                "p_to_tbv",
+                "p_to_bv",
+                "rotbv_pct",
+                "pe_ltm",
+                "implied_coe_pct",
+                "total_shareholder_yield_pct",
+                "cet1_ratio_pct",
+                "cet1_mda_headroom_bps",
+                "cost_to_income_pct",
+                "operating_jaws_pp",
+                "cost_of_risk_bps",
+                "npl_ratio_pct",
+            )
+            medians: dict[str, float | None] = {}
+            for col in metric_cols:
+                vals_c = [float(r[col]) for r in rows if isinstance(r.get(col), (int, float))]
+                medians[col] = round(float(median(vals_c)), 2) if vals_c else None
+
+            return JSONResponse(
+                {"banks": rows, "count": len(rows), "medians": medians},
+                status_code=200,
+                headers=API_SECURITY_HEADERS,
+            )
+
         async def api_company_capital_returns(request):
             subject, _, err = await _resolve_web_subject(request)
             if err is not None or subject is None:
@@ -2898,6 +3076,7 @@ def create_app(
         )
         routes += [
             Route("/api/companies", api_unified_companies, methods=["GET"]),
+            Route("/api/banks/comps", api_bank_comps, methods=["GET"]),
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
             Route("/api/companies/{source_key}/market", api_company_market, methods=["GET"]),

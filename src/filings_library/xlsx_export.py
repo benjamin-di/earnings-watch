@@ -172,6 +172,10 @@ def build_financials_xlsx(
                 if isinstance(c.value, (int, float)):
                     if fmt == "pct":
                         c.number_format = '0.0"%"'
+                    elif fmt == "bps":
+                        c.number_format = '#,##0" bps"'
+                    elif fmt == "pp":
+                        c.number_format = '+0.0" pp";-0.0" pp";0.0" pp"'
                     elif fmt == "multiple":
                         c.number_format = '0.00"x"'
                     else:

@@ -112,6 +112,12 @@ const state = {
   companyDocsLoading: false,
   latestDocs: [],
   latestLoading: false,
+  bankCompsActive: false,
+  bankComps: null,
+  bankCompsLoading: false,
+  bankCompsError: null,
+  bankCompsSort: { key: "p_to_tbv", dir: "asc" },
+  bankCompsSeq: 0,
   // Reader state
   docId: null,
   docDetail: null,
@@ -959,6 +965,8 @@ function updateUrl(replace = false) {
     url = `/d/${encodeURIComponent(state.docId)}${qs ? `?${qs}` : ""}`;
   } else if (state.view === "xbrl") {
     url = `${SPA_BASE}?view=xbrl${state.selectedCompany ? `&company=${encodeURIComponent(state.selectedCompany)}` : ""}`;
+  } else if (state.bankCompsActive) {
+    url = `${SPA_BASE}?view=bank-comps`;
   } else if (state.unknownCompany) {
     url = `${SPA_BASE}?company=${encodeURIComponent(state.unknownCompany)}`;
   } else if (state.selectedCompany) {
@@ -1095,6 +1103,7 @@ async function loadLatestFeed({ replaceUrl = false, keepFamily = false } = {}) {
   ++state.marketSeq;
   abortCompanyRequests();
   state.view = "companies";
+  state.bankCompsActive = false;
   state.selectedCompany = null;
   state.unknownCompany = null;
   state.mobileShowList = false;
@@ -1153,6 +1162,7 @@ async function selectCompany(
 
   const switchingCompany = state.selectedCompany !== sourceKey;
   state.view = "companies";
+  state.bankCompsActive = false;
   state.selectedCompany = sourceKey;
   state.unknownCompany = null;
   state.mobileShowList = false;
@@ -1240,8 +1250,10 @@ function renderCompanyListItems(filterVal) {
       String(c.ticker || "").toLowerCase().includes(filterVal) ||
       String(c.source_key || "").toLowerCase().includes(filterVal)
   );
-  const isLatestActive = state.selectedCompany === null && !state.unknownCompany;
+  const isLatestActive = state.selectedCompany === null && !state.unknownCompany && !state.bankCompsActive;
   const showLatestRow = state.railScope === "all" && (!filterVal || "latest all companies".includes(filterVal));
+  const showBankCompsRow =
+    state.railScope === "all" && (!filterVal || "bank comps peers scatter".includes(filterVal));
   const latestRow = showLatestRow
     ? `
       <div class="company-row company-row-latest ${isLatestActive ? "active" : ""}" data-select-latest="1">
@@ -1251,6 +1263,19 @@ function renderCompanyListItems(filterVal) {
         </div>
         <div class="company-row-right">
           <span class="badge badge-muted">Feed</span>
+        </div>
+      </div>
+    `
+    : "";
+  const bankCompsRow = showBankCompsRow
+    ? `
+      <div class="company-row company-row-latest ${state.bankCompsActive ? "active" : ""}" data-select-bank-comps="1">
+        <div>
+          <div class="company-row-title">Bank Comps</div>
+          <div class="company-row-sub">P/TBV vs. RoTBV · Peer table</div>
+        </div>
+        <div class="company-row-right">
+          <span class="badge badge-muted">Peers</span>
         </div>
       </div>
     `
@@ -1290,7 +1315,243 @@ function renderCompanyListItems(filterVal) {
   `
     )
     .join("");
-  return latestRow + companyRows;
+  return latestRow + bankCompsRow + companyRows;
+}
+
+async function loadBankComps({ replaceUrl = false, bypassCache = false } = {}) {
+  const reqId = ++state.bankCompsSeq;
+  abortCompanyRequests();
+  state.view = "companies";
+  state.bankCompsActive = true;
+  state.selectedCompany = null;
+  state.unknownCompany = null;
+  state.mobileShowList = false;
+  state.proofOpen = false;
+  state.bankCompsLoading = true;
+  state.bankCompsError = null;
+  updateUrl(replaceUrl);
+  renderCompaniesView({ resetMatrixScroll: true });
+  try {
+    const data = await apiGetCached("/api/banks/comps", { bypassCache });
+    if (reqId !== state.bankCompsSeq || !state.bankCompsActive) return;
+    state.bankComps = data;
+    state.bankCompsLoading = false;
+    renderCompaniesView();
+  } catch (err) {
+    if (reqId !== state.bankCompsSeq || !state.bankCompsActive) return;
+    state.bankCompsError = err?.message || "Failed to load bank comps";
+    state.bankCompsLoading = false;
+    renderCompaniesView();
+  }
+}
+
+export function renderBankCompsScatterSvg(banks) {
+  const pts = (Array.isArray(banks) ? banks : []).filter(
+    (b) =>
+      b &&
+      typeof b.rotbv_pct === "number" &&
+      Number.isFinite(b.rotbv_pct) &&
+      typeof b.p_to_tbv === "number" &&
+      Number.isFinite(b.p_to_tbv) &&
+      b.p_to_tbv > 0
+  );
+  if (pts.length < 2) return "";
+  const W = 680;
+  const H = 260;
+  const padL = 52;
+  const padR = 26;
+  const padT = 18;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const xs = pts.map((p) => p.rotbv_pct);
+  const ys = pts.map((p) => p.p_to_tbv);
+  const minX = Math.max(0, Math.floor(Math.min(...xs) - 2));
+  const maxX = Math.ceil(Math.max(...xs) + 2);
+  const minY = Math.max(0, Math.floor((Math.min(...ys) - 0.15) * 10) / 10);
+  const maxY = Math.ceil((Math.max(...ys) + 0.2) * 10) / 10;
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(0.2, maxY - minY);
+  const xFor = (v) => padL + ((v - minX) / spanX) * plotW;
+  const yFor = (v) => padT + plotH - ((v - minY) / spanY) * plotH;
+
+  // Simple OLS regression line (P/TBV vs RoTBV)
+  const n = pts.length;
+  const meanX = xs.reduce((a, b) => a + b, 0) / n;
+  const meanY = ys.reduce((a, b) => a + b, 0) / n;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i += 1) {
+    num += (xs[i] - meanX) * (ys[i] - meanY);
+    den += (xs[i] - meanX) ** 2;
+  }
+  let trendHtml = "";
+  if (den > 1e-6) {
+    const slope = num / den;
+    const intercept = meanY - slope * meanX;
+    const y1 = Math.max(minY, Math.min(maxY, intercept + slope * minX));
+    const y2 = Math.max(minY, Math.min(maxY, intercept + slope * maxX));
+    trendHtml = `<line x1="${xFor(minX).toFixed(1)}" y1="${yFor(y1).toFixed(1)}" x2="${xFor(maxX).toFixed(1)}" y2="${yFor(y2).toFixed(1)}" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4,4" opacity="0.7" />`;
+  }
+
+  const yTicks = [minY, minY + spanY / 2, maxY];
+  const xTicks = [minX, minX + spanX / 2, maxX];
+  const gridHtml = [
+    ...yTicks.map(
+      (yv) =>
+        `<line x1="${padL}" y1="${yFor(yv).toFixed(1)}" x2="${W - padR}" y2="${yFor(yv).toFixed(1)}" stroke="var(--rule)" stroke-dasharray="2,3" />
+         <text x="${padL - 8}" y="${(yFor(yv) + 4).toFixed(1)}" text-anchor="end" fill="var(--ink-3)" font-size="10">${yv.toFixed(2)}x</text>`
+    ),
+    ...xTicks.map(
+      (xv) =>
+        `<text x="${xFor(xv).toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="var(--ink-3)" font-size="10">${xv.toFixed(0)}%</text>`
+    ),
+  ].join("");
+
+  const dotsHtml = pts
+    .map((p) => {
+      const cx = xFor(p.rotbv_pct);
+      const cy = yFor(p.p_to_tbv);
+      const tip = `${p.name} (${p.ticker}): P/TBV ${p.p_to_tbv.toFixed(2)}x · RoTBV ${p.rotbv_pct.toFixed(1)}%${p.implied_coe_pct != null ? ` · Implied CoE ${p.implied_coe_pct.toFixed(1)}%` : ""}`;
+      return `<g class="bank-scatter-pt" data-comps-open="${esc(p.source_key)}">
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="var(--accent)"><title>${esc(tip)}</title></circle>
+        <text x="${(cx + 8).toFixed(1)}" y="${(cy + 3).toFixed(1)}" fill="var(--ink)" font-size="10.5" font-weight="600">${esc(p.ticker || p.source_key)}</text>
+      </g>`;
+    })
+    .join("");
+
+  return `
+    <div class="fin-chart-card bank-comps-card">
+      <div class="fin-chart-head">
+        <strong>P / TBV vs. RoTBV Regression (${pts.length} Banks)</strong>
+        <span class="doc-sub">X-axis: RoTBV (%) · Y-axis: P / TBV (x) · Dashed: OLS fit · Click ticker to open</span>
+      </div>
+      <svg class="bank-comps-scatter-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Bank P/TBV vs RoTBV scatter plot">
+        ${gridHtml}
+        ${trendHtml}
+        ${dotsHtml}
+        <text x="${(padL + W - padR) / 2}" y="${H - 1}" text-anchor="middle" fill="var(--ink-3)" font-size="10">Return on Tangible Book Value (RoTBV %)</text>
+      </svg>
+    </div>
+  `;
+}
+
+export function renderBankCompsPaneHtml({
+  data = null,
+  loading = false,
+  error = null,
+  sort = { key: "p_to_tbv", dir: "asc" },
+} = {}) {
+  if (loading) {
+    return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">Loading bank valuation &amp; KPI peer table…</div>`;
+  }
+  if (error) {
+    return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">${esc(error)}</div>`;
+  }
+  const banks = Array.isArray(data?.banks) ? [...data.banks] : [];
+  const medians = data?.medians || {};
+  if (!banks.length) {
+    return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">No bank issuers with financial data in your authorized coverage yet.</div>`;
+  }
+
+  const sortKey = sort?.key || "p_to_tbv";
+  const sortDir = sort?.dir === "desc" ? "desc" : "asc";
+  banks.sort((a, b) => {
+    const va = a?.[sortKey];
+    const vb = b?.[sortKey];
+    if (va == null && vb == null) return String(a.ticker || "").localeCompare(String(b.ticker || ""));
+    if (va == null) return 1;
+    if (vb == null) return -1;
+    if (typeof va === "string" || typeof vb === "string") {
+      const cmp = String(va).localeCompare(String(vb));
+      return sortDir === "desc" ? -cmp : cmp;
+    }
+    return sortDir === "desc" ? Number(vb) - Number(va) : Number(va) - Number(vb);
+  });
+
+  const cols = [
+    { key: "ticker", lbl: "Bank", fmt: "bank" },
+    { key: "p_to_tbv", lbl: "P/TBV", fmt: "mult" },
+    { key: "rotbv_pct", lbl: "RoTBV", fmt: "pct1" },
+    { key: "pe_ltm", lbl: "P/E", fmt: "pe" },
+    { key: "implied_coe_pct", lbl: "Imp. CoE", fmt: "pct1" },
+    { key: "total_shareholder_yield_pct", lbl: "Total Yield", fmt: "pct2" },
+    { key: "cet1_ratio_pct", lbl: "CET1", fmt: "pct2" },
+    { key: "cet1_mda_headroom_bps", lbl: "MDA Hdrm", fmt: "sbps" },
+    { key: "cost_to_income_pct", lbl: "C/I", fmt: "pct1" },
+    { key: "operating_jaws_pp", lbl: "Jaws", fmt: "pp" },
+    { key: "cost_of_risk_bps", lbl: "CoR", fmt: "bps" },
+    { key: "npl_ratio_pct", lbl: "NPL", fmt: "pct2" },
+  ];
+
+  const fmtCell = (val, fmt, row = null) => {
+    if (fmt === "pe" && val == null && row?.pe_ltm_nm) return `<td class="fin-num">n/m</td>`;
+    if (val == null || !Number.isFinite(Number(val))) return `<td class="fin-num">—</td>`;
+    const n = Number(val);
+    if (fmt === "mult") return `<td class="fin-num">${n.toFixed(2)}x</td>`;
+    if (fmt === "pe") return `<td class="fin-num">${n.toFixed(1)}x</td>`;
+    if (fmt === "pct1") return `<td class="fin-num">${n.toFixed(1)}%</td>`;
+    if (fmt === "pct2") return `<td class="fin-num">${n.toFixed(2)}%</td>`;
+    if (fmt === "bps") return `<td class="fin-num">${Math.round(n)} bps</td>`;
+    if (fmt === "sbps") {
+      const cls = n >= 0 ? " fin-num-pos" : " fin-num-neg";
+      return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${Math.round(n)} bps</td>`;
+    }
+    if (fmt === "pp") {
+      const cls = n > 0 ? " fin-num-pos" : n < 0 ? " fin-num-neg" : "";
+      return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${n.toFixed(1)} pp</td>`;
+    }
+    return `<td class="fin-num">${esc(String(val))}</td>`;
+  };
+
+  const thead = cols
+    .map((c) => {
+      const arrow = sortKey === c.key ? (sortDir === "desc" ? " ↓" : " ↑") : "";
+      return `<th><button type="button" class="fin-sort-btn" data-comps-sort="${esc(c.key)}">${esc(c.lbl)}${arrow}</button></th>`;
+    })
+    .join("");
+
+  const tbody = banks
+    .map(
+      (b) => `
+      <tr>
+        <td>
+          <button type="button" class="xbrl-link" data-comps-open="${esc(b.source_key)}">
+            <strong>${esc(b.ticker || b.source_key)}</strong>
+          </button>
+          <div class="xbrl-sub">${esc(b.name)}${b.bs_period ? ` · ${esc(b.bs_period)}` : ""}</div>
+        </td>
+        ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b)).join("")}
+      </tr>
+    `
+    )
+    .join("");
+
+  const medianRow = `
+    <tr class="bank-comps-median-row">
+      <td><strong>Median (${banks.length})</strong></td>
+      ${cols.slice(1).map((c) => fmtCell(medians[c.key], c.fmt)).join("")}
+    </tr>
+  `;
+
+  return `
+    <div class="dossier-header">
+      <div>
+        <h2>Bank Peer Comps</h2>
+        <div class="doc-sub">${banks.length} authorized banks · Click column headers to sort · Click a bank to open its dossier</div>
+      </div>
+    </div>
+    ${renderBankCompsScatterSvg(banks)}
+    <div class="table-card">
+      <div class="table-scroll">
+        <table class="fin-table bank-comps-table">
+          <thead><tr>${thead}</tr></thead>
+          <tbody>${tbody}${medianRow}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
 }
 
 function renderDocumentRow(d, { showCompany = false, companyMap = null } = {}) {
@@ -1816,10 +2077,32 @@ export function renderRatiosValuationPaneHtml(
         ? { k: "P / BV", v: `${Number(valuation.p_to_bv).toFixed(2)}x`, sub: `Ordinary equity` }
         : null,
       valuation.tangible_book_value != null
-        ? { k: "Tangible Book Value", v: formatCompactMoney(valuation.tangible_book_value, ccy), sub: `BV less intangibles` }
+        ? {
+            k: "Tangible Book Value",
+            v: formatCompactMoney(valuation.tangible_book_value, ccy),
+            sub: valuation.tbv_per_share != null ? `${formatCompactMoney(valuation.tbv_per_share, ccy)} / sh` : `BV less intangibles`,
+          }
         : null,
       valuation.rotbv_pct != null
-        ? { k: "RoTBV", v: `${Number(valuation.rotbv_pct).toFixed(1)}%`, sub: valuation.net_income_period || "Annual" }
+        ? {
+            k: "RoTBV",
+            v: `${Number(valuation.rotbv_pct).toFixed(1)}%`,
+            sub: `${valuation.net_income_period || "Annual"} · ${valuation.rotbv_basis === "avg" ? "avg TBV" : "eop TBV"}`,
+          }
+        : null,
+      valuation.pe_ltm != null || valuation.pe_ltm_nm
+        ? {
+            k: "P / E",
+            v: valuation.pe_ltm != null ? `${Number(valuation.pe_ltm).toFixed(1)}x` : "n/m",
+            sub: valuation.net_income_period || "LTM",
+          }
+        : null,
+      valuation.implied_coe_pct != null
+        ? {
+            k: "Implied CoE",
+            v: `${Number(valuation.implied_coe_pct).toFixed(1)}%`,
+            sub: "g = 0% · RoTBV / (P/TBV)",
+          }
         : null,
       valuation.dividend_yield_pct != null
         ? { k: "Dividend Yield", v: `${Number(valuation.dividend_yield_pct).toFixed(2)}%`, sub: valuation.dividend_yield_source === "filings" ? "TTM (filings)" : "TTM (market)" }
@@ -2015,10 +2298,18 @@ export function renderRatiosValuationPaneHtml(
           if (!cell || cell.val == null) return `<td class="fin-num">—</td>`;
           const v = Number(cell.val);
           let txt = "—";
+          let numCls = "fin-num";
           if (r.format === "pct") txt = `${v.toFixed(1)}%`;
-          else if (r.format === "multiple") txt = `${v.toFixed(2)}x`;
+          else if (r.format === "bps") {
+            const signedBps = r.key === "cet1_mda_headroom_bps";
+            txt = `${signedBps && v > 0 ? "+" : ""}${Math.round(v)} bps`;
+            if (signedBps) numCls += v >= 0 ? " fin-num-pos" : " fin-num-neg";
+          } else if (r.format === "pp") {
+            txt = `${v > 0 ? "+" : ""}${v.toFixed(1)} pp`;
+            numCls += v > 0 ? " fin-num-pos" : v < 0 ? " fin-num-neg" : "";
+          } else if (r.format === "multiple") txt = `${v.toFixed(2)}x`;
           else txt = formatCompactMoney(v, cell.unit || r.unit || "");
-          return `<td class="fin-num" title="${esc(cell.formula || r.formula || "")}">${esc(txt)}</td>`;
+          return `<td class="${numCls}" title="${esc(cell.formula || r.formula || "")}">${esc(txt)}</td>`;
         })
         .join("");
       return `${secHeader}<tr class="${isCharted ? "fin-row-charted" : ""}"><td title="${esc(r.formula || "")}"><span class="fin-label-wrap"><button type="button" class="fin-chart-btn${isCharted ? " active" : ""}" data-chart-row="${esc(rKey)}" title="Plot on chart">▤</button><span class="fin-label">${esc(r.label)}</span></span></td>${cells}</tr>`;
@@ -2204,6 +2495,8 @@ export function renderCompanyFinancialsPaneHtml({
     </div>
   `;
 
+  const isBank = facts?.template === "bank" || valuation?.template === "bank";
+  const showBankCf = !isBank || subtab === "cf" || availStmts.includes("cf");
   const subtabsHtml = `
     <div class="fin-subtabs" role="tablist" aria-label="Financial statement">
       ${
@@ -2211,16 +2504,21 @@ export function renderCompanyFinancialsPaneHtml({
           ? `
             <button type="button" class="pill ${subtab === "pnl" ? "active" : ""}" data-fin-subtab="pnl">Income Statement</button>
             <button type="button" class="pill ${subtab === "bs" ? "active" : ""}" data-fin-subtab="bs">Balance Sheet</button>
-            <button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>
+            ${!isBank ? `<button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>` : ""}
           `
           : ""
       }
       ${
         hasCompanyFacts
           ? `
-            <button type="button" class="pill ${subtab === "ratios" ? "active" : ""}" data-fin-subtab="ratios">Ratios &amp; Valuation</button>
+            <button type="button" class="pill ${subtab === "ratios" ? "active" : ""}" data-fin-subtab="ratios">${isBank ? "Capital, Ratios &amp; Valuation" : "Ratios &amp; Valuation"}</button>
             <button type="button" class="pill ${subtab === "standardized" ? "active" : ""}" data-fin-subtab="standardized">Standardized</button>
           `
+          : ""
+      }
+      ${
+        hasAsReported && isBank && showBankCf
+          ? `<button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>`
           : ""
       }
     </div>
@@ -2258,7 +2556,7 @@ export function renderCompanyFinancialsPaneHtml({
       const metricToggleHtml = `
         <div class="seg-group" role="group" aria-label="Display mode">
           <button type="button" class="btn btn-xs${metricMode === "values" ? " btn-primary" : ""}" data-metric-mode="values">Values</button>
-          ${subtab === "pnl" ? `<button type="button" class="btn btn-xs${metricMode === "pct_rev" ? " btn-primary" : ""}" data-metric-mode="pct_rev">% Rev</button>` : ""}
+          ${subtab === "pnl" ? `<button type="button" class="btn btn-xs${metricMode === "pct_rev" ? " btn-primary" : ""}" data-metric-mode="pct_rev">${isBank ? "% OpInc" : "% Rev"}</button>` : ""}
           <button type="button" class="btn btn-xs${metricMode === "yoy" ? " btn-primary" : ""}" data-metric-mode="yoy">YoY %</button>
         </div>
         ${metricMode === "values" ? `<button type="button" class="btn btn-xs${normInlineYoy ? " btn-primary" : ""}" data-inline-yoy="1" title="Show YoY % inline below values">+ YoY</button>` : ""}
@@ -3296,11 +3594,14 @@ export function renderCompanyFilingsPaneHtml({
       `;
 }
 
-export function syncCompanyRailActiveState(listEl, selectedCompany, unknownCompany) {
+export function syncCompanyRailActiveState(listEl, selectedCompany, unknownCompany, bankCompsActive = false) {
   if (!listEl) return;
-  const isLatestActive = selectedCompany === null && !unknownCompany;
+  const isLatestActive = selectedCompany === null && !unknownCompany && !bankCompsActive;
   listEl.querySelectorAll("[data-select-latest]").forEach((el) => {
     el.classList.toggle("active", isLatestActive);
+  });
+  listEl.querySelectorAll("[data-select-bank-comps]").forEach((el) => {
+    el.classList.toggle("active", Boolean(bankCompsActive));
   });
   listEl.querySelectorAll("[data-select-company]").forEach((el) => {
     el.classList.toggle("active", Boolean(selectedCompany) && el.dataset.selectCompany === selectedCompany);
@@ -3323,7 +3624,14 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
   const watchlistCount = hasScopeFlags ? state.companies.filter((c) => Boolean(c.is_watchlist)).length : 0;
 
   let rightPaneHtml = "";
-  if (state.unknownCompany) {
+  if (state.bankCompsActive) {
+    rightPaneHtml = renderBankCompsPaneHtml({
+      data: state.bankComps,
+      loading: state.bankCompsLoading,
+      error: state.bankCompsError,
+      sort: state.bankCompsSort,
+    });
+  } else if (state.unknownCompany) {
     rightPaneHtml = `
       <div class="empty-state">
         <p><strong>${esc(state.unknownCompany)}</strong> is not in your filings coverage.</p>
@@ -3412,7 +3720,8 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
     syncCompanyRailActiveState(
       existingLayout.querySelector(".company-list"),
       state.selectedCompany,
-      state.unknownCompany
+      state.unknownCompany,
+      state.bankCompsActive
     );
     matrixPane.classList.toggle("has-proof-dock", showProofDock);
     matrixPane.innerHTML = matrixHtml;
@@ -3461,10 +3770,12 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
     const listEl = main.querySelector(".company-list");
     if (listEl) {
       listEl.addEventListener("click", (e) => {
-        const target = e.target?.closest?.("[data-select-company], [data-select-latest]");
+        const target = e.target?.closest?.("[data-select-company], [data-select-latest], [data-select-bank-comps]");
         if (!target) return;
         if (target.hasAttribute("data-select-latest")) {
           loadLatestFeed({ replaceUrl: false });
+        } else if (target.hasAttribute("data-select-bank-comps")) {
+          loadBankComps({ replaceUrl: false });
         } else if (target.dataset.selectCompany) {
           selectCompany(target.dataset.selectCompany, { replaceUrl: false });
         }
@@ -3499,6 +3810,28 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
 
   matrixPane.querySelector("#unknown-back-latest")?.addEventListener("click", () => {
     loadLatestFeed({ replaceUrl: false });
+  });
+
+  matrixPane.querySelectorAll("[data-comps-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextKey = btn.dataset.compsSort || "p_to_tbv";
+      if (state.bankCompsSort.key === nextKey) {
+        state.bankCompsSort = {
+          key: nextKey,
+          dir: state.bankCompsSort.dir === "asc" ? "desc" : "asc",
+        };
+      } else {
+        state.bankCompsSort = { key: nextKey, dir: nextKey === "ticker" ? "asc" : "desc" };
+      }
+      renderCompaniesView();
+    });
+  });
+
+  matrixPane.querySelectorAll("[data-comps-open]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const sk = el.dataset.compsOpen;
+      if (sk) selectCompany(sk, { replaceUrl: false, explicitTab: "financials" });
+    });
   });
 
   matrixPane.querySelector("#retry-company-docs-btn")?.addEventListener("click", () => {
@@ -5339,6 +5672,8 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
   } else if (params.get("view") === "xbrl") {
     state.selectedCompany = params.get("company") || null;
     await loadXbrlView();
+  } else if (params.get("view") === "bank-comps") {
+    await loadBankComps({ replaceUrl });
   } else {
     state.view = "companies";
     const rawTabParam = params.get("tab") || "";
