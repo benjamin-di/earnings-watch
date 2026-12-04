@@ -220,8 +220,8 @@ def test_brief_skips_quiet_day_when_only_non_material_updates_occur(seeded):
         prof["settings"] | {"results": False, "brief": True, "weekly_brief": False, "hour": 7},
         "UTC",
     )
-    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
-    t_now = datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc)
+    t0 = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    t_now = datetime(2027, 1, 5, 8, 0, tzinfo=timezone.utc)
     cat = Catalogue(seeded.db)
     cat.commit_issuer(
         "alpha",
