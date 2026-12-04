@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.48.0] - 2026-12-04
+
+### Added
+- **Bank Liquidity & AT1 Extraction (`llm-bank-capital-2`)**: Extended the bounded Tier 3 bank capital extractor (`BANK_CAPITAL_METRICS`, keyword selector, prompt, and >100% liquidity ratio normalization) to extract `lcr`, `nsfr`, and `at1_coupon` alongside `cet1_mda_requirement` from already-ingested bank filings.
+- **Bank P&L Sanity Checks & Comps Warning Badge**: Added 3 deterministic bank statement checks (`bank_cost_to_income_sanity`, `bank_ppp_tieout`, `bank_ni_period_freshness`), exposed `warn_count` and `warn_messages` in `/api/banks/comps`, and rendered a compact warning badge + tooltip on Bank Peer Comps rows.
+- **Bank Peer Comps `.xlsx` Export**: Added `GET /api/banks/comps/export/xlsx` (`build_bank_comps_xlsx`) and an **Export .xlsx** button in Bank Peer Comps producing a 2-tab workbook (`Bank Comps` with live `=MEDIAN(...)` and Implied CoE formulas, plus `Checks`).
+
+### Upgrade
+- Action required: None (optional one-shot `extract-bank-capital` backfill populates new `lcr`/`nsfr`/`at1_coupon` observations on existing banks).
+- Rollback: Compatible with v0.47.2.
+
 ## [0.47.2] - 2026-12-04
 
 ### Fixed
