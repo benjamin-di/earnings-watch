@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.48.1] - 2026-12-04
+
+### Fixed
+- **Derived Bank NPL Ratio**: Derived `npl_ratio_pct = npl_gross / loans_and_advances` in `build_ratios_and_valuation_inputs()` when reported `npl_ratio` is absent (immediately restoring NPL ratio for banks that publish gross NPEs without a headline ratio).
+- **UK & French Bank Asset-Quality Extraction (`llm-bank-aq-2`)**: Expanded `_AQ_KEYWORD_RE` and the asset-quality extraction prompt to match UK IFRS 9 (`credit-impaired`, `gross carrying amount`) and French/German (`gross doubtful outstandings`, `doubtful loans`, `defaulted exposures`) disclosures, bumping `BANK_AQ_EXTRACTOR_VERSION` to `"llm-bank-aq-2"`.
+- **First-Paint Bank Subtab Order**: Exposed `"template"` (`"bank"` / `"corporate"`) in `service.status()` (`/api/companies`) and checked `activeComp?.template === "bank"` in `app.js` so banks render `Capital, Ratios & Valuation` before `Cash Flow` on first paint without flashing corporate tab order.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with v0.48.0.
+
 ## [0.48.0] - 2026-12-04
 
 ### Added
