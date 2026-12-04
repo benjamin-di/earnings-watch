@@ -795,3 +795,59 @@ def test_bank_root_causes_interim_intangibles_eba_npl_and_fy_jan1_date() -> None
     assert vi["bs_period"] == "2026-Q3"
     assert vi["intangibles"] == 9_000e6
     assert vi["tangible_book_value"] == 43_070e6
+
+
+def test_issue_34_derived_npl_ratio_aq_v2_and_first_paint_bank_subtabs() -> None:
+    """Verify #34 fixes:
+    1. Derive npl_ratio = npl_gross / loans_and_advances when reported npl_ratio is absent.
+    2. BANK_AQ_EXTRACTOR_VERSION bumped to v2 with UK/French credit-impaired/doubtful-outstandings keywords.
+    3. renderCompanyFinancialsPaneHtml uses activeComp.template='bank' on first paint (before facts load).
+    """
+    from filings_library.llm_financials import (
+        BANK_AQ_EXTRACTOR_VERSION,
+        select_bank_asset_quality_sections,
+    )
+
+    # 1. Derived NPL ratio when npl_ratio is missing
+    obs = [
+        _obs("loans_and_advances", 2025, "FY", "instant", 10_000e6, "2025-12-31", statement="bs"),
+        _obs("npl_gross", 2025, "FY", "instant", 240e6, "2025-12-31", statement="capital"),
+        _obs("net_income", 2025, "FY", "12M", 400e6, "2025-12-31"),
+    ]
+    built = build_financial_statements(obs, periodicity="annual", template="bank")
+    ratios = {r["key"]: r for r in built["ratios"]}
+    assert ratios["npl_ratio_pct"]["values"]["FY2025"]["val"] == 2.4
+
+    # 2. AQ v2 version & UK/French keyword selection
+    assert BANK_AQ_EXTRACTOR_VERSION == "llm-bank-aq-2"
+    secs = select_bank_asset_quality_sections(
+        [
+            {
+                "locator": "page:44",
+                "title": "Credit Risk",
+                "markdown": "Gross doubtful outstandings stood at EUR 14.2bn (2.9% of gross carrying amount); credit-impaired loans.",
+            }
+        ]
+    )
+    assert len(secs) == 1
+
+    # 3. First-paint bank subtabs when facts=null and valuation=null, using activeComp.template='bank'
+    script = f"""
+import assert from "node:assert/strict";
+globalThis.window = {{ location: {{ origin: "http://localhost", pathname: "/filings", search: "" }}, addEventListener: () => {{}} }};
+globalThis.document = {{ querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, addEventListener: () => {{}} }};
+const app = await import({json.dumps(APP_JS.as_uri())});
+const html = app.renderCompanyFinancialsPaneHtml({{
+  activeComp: {{ has_as_reported: true, has_company_facts: true, template: "bank" }},
+  selectedCompany: "unicredit",
+  subtab: "pnl",
+  ar: {{ has_as_reported: true, available_statements: ["pnl", "bs", "cf"], periods: ["FY2025"], rows: [] }},
+  facts: null,
+  valuation: null,
+}});
+const ratiosIdx = html.indexOf('data-fin-subtab="ratios"');
+const cfIdx = html.indexOf('data-fin-subtab="cf"');
+assert.ok(html.includes("Capital, Ratios &amp; Valuation"), "Bank ratios label should render on first paint");
+assert.ok(ratiosIdx > 0 && cfIdx > ratiosIdx, "Bank subtab order should place Ratios before Cash Flow on first paint");
+"""
+    _run_node(script)

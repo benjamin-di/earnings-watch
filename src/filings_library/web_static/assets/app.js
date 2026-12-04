@@ -2505,7 +2505,10 @@ export function renderCompanyFinancialsPaneHtml({
     </div>
   `;
 
-  const isBank = facts?.template === "bank" || valuation?.template === "bank";
+  const isBank =
+    activeComp?.template === "bank" ||
+    facts?.template === "bank" ||
+    valuation?.template === "bank";
   const showBankCf = !isBank || subtab === "cf" || availStmts.includes("cf");
   const subtabsHtml = `
     <div class="fin-subtabs" role="tablist" aria-label="Financial statement">

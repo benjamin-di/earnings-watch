@@ -1857,6 +1857,17 @@ def build_ratios_and_valuation_inputs(
                     "unit": "%",
                     "end": b_end,
                 }
+            else:
+                npl_g = _val("npl_gross", p)
+                if npl_g is not None and npl_g > 0 and loans_p is not None and loans_p > 0:
+                    derived_npl_pct = npl_g / loans_p * 100.0
+                    if 0.05 <= derived_npl_pct <= 40.0:
+                        npl_rat_vals[p] = {
+                            "val": round(derived_npl_pct, 2),
+                            "unit": "%",
+                            "end": b_end,
+                            "formula": "Gross NPLs / Customer Loans",
+                        }
             npl_c = _val("npl_coverage_ratio", p)
             if npl_c is not None:
                 # Preserve >100% decimal coverage (e.g. 1.444 -> 144.4%); only treat >5.0 as already %

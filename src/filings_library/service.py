@@ -977,6 +977,19 @@ class FilingsService:
                 companies = self._store.list_companies({resolved})
             else:
                 companies = self._store.list_companies(allowed)
+            bank_source_keys = {
+                str(r["source_key"])
+                for r in self._store.conn.execute(
+                    """
+                    SELECT DISTINCT source_key FROM financial_mappings WHERE template_kind = 'bank'
+                    UNION
+                    SELECT DISTINCT source_key FROM financial_observations
+                    WHERE metric_key IN (
+                        'net_interest_income', 'cet1_ratio', 'rwa', 'customer_deposits', 'loan_loss_provisions'
+                    )
+                    """
+                ).fetchall()
+            }
             issuer_reports: list[dict[str, Any]] = []
             for company in companies:
                 sk = company.source_key
@@ -1148,6 +1161,7 @@ class FilingsService:
                         "latest_filing_date": latest_filing_date,
                         "has_company_facts": has_facts,
                         "has_as_reported": has_as_reported,
+                        "template": "bank" if sk in bank_source_keys else "corporate",
                         "financials_source": financials_source,
                         "period_scheme": company.period_scheme,
                         "pack_coverage": pack,

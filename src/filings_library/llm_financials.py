@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
 DEFAULT_TIER3_MAX_CALLS_PER_RUN = 15
 BANK_CAPITAL_EXTRACTOR_VERSION = "llm-bank-capital-2"
-BANK_AQ_EXTRACTOR_VERSION = "llm-bank-aq-1"
+BANK_AQ_EXTRACTOR_VERSION = "llm-bank-aq-2"
 BANK_CAPITAL_METRICS: tuple[str, ...] = (
     "cet1_capital",
     "rwa",
@@ -62,7 +62,9 @@ _CAPITAL_KEYWORD_RE = re.compile(
 _AQ_KEYWORD_RE = re.compile(
     r"\b(?:asset\s+quality|npl|npe|non[\s-]+performing|stage\s*2|stage\s*3|"
     r"cost\s+of\s+risk|coverage\s+ratio|provision\s+coverage|impairment\s+allowance|"
-    r"loan\s+loss\s+allowance|ecl|90\+\s*dpd|90\+\s*npl|bad\s+loans|unlikely\s+to\s+pay)\b",
+    r"loan\s+loss\s+allowance|ecl|90\+\s*dpd|90\+\s*npl|bad\s+loans|unlikely\s+to\s+pay|"
+    r"credit[\s-]+impaired|gross\s+doubtful|doubtful\s+outstandings|doubtful\s+loans|"
+    r"gross\s+carrying\s+amount|defaulted\s+exposures)\b",
     re.IGNORECASE,
 )
 _VALID_DURATIONS = frozenset({"3M", "6M", "9M", "12M", "instant"})
@@ -501,12 +503,13 @@ def build_bank_asset_quality_extraction_prompt(
         "Definitions:\n"
         "- cost_of_risk: Annualised cost of risk (loan loss provisions / average customer loans) as a decimal fraction "
         "(e.g. 0.0035 for 35 bps or 0.35%; duration='3M'/'6M'/'9M'/'12M').\n"
-        "- npl_ratio: Gross NPL / NPE / Stage 3 ratio (for Nu Holdings: 90+ NPL ratio) as a decimal fraction "
-        "(e.g. 0.0254 for 2.54%; duration='instant').\n"
-        "- npl_coverage_ratio: Cash provision coverage of gross NPLs / NPEs / Stage 3 as a decimal fraction "
+        "- npl_ratio: Gross NPL / NPE / Stage 3 / gross doubtful outstandings ratio "
+        "(UK banks: Stage 3 or credit-impaired loans % of gross loans; French banks: gross doubtful outstandings ratio; "
+        "Nu Holdings: 90+ NPL ratio) as a decimal fraction (e.g. 0.0254 for 2.54%; duration='instant').\n"
+        "- npl_coverage_ratio: Cash provision coverage of gross NPLs / NPEs / Stage 3 / doubtful outstandings as a decimal fraction "
         "(NOTE: coverage CAN exceed 100%, e.g. 1.444 for 144.4% or 1.070 for 107.0%; duration='instant').\n"
-        "- npl_gross: Total consolidated Gross NPLs / Gross Non-Performing Exposures / Stage 3 gross customer loans "
-        "in base currency units (duration='instant'). Do NOT extract sub-buckets like Bad Loans or UTP alone.\n"
+        "- npl_gross: Total consolidated Gross NPLs / Gross Non-Performing Exposures / Stage 3 credit-impaired gross loans / "
+        "gross doubtful outstandings in base currency units (duration='instant'). Do NOT extract sub-buckets like Bad Loans or UTP alone.\n"
         "- npl_ratio_net: Net NPL / NPE ratio after allowances as a decimal fraction (duration='instant').\n"
         "- stage2_loans: Consolidated IFRS 9 Stage 2 gross customer loans in base currency units (duration='instant').\n"
         "- loan_loss_allowances: Total consolidated ECL / accumulated impairment allowance on customer loans "
