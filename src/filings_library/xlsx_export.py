@@ -380,3 +380,152 @@ def build_as_reported_xlsx(
     wb.save(buf)
     wb.close()
     return buf.getvalue()
+
+
+def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
+    """Render a 2-tab Excel workbook (`Bank Comps`, `Checks`) with formula-driven medians & Implied CoE."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Bank Comps"
+
+    banks: Sequence[Mapping[str, Any]] = comps_payload.get("banks") or ()
+    ws.append([f"Bank Peer Comps ({len(banks)} Authorized Banks)"])
+    ws["A1"].font = Font(size=13, bold=True)
+
+    headers = [
+        "Ticker",
+        "Bank",
+        "BS Period",
+        "P/TBV",
+        "RoTBV (%)",
+        "P/E (LTM)",
+        "Implied CoE (%)",
+        "Total Yield (%)",
+        "CET1 (%)",
+        "MDA Headroom (bps)",
+        "C/I (%)",
+        "Operating Jaws (pp)",
+        "CoR (bps)",
+        "NPL (%)",
+        "Warnings",
+    ]
+    ws.append(headers)
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=2, column=col_idx)
+        c.fill = _HEADER_FILL
+        c.font = _HEADER_FONT
+        c.alignment = Alignment(horizontal="center" if col_idx >= 3 else "left", wrap_text=True)
+
+    first_data_row = 3
+    warn_rows: list[tuple[str, str, str]] = []
+    for idx, b in enumerate(banks):
+        r = first_data_row + idx
+        ticker = str(b.get("ticker") or b.get("source_key") or "")
+        name = str(b.get("name") or ticker)
+        warns = b.get("warn_messages") or []
+        warn_cnt = int(b.get("warn_count") or len(warns))
+        for msg in warns:
+            warn_rows.append((ticker, name, str(msg)))
+
+        # Formula for Implied CoE = RoTBV / P/TBV (at g=0%) when both are positive
+        coe_formula = f'=IF(AND(ISNUMBER(D{r}),ISNUMBER(E{r}),D{r}>0,E{r}>0),E{r}/D{r},"")'
+        ws.append(
+            [
+                ticker,
+                name,
+                str(b.get("bs_period") or ""),
+                b.get("p_to_tbv"),
+                b.get("rotbv_pct"),
+                b.get("pe_ltm"),
+                coe_formula,
+                b.get("total_shareholder_yield_pct"),
+                b.get("cet1_ratio_pct"),
+                b.get("cet1_mda_headroom_bps"),
+                b.get("cost_to_income_pct"),
+                b.get("operating_jaws_pp"),
+                b.get("cost_of_risk_bps"),
+                b.get("npl_ratio_pct"),
+                warn_cnt,
+            ]
+        )
+        fmt_by_col = {
+            4: '0.00"x"',
+            5: '0.0"%"',
+            6: '0.0"x"',
+            7: '0.0"%"',
+            8: '0.00"%"',
+            9: '0.00"%"',
+            10: '+#,##0" bps";-#,##0" bps";0" bps"',
+            11: '0.0"%"',
+            12: '+0.0" pp";-0.0" pp";0.0" pp"',
+            13: '#,##0" bps"',
+            14: '0.00"%"',
+            15: "0",
+        }
+        for c_i, num_fmt in fmt_by_col.items():
+            cell = ws.cell(row=r, column=c_i)
+            if isinstance(cell.value, (int, float)) or (
+                isinstance(cell.value, str) and cell.value.startswith("=")
+            ):
+                cell.number_format = num_fmt
+        if warn_cnt > 0:
+            ws.cell(row=r, column=15).fill = _WARN_FILL
+
+    if banks:
+        last_data_row = first_data_row + len(banks) - 1
+        med_row = last_data_row + 1
+        med_vals: list[Any] = [f"Median ({len(banks)})", "", ""]
+        for col_idx in range(4, 15):
+            col_l = openpyxl.utils.get_column_letter(col_idx)
+            med_vals.append(f"=MEDIAN({col_l}{first_data_row}:{col_l}{last_data_row})")
+        med_vals.append(f"=SUM(O{first_data_row}:O{last_data_row})")
+        ws.append(med_vals)
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=med_row, column=col_idx)
+            c.fill = _SECTION_FILL
+            c.font = _SECTION_FONT
+            if col_idx == 4:
+                c.number_format = '0.00"x"'
+            elif col_idx in (5, 7, 11):
+                c.number_format = '0.0"%"'
+            elif col_idx == 6:
+                c.number_format = '0.0"x"'
+            elif col_idx in (8, 9, 14):
+                c.number_format = '0.00"%"'
+            elif col_idx == 10:
+                c.number_format = '+#,##0" bps";-#,##0" bps";0" bps"'
+            elif col_idx == 12:
+                c.number_format = '+0.0" pp";-0.0" pp";0.0" pp"'
+            elif col_idx == 13:
+                c.number_format = '#,##0" bps"'
+            elif col_idx == 15:
+                c.number_format = "0"
+
+    widths = [12, 26, 12, 11, 12, 11, 15, 14, 11, 18, 11, 18, 12, 11, 11]
+    for idx, w in enumerate(widths, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = w
+
+    # Tab 2: Checks
+    ws_chk = wb.create_sheet("Checks")
+    chk_headers = ["Ticker", "Bank", "Warning"]
+    ws_chk.append(chk_headers)
+    for col_idx in range(1, len(chk_headers) + 1):
+        c = ws_chk.cell(row=1, column=col_idx)
+        c.fill = _HEADER_FILL
+        c.font = _HEADER_FONT
+    if warn_rows:
+        for ticker, name, msg in warn_rows:
+            ws_chk.append([ticker, name, msg])
+            for c_i in range(1, 4):
+                ws_chk.cell(row=ws_chk.max_row, column=c_i).fill = _WARN_FILL
+    else:
+        ws_chk.append(["ALL", "All authorized banks", "No statement check warnings"])
+    ws_chk.column_dimensions["A"].width = 14
+    ws_chk.column_dimensions["B"].width = 28
+    ws_chk.column_dimensions["C"].width = 72
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()

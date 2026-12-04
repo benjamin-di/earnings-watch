@@ -596,6 +596,7 @@ def evaluate_statement_checks(
     periods: Sequence[str],
     *,
     tolerance_pct: float = 0.015,
+    template: TemplateKind = "corporate",
 ) -> list[dict[str, Any]]:
     """Run pure arithmetic tie-out checks and return `'pass'` / `'warn'` receipts (fail-open)."""
     checks: list[dict[str, Any]] = []
@@ -753,6 +754,80 @@ def evaluate_statement_checks(
                         f"{p}: NPL Coverage ({npl_cov * 100:.1f}%) within plausible range"
                         if cov_ok
                         else f"{p}: NPL Coverage ({npl_cov * 100:.2f}%) outside plausible 5%–350% range"
+                    ),
+                }
+            )
+
+        # 7. Bank P&L sanity checks (C/I plausible bounds & OpInc - |OpEx| ≈ PPP)
+        if template == "bank":
+            opinc = _val("operating_income", p)
+            if opinc is None:
+                opinc = _val("revenue", p)
+            opex = _val("operating_expenses", p)
+            if opinc is not None and opex is not None and opinc > 0:
+                ci_pct = abs(opex) / opinc * 100.0
+                ci_ok = 15.0 <= ci_pct <= 95.0
+                checks.append(
+                    {
+                        "check_id": "bank_cost_to_income_sanity",
+                        "period": p,
+                        "status": "pass" if ci_ok else "warn",
+                        "expected": 50.0,
+                        "actual": round(ci_pct, 1),
+                        "diff_pct": 0.0 if ci_ok else round(abs(ci_pct - 50.0), 1),
+                        "message": (
+                            f"{p}: Cost / Income ({ci_pct:.1f}%) within plausible 15%–95% range"
+                            if ci_ok
+                            else f"{p}: Cost / Income ({ci_pct:.1f}%) outside plausible 15%–95% range (check OpEx/OpInc mapping)"
+                        ),
+                    }
+                )
+                ppp = _val("pre_provision_profit", p)
+                if ppp is not None:
+                    expected_ppp = opinc - abs(opex)
+                    diff_pct = abs(ppp - expected_ppp) / abs(opinc)
+                    ppp_ok = diff_pct <= 0.02
+                    checks.append(
+                        {
+                            "check_id": "bank_ppp_tieout",
+                            "period": p,
+                            "status": "pass" if ppp_ok else "warn",
+                            "expected": round(expected_ppp, 2),
+                            "actual": round(ppp, 2),
+                            "diff_pct": round(diff_pct * 100.0, 3),
+                            "message": (
+                                f"{p}: Pre-Provision Profit ties to OpInc - |OpEx|"
+                                if ppp_ok
+                                else f"{p}: Pre-Provision Profit differs from OpInc - |OpEx| by {diff_pct * 100:.2f}%"
+                            ),
+                        }
+                    )
+
+    # 8. Bank Net Income period freshness (NI should not lag OpInc)
+    if template == "bank":
+        opinc_periods = [
+            p
+            for p in periods
+            if p != "LTM"
+            and (_val("operating_income", p) is not None or _val("revenue", p) is not None)
+        ]
+        ni_periods = [p for p in periods if p != "LTM" and _val("net_income", p) is not None]
+        if opinc_periods and ni_periods:
+            latest_opinc = max(opinc_periods, key=_period_sort_key)
+            latest_ni = max(ni_periods, key=_period_sort_key)
+            fresh_ok = _period_sort_key(latest_ni) >= _period_sort_key(latest_opinc)
+            checks.append(
+                {
+                    "check_id": "bank_ni_period_freshness",
+                    "period": latest_opinc,
+                    "status": "pass" if fresh_ok else "warn",
+                    "expected": latest_opinc,
+                    "actual": latest_ni,
+                    "diff_pct": 0.0 if fresh_ok else 100.0,
+                    "message": (
+                        f"Net Income ({latest_ni}) is aligned with Operating Income ({latest_opinc})"
+                        if fresh_ok
+                        else f"Net Income latest period ({latest_ni}) lags Operating Income ({latest_opinc})"
                     ),
                 }
             )
@@ -1000,7 +1075,7 @@ def build_financial_statements(
             statements_grouped.setdefault("kpi", []).append(row)
             flat_rows.append(row)
 
-    checks = evaluate_statement_checks(cell_index, selected_periods)
+    checks = evaluate_statement_checks(cell_index, selected_periods, template=resolved_template)
     from filings_library.xbrl import _build_derived_rows
 
     derived_periodicity: Literal["annual", "quarterly"] = (

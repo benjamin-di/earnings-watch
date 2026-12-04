@@ -1513,19 +1513,26 @@ export function renderBankCompsPaneHtml({
     .join("");
 
   const tbody = banks
-    .map(
-      (b) => `
+    .map((b) => {
+      const warnCnt = Number(b.warn_count || 0);
+      const warnMsgs = Array.isArray(b.warn_messages) ? b.warn_messages : [];
+      const warnTitle = warnMsgs.length ? warnMsgs.join("\n") : `${warnCnt} statement check warning(s)`;
+      const warnBadge =
+        warnCnt > 0
+          ? ` <span class="badge warn bank-comps-warn-badge" title="${esc(warnTitle)}">⚠ ${warnCnt}</span>`
+          : "";
+      return `
       <tr>
         <td>
           <button type="button" class="xbrl-link" data-comps-open="${esc(b.source_key)}">
             <strong>${esc(b.ticker || b.source_key)}</strong>
-          </button>
+          </button>${warnBadge}
           <div class="xbrl-sub">${esc(b.name)}${b.bs_period ? ` · ${esc(b.bs_period)}` : ""}</div>
         </td>
         ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b)).join("")}
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 
   const medianRow = `
@@ -1540,6 +1547,9 @@ export function renderBankCompsPaneHtml({
       <div>
         <h2>Bank Peer Comps</h2>
         <div class="doc-sub">${banks.length} authorized banks · Click column headers to sort · Click a bank to open its dossier</div>
+      </div>
+      <div class="dossier-actions">
+        <a class="btn btn-sm" href="/api/banks/comps/export/xlsx" download="bank-peer-comps.xlsx">Export .xlsx</a>
       </div>
     </div>
     ${renderBankCompsScatterSvg(banks)}

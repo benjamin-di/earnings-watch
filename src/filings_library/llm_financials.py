@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from filings_library.store import FilingsStore
 
 DEFAULT_TIER3_MAX_CALLS_PER_RUN = 15
-BANK_CAPITAL_EXTRACTOR_VERSION = "llm-bank-capital-1"
+BANK_CAPITAL_EXTRACTOR_VERSION = "llm-bank-capital-2"
 BANK_AQ_EXTRACTOR_VERSION = "llm-bank-aq-1"
 BANK_CAPITAL_METRICS: tuple[str, ...] = (
     "cet1_capital",
@@ -38,6 +38,9 @@ BANK_CAPITAL_METRICS: tuple[str, ...] = (
     "total_capital_ratio",
     "leverage_ratio",
     "cet1_mda_requirement",
+    "lcr",
+    "nsfr",
+    "at1_coupon",
 )
 BANK_ASSET_QUALITY_METRICS: tuple[str, ...] = (
     "cost_of_risk",
@@ -50,8 +53,10 @@ BANK_ASSET_QUALITY_METRICS: tuple[str, ...] = (
 )
 _CAPITAL_KEYWORD_RE = re.compile(
     r"\b(?:cet\s*1|common\s+equity\s+tier\s+[1i]|risk[\s-]+weighted|rwa|trea|"
-    r"foreseeable|dividend\s+accrual|buyback|mda|srep|tier\s+[1i]\s+capital|"
-    r"total\s+capital\s+ratio|leverage\s+ratio)\b",
+    r"foreseeable|dividend\s+accrual|buyback|mda|srep|p2r|pillar\s*2|"
+    r"tier\s+[1i]\s+capital|total\s+capital\s+ratio|leverage\s+ratio|"
+    r"lcr|liquidity\s+coverage|nsfr|net\s+stable\s+funding|"
+    r"at\s*1|additional\s+tier\s+[1i])\b",
     re.IGNORECASE,
 )
 _AQ_KEYWORD_RE = re.compile(
@@ -276,21 +281,26 @@ def build_bank_capital_extraction_prompt(
         f"### LOCATOR: {s['locator']} ({s.get('title', '')})\n{s['markdown']}" for s in sections
     )
     return (
-        f"Extract regulatory capital metrics and foreseeable distributions for {company_name}.\n"
+        f"Extract regulatory capital, liquidity, and AT1 distribution metrics for {company_name}.\n"
         f"Target periods: {', '.join(target_periods)}.\n"
-        f"Allowed metric_keys (all statement='capital', duration='instant'): {metric_list}.\n"
+        f"Allowed metric_keys: {metric_list}.\n"
         "Definitions:\n"
-        "- cet1_capital: Common Equity Tier 1 (CET1) regulatory capital (transitional default; base currency units).\n"
-        "- rwa: Total Risk-Weighted Assets / Total Risk Exposure Amount (TREA) in base currency units.\n"
-        "- cet1_ratio: CET1 ratio as a decimal fraction (e.g. 0.142 for 14.2%).\n"
-        "- foreseeable_distributions: Foreseeable dividends + authorised share buybacks deducted from CET1 (positive magnitude, base currency units).\n"
-        "- tier1_capital: Tier 1 regulatory capital (base currency units).\n"
-        "- tier1_ratio / total_capital_ratio / leverage_ratio / cet1_mda_requirement: decimal fractions (e.g. 0.1021 for 10.21%).\n"
+        "- cet1_capital: Common Equity Tier 1 (CET1) regulatory capital (transitional default; statement='capital', duration='instant', base currency units).\n"
+        "- rwa: Total Risk-Weighted Assets / Total Risk Exposure Amount (TREA) in base currency units (statement='capital', duration='instant').\n"
+        "- cet1_ratio: CET1 ratio as a decimal fraction (e.g. 0.142 for 14.2%; statement='capital', duration='instant').\n"
+        "- foreseeable_distributions: Foreseeable dividends + authorised share buybacks deducted from CET1 (positive magnitude, base currency units; statement='capital', duration='instant').\n"
+        "- tier1_capital: Tier 1 regulatory capital (base currency units; statement='capital', duration='instant').\n"
+        "- tier1_ratio / total_capital_ratio / leverage_ratio / cet1_mda_requirement: decimal fractions (e.g. 0.1021 for 10.21%; statement='capital', duration='instant'). "
+        "Note: cet1_mda_requirement is the CET1 SREP / MDA trigger (Pillar 1 + P2R CET1 + CBR).\n"
+        "- lcr: Liquidity Coverage Ratio as a decimal fraction (NOTE: LCR usually exceeds 100%, e.g. 1.45 for 145%; statement='capital', duration='instant').\n"
+        "- nsfr: Net Stable Funding Ratio as a decimal fraction (NOTE: NSFR usually exceeds 100%, e.g. 1.28 for 128%; statement='capital', duration='instant').\n"
+        "- at1_coupon: Additional Tier 1 (AT1) coupon / interest distribution paid or accrued to AT1 holders in the period "
+        "(positive magnitude in base currency units; statement='pnl', duration='12M'/'9M'/'6M'/'3M').\n"
         "Rules:\n"
         '1. Return ONLY a JSON object: {"observations": [...]}.\n'
-        "2. Every observation MUST include: statement='capital', metric_key, label, fiscal_year (int), "
-        "fiscal_period (FY|Q1|Q2|Q3|Q4|H1|H2), period_end (YYYY-MM-DD), duration='instant', "
-        "basis='reported', value (raw base currency units for monetary items; decimal 0..1 for ratios), "
+        "2. Every observation MUST include: statement ('capital' for stock/ratios; 'pnl' for at1_coupon), metric_key, label, fiscal_year (int), "
+        "fiscal_period (FY|Q1|Q2|Q3|Q4|H1|H2), period_end (YYYY-MM-DD), duration ('instant' for capital/liquidity; '12M'/'9M'/'6M'/'3M' for at1_coupon), "
+        "basis='reported', value (raw base currency units for monetary items; decimal fraction for ratios), "
         "currency (ISO code like EUR/GBP/USD or 'ratio'), scale (table scale e.g. 1000000 for millions, 1 for ratios), "
         "and locator (exact LOCATOR string above).\n"
         "3. Extract ONLY numbers explicitly printed in the text/tables. Never invent or interpolate.\n"
@@ -385,13 +395,30 @@ async def extract_bank_capital_for_company(
                 d = item.model_dump()
                 if d.get("metric_key") not in BANK_CAPITAL_METRICS:
                     continue
-                # Normalize percentage-point ratio responses (e.g. 14.2 -> 0.142)
-                if d["metric_key"].endswith("_ratio") or d["metric_key"] == "cet1_mda_requirement":
+                # Normalize percentage-point ratio responses
+                mk = str(d.get("metric_key") or "")
+                if mk in ("lcr", "nsfr"):
+                    # Liquidity ratios routinely exceed 100% (e.g. 145% -> 1.45)
+                    v = float(d["value"])
+                    if abs(v) > 5.0:
+                        d["value"] = v / 100.0
+                    d["currency"] = "ratio"
+                    d["scale"] = 1
+                elif mk.endswith("_ratio") or mk == "cet1_mda_requirement":
                     v = float(d["value"])
                     if 1.0 < abs(v) <= 100.0:
                         d["value"] = v / 100.0
                     d["currency"] = "ratio"
                     d["scale"] = 1
+                elif mk == "at1_coupon":
+                    d["statement"] = "pnl"
+                    if d.get("duration") == "instant":
+                        fp = str(d.get("fiscal_period") or "").upper()
+                        d["duration"] = (
+                            "12M"
+                            if fp == "FY"
+                            else ("6M" if fp == "H1" else ("9M" if fp == "Q3" else "3M"))
+                        )
                 raw_items.append(d)
 
         sections_by_loc = {s["locator"]: s["markdown"] for s in selected}

@@ -605,3 +605,137 @@ def test_bank_italian_curly_apostrophe_pnl_credit_card_book_and_partial_opex() -
     # 3. Partial G&A concepts must not map to total operating_expenses
     assert "GeneralAndAdministrativeExpense" not in ESEF_IFRS_CONCEPT_MAP
     assert "AdministrativeExpense" not in ESEF_IFRS_CONCEPT_MAP
+
+
+def test_bank_capital_v2_liquidity_at1_pnl_checks_and_comps_xlsx() -> None:
+    """Verify v0.48.0:
+    1. BANK_CAPITAL_EXTRACTOR_VERSION bumped to v2 with lcr, nsfr, at1_coupon + keyword selection.
+    2. Bank P&L sanity checks flag C/I outside [15%, 95%], PPP mismatch, and stale NI period.
+    3. build_bank_comps_xlsx produces Bank Comps + Checks tabs with live MEDIAN & Implied CoE formulas.
+    4. renderBankCompsPaneHtml renders Export .xlsx link and warning badge when warn_count > 0.
+    """
+    import io
+    import openpyxl
+
+    from filings_library.llm_financials import (
+        BANK_CAPITAL_EXTRACTOR_VERSION,
+        BANK_CAPITAL_METRICS,
+        build_bank_capital_extraction_prompt,
+        select_bank_capital_sections,
+    )
+    from filings_library.xlsx_export import build_bank_comps_xlsx
+
+    # 1. Extractor v2 metrics, keywords, and prompt
+    assert BANK_CAPITAL_EXTRACTOR_VERSION == "llm-bank-capital-2"
+    for key in ("lcr", "nsfr", "at1_coupon", "cet1_mda_requirement"):
+        assert key in BANK_CAPITAL_METRICS
+    secs = select_bank_capital_sections(
+        [
+            {
+                "locator": "page:12",
+                "title": "Liquidity and Funding",
+                "markdown": "Group LCR stood at 148% and NSFR at 129% at year-end. AT1 coupon was EUR 95m.",
+            }
+        ]
+    )
+    assert len(secs) == 1
+    prompt = build_bank_capital_extraction_prompt(company_name="Synth Bank", sections=secs)
+    assert "lcr:" in prompt and "nsfr:" in prompt and "at1_coupon:" in prompt
+
+    # 2. Bank P&L sanity checks: C/I > 95% warn, PPP mismatch warn, stale NI period warn
+    bad_obs = [
+        _obs("operating_income", 2025, "FY", "12M", 1_000e6, "2025-12-31"),
+        _obs("operating_expenses", 2025, "FY", "12M", -1_100e6, "2025-12-31"),  # 110% C/I
+        _obs("pre_provision_profit", 2025, "FY", "12M", 500e6, "2025-12-31"),  # mismatches -100M
+        _obs("net_income", 2024, "FY", "12M", 300e6, "2024-12-31"),  # lags FY2025 OpInc
+    ]
+    built_bad = build_financial_statements(bad_obs, periodicity="annual", template="bank")
+    by_chk = {c["check_id"]: c for c in built_bad["checks"]}
+    assert by_chk["bank_cost_to_income_sanity"]["status"] == "warn"
+    assert by_chk["bank_ppp_tieout"]["status"] == "warn"
+    assert by_chk["bank_ni_period_freshness"]["status"] == "warn"
+
+    good_obs = [
+        _obs("operating_income", 2025, "FY", "12M", 1_000e6, "2025-12-31"),
+        _obs("operating_expenses", 2025, "FY", "12M", -450e6, "2025-12-31"),
+        _obs("pre_provision_profit", 2025, "FY", "12M", 550e6, "2025-12-31"),
+        _obs("net_income", 2025, "FY", "12M", 350e6, "2025-12-31"),
+    ]
+    built_good = build_financial_statements(good_obs, periodicity="annual", template="bank")
+    by_chk_good = {c["check_id"]: c for c in built_good["checks"]}
+    assert by_chk_good["bank_cost_to_income_sanity"]["status"] == "pass"
+    assert by_chk_good["bank_ppp_tieout"]["status"] == "pass"
+    assert by_chk_good["bank_ni_period_freshness"]["status"] == "pass"
+
+    # 3. Bank Comps Excel workbook with live formulas + Checks tab
+    comps_payload = {
+        "banks": [
+            {
+                "source_key": "synth-a",
+                "ticker": "SYNA",
+                "name": "Synth Bank A",
+                "bs_period": "FY2025",
+                "p_to_tbv": 1.25,
+                "rotbv_pct": 18.0,
+                "pe_ltm": 7.5,
+                "total_shareholder_yield_pct": 9.2,
+                "cet1_ratio_pct": 14.5,
+                "cet1_mda_headroom_bps": 320,
+                "cost_to_income_pct": 42.0,
+                "operating_jaws_pp": 2.5,
+                "cost_of_risk_bps": 28,
+                "npl_ratio_pct": 1.5,
+                "warn_count": 1,
+                "warn_messages": ["FY2025: Cost / Income outside plausible range"],
+            },
+            {
+                "source_key": "synth-b",
+                "ticker": "SYNB",
+                "name": "Synth Bank B",
+                "bs_period": "FY2025",
+                "p_to_tbv": 1.50,
+                "rotbv_pct": 21.0,
+                "pe_ltm": 8.0,
+                "total_shareholder_yield_pct": 8.0,
+                "cet1_ratio_pct": 15.0,
+                "cet1_mda_headroom_bps": 400,
+                "cost_to_income_pct": 38.0,
+                "operating_jaws_pp": 4.0,
+                "cost_of_risk_bps": 22,
+                "npl_ratio_pct": 1.1,
+                "warn_count": 0,
+                "warn_messages": [],
+            },
+        ]
+    }
+    raw_xlsx = build_bank_comps_xlsx(comps_payload)
+    wb = openpyxl.load_workbook(io.BytesIO(raw_xlsx), data_only=False)
+    assert wb.sheetnames == ["Bank Comps", "Checks"]
+    ws = wb["Bank Comps"]
+    assert ws["G3"].value == '=IF(AND(ISNUMBER(D3),ISNUMBER(E3),D3>0,E3>0),E3/D3,"")'
+    assert ws["D5"].value == "=MEDIAN(D3:D4)"
+    assert ws["O5"].value == "=SUM(O3:O4)"
+    ws_chk = wb["Checks"]
+    assert ws_chk["A2"].value == "SYNA"
+    assert "Cost / Income" in str(ws_chk["C2"].value)
+    wb.close()
+
+    # 4. Frontend Bank Comps Export button + warning badge
+    script = f"""
+import assert from "node:assert/strict";
+globalThis.window = {{ location: {{ origin: "http://localhost", pathname: "/filings", search: "" }}, addEventListener: () => {{}} }};
+globalThis.document = {{ querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, addEventListener: () => {{}} }};
+const app = await import({json.dumps(APP_JS.as_uri())});
+const html = app.renderBankCompsPaneHtml({{
+  data: {{
+    banks: [
+      {{ source_key: "syna", ticker: "SYNA", name: "Synth A", p_to_tbv: 1.25, rotbv_pct: 18.0, warn_count: 2, warn_messages: ["Warn 1", "Warn 2"] }},
+    ],
+    medians: {{ p_to_tbv: 1.25, rotbv_pct: 18.0 }},
+  }},
+}});
+assert.ok(html.includes('/api/banks/comps/export/xlsx'), "Export .xlsx button should be present");
+assert.ok(html.includes('bank-comps-warn-badge'), "Warning badge should render for warn_count > 0");
+assert.ok(html.includes('Warn 1'), "Warning tooltip should include warn_messages");
+"""
+    _run_node(script)

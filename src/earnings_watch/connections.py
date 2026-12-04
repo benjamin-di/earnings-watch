@@ -2682,17 +2682,11 @@ def create_app(
             payload["valuation"] = valuation
             return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
 
-        async def api_bank_comps(request):
-            subject, _, err = await _resolve_web_subject(request)
-            if err is not None or subject is None:
-                return err or JSONResponse(
-                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
-                )
+        async def _build_bank_comps_payload(subject):
             from statistics import median
             from typing import Any
 
             from filings_library.financials import compute_bank_valuation
-            from filings_library.targets_client import HubUnavailableError
 
             from .engine.market import build_market_payload
             from .store.market import (
@@ -2702,15 +2696,7 @@ def create_app(
                 read_instrument,
             )
 
-            try:
-                allowed = sorted(await filings_svc._allowed_keys(subject))
-            except HubUnavailableError as exc:
-                return JSONResponse(
-                    {"error": "hub_unavailable", "detail": str(exc)},
-                    status_code=503,
-                    headers=API_SECURITY_HEADERS,
-                )
-
+            allowed = sorted(await filings_svc._allowed_keys(subject))
             rows: list[dict[str, Any]] = []
             for sk in allowed:
                 try:
@@ -2806,6 +2792,11 @@ def create_app(
                 )
                 if not val:
                     continue
+                warn_msgs = [
+                    str(c.get("message") or c.get("check_id") or "")
+                    for c in (stmts.get("checks") or [])
+                    if isinstance(c, dict) and c.get("status") == "warn"
+                ]
                 rows.append(
                     {
                         "source_key": sk,
@@ -2832,6 +2823,8 @@ def create_app(
                         "npl_coverage_pct": val.get("npl_coverage_pct"),
                         "bs_period": val.get("bs_period") or "",
                         "net_income_period": val.get("net_income_period") or "",
+                        "warn_count": len(warn_msgs),
+                        "warn_messages": warn_msgs,
                     }
                 )
 
@@ -2854,10 +2847,52 @@ def create_app(
                 vals_c = [float(r[col]) for r in rows if isinstance(r.get(col), (int, float))]
                 medians[col] = round(float(median(vals_c)), 2) if vals_c else None
 
-            return JSONResponse(
-                {"banks": rows, "count": len(rows), "medians": medians},
+            return {"banks": rows, "count": len(rows), "medians": medians}
+
+        async def api_bank_comps(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            from filings_library.targets_client import HubUnavailableError
+
+            try:
+                payload = await _build_bank_comps_payload(subject)
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+            return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
+
+        async def api_bank_comps_export_xlsx(request):
+            subject, _, err = await _resolve_web_subject(request)
+            if err is not None or subject is None:
+                return err or JSONResponse(
+                    {"error": "unauthorized"}, status_code=401, headers=API_SECURITY_HEADERS
+                )
+            from filings_library.targets_client import HubUnavailableError
+            from filings_library.xlsx_export import build_bank_comps_xlsx
+
+            try:
+                payload = await _build_bank_comps_payload(subject)
+            except HubUnavailableError as exc:
+                return JSONResponse(
+                    {"error": "hub_unavailable", "detail": str(exc)},
+                    status_code=503,
+                    headers=API_SECURITY_HEADERS,
+                )
+            xlsx_bytes = await asyncio.to_thread(build_bank_comps_xlsx, payload)
+            return Response(
+                content=xlsx_bytes,
                 status_code=200,
-                headers=API_SECURITY_HEADERS,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={
+                    **API_SECURITY_HEADERS,
+                    "Content-Disposition": 'attachment; filename="bank-peer-comps.xlsx"',
+                },
             )
 
         async def api_company_capital_returns(request):
@@ -3077,6 +3112,11 @@ def create_app(
         routes += [
             Route("/api/companies", api_unified_companies, methods=["GET"]),
             Route("/api/banks/comps", api_bank_comps, methods=["GET"]),
+            Route(
+                "/api/banks/comps/export/xlsx",
+                api_bank_comps_export_xlsx,
+                methods=["GET"],
+            ),
             Route("/api/companies/{source_key}/calendar", api_company_calendar, methods=["GET"]),
             Route("/api/companies/{source_key}/news", api_company_news, methods=["GET"]),
             Route("/api/companies/{source_key}/market", api_company_market, methods=["GET"]),
