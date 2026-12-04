@@ -708,7 +708,10 @@ def evaluate_statement_checks(
                 }
             )
 
-        # 5. Bank NPL ratio tie-out: Gross NPLs / Loans ≈ NPL Ratio (within 100 bps, net vs gross tolerance)
+        # 5. Bank NPL ratio tie-out: Gross NPLs / Customer Loans vs reported NPL / EBA NPE Ratio.
+        # EBA NPE ratios divide by total gross exposure (loans + securities + central bank cash, ~1.5-2.5x loans),
+        # so implied Gross NPL / Customer Loans is legitimately >= reported NPL ratio (up to ~3x).
+        # Warn when implied is >100 bps BELOW reported (impossible; scale/unit error) or >3x reported.
         npl_gross = _val("npl_gross", p)
         loans = _val("loans_and_advances", p)
         npl_rat = _val("npl_ratio", p)
@@ -722,18 +725,19 @@ def evaluate_statement_checks(
             npl_dec = npl_rat / 100.0 if npl_rat > 1.0 else npl_rat
             npl_implied = npl_gross / loans
             npl_diff_bps = abs(npl_implied - npl_dec) * 10_000.0
+            npl_ok = (npl_dec - 0.01) <= npl_implied <= max(npl_dec + 0.01, npl_dec * 3.0)
             checks.append(
                 {
                     "check_id": "bank_npl_ratio_tieout",
                     "period": p,
-                    "status": "pass" if npl_diff_bps <= 100.0 else "warn",
+                    "status": "pass" if npl_ok else "warn",
                     "expected": round(npl_dec * 100.0, 2),
                     "actual": round(npl_implied * 100.0, 2),
                     "diff_pct": round(npl_diff_bps / 100.0, 3),
                     "message": (
-                        f"{p}: Gross NPLs / Loans ({npl_implied * 100:.2f}%) matches NPL Ratio ({npl_dec * 100:.2f}%)"
-                        if npl_diff_bps <= 100.0
-                        else f"{p}: Gross NPLs / Loans ({npl_implied * 100:.2f}%) differs from NPL Ratio ({npl_dec * 100:.2f}%) by {npl_diff_bps:.0f} bps"
+                        f"{p}: Gross NPLs / Loans ({npl_implied * 100:.2f}%) consistent with NPL Ratio ({npl_dec * 100:.2f}%)"
+                        if npl_ok
+                        else f"{p}: Gross NPLs / Loans ({npl_implied * 100:.2f}%) inconsistent with NPL Ratio ({npl_dec * 100:.2f}%) by {npl_diff_bps:.0f} bps"
                     ),
                 }
             )
@@ -920,6 +924,8 @@ def build_financial_statements(
         else:
             interim_keys.add(pkey)
         pe = sanitize_filed_date(str(obs.get("period_end") or ""))
+        if is_annual and pe == f"{fy + 1}-01-01":
+            pe = f"{fy}-12-31"
         prev_meta = period_meta.get(pkey)
         if prev_meta is None or (pe and pe > prev_meta.get("period_end", "")):
             period_meta[pkey] = {
@@ -1479,6 +1485,39 @@ def build_ratios_and_valuation_inputs(
         # Bank-only analytics: Equity -> BV -> TBV [-> CET1] bridge, average-balance returns,
         # operating leverage (Jaws, C/I, PPP margin), capital/funding, asset quality (bps), and APMs.
         # Strictly no EBITDA, Total Debt, Net Debt, or EV.
+
+        # Carry forward prior FY intangibles onto interim periods whose
+        # abbreviated databook BS omits those lines (e.g. Intesa 3Q26), avoiding inflated TBV.
+        norm_bridge: dict[str, Mapping[str, Any]] = dict(bridge_map)
+        fy_bridges = sorted(
+            ((k, v) for k, v in norm_bridge.items() if k.startswith("FY")),
+            key=lambda kv: _period_sort_key(kv[0]),
+        )
+        for pk, raw_b in list(norm_bridge.items()):
+            if pk == "LTM" or pk.startswith("FY"):
+                continue
+            pk_sort = _period_sort_key(pk)
+            prior_fys = [v for k, v in fy_bridges if _period_sort_key(k) < pk_sort]
+            if not prior_fys:
+                continue
+            pfy = prior_fys[-1]
+            bv = raw_b.get("book_value")
+            if not isinstance(bv, (int, float)) or bv <= 0:
+                continue
+            cur_intang = raw_b.get("intangibles")
+            pfy_intang = pfy.get("intangibles")
+            if (
+                (cur_intang is None or cur_intang == 0)
+                and isinstance(pfy_intang, (int, float))
+                and pfy_intang > 0
+                and pfy_intang < bv
+            ):
+                upd_b = dict(raw_b)
+                upd_b["intangibles"] = round(float(pfy_intang), 2)
+                upd_b["intangibles_carried_forward"] = True
+                upd_b["tangible_book_value"] = round(float(bv) - float(pfy_intang), 2)
+                norm_bridge[pk] = upd_b
+        bridge_map = norm_bridge
 
         def _bridge_for(p: str) -> Mapping[str, Any]:
             if p == "LTM":

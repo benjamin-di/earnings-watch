@@ -739,3 +739,59 @@ assert.ok(html.includes('bank-comps-warn-badge'), "Warning badge should render f
 assert.ok(html.includes('Warn 1'), "Warning tooltip should include warn_messages");
 """
     _run_node(script)
+
+
+def test_bank_root_causes_interim_intangibles_eba_npl_and_fy_jan1_date() -> None:
+    """Verify systemic root-cause fixes:
+    1. Interim BS bridge carries forward prior FY intangibles when omitted so TBV != BV.
+    2. bank_npl_ratio_tieout accepts EBA total-EAD denominators (implied 1x-3x reported) while flagging scale errors.
+    3. FY period_end=(FY+1)-01-01 normalizes to FY-12-31, while Q2 52-week Jan-1 dates are preserved.
+    """
+    # 1. Interim intangibles carry-forward + 2. EBA NPL tie-out + 3. FY Jan-1 normalization
+    obs = [
+        _obs("net_income", 2025, "FY", "12M", 9_321e6, "2026-01-01"),
+        _obs("net_income", 2026, "Q2", "3M", 2_400e6, "2026-01-01"),  # 52-week Q2 must NOT shift
+        _obs("loans_and_advances", 2025, "FY", "instant", 250_000e6, "2025-12-31", statement="bs"),
+        _obs(
+            "npl_gross", 2025, "FY", "instant", 5_750e6, "2025-12-31", statement="capital"
+        ),  # 2.30% of loans
+        _obs(
+            "npl_ratio", 2025, "FY", "instant", 0.0110, "2025-12-31", statement="capital"
+        ),  # 1.10% EBA EAD
+    ]
+    bridge = {
+        "FY2025": {
+            "currency": "EUR",
+            "period_end": "2025-12-31",
+            "total_equity": 52_000e6,
+            "nci": 100e6,
+            "at1_equity": 0.0,
+            "book_value": 51_900e6,
+            "intangibles": 9_000e6,
+            "tangible_book_value": 42_900e6,
+        },
+        "2026-Q3": {
+            "currency": "EUR",
+            "period_end": "2026-09-30",
+            "total_equity": 52_200e6,
+            "nci": 130e6,
+            "at1_equity": 0.0,
+            "book_value": 52_070e6,
+            "intangibles": None,  # omitted in interim databook
+            "tangible_book_value": 52_070e6,
+        },
+    }
+    built = build_financial_statements(
+        obs, periodicity="combined", template="bank", bank_bs_bridge=bridge
+    )
+    # FY2025 date normalized from 2026-01-01 -> 2025-12-31; Q2 2026-01-01 preserved
+    assert built["period_meta"]["FY2025"]["period_end"] == "2025-12-31"
+    assert built["period_meta"]["2026-Q2"]["period_end"] == "2026-01-01"
+    # EBA NPL tie-out passes (2.30% implied vs 1.10% reported is within 1x-3x)
+    npl_chks = [c for c in built["checks"] if c["check_id"] == "bank_npl_ratio_tieout"]
+    assert len(npl_chks) == 1 and npl_chks[0]["status"] == "pass"
+    # Interim 2026-Q3 TBV carried forward FY2025 9,000M intangibles -> 43,070M (not 52,070M)
+    vi = built["valuation_inputs"]
+    assert vi["bs_period"] == "2026-Q3"
+    assert vi["intangibles"] == 9_000e6
+    assert vi["tangible_book_value"] == 43_070e6
