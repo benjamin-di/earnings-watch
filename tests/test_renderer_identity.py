@@ -169,7 +169,7 @@ def test_configured_browser_auth_forwards_host_identity_when_supported(settings,
     [
         ("login", 503, "Sign-in is unavailable"),
         ("callback", 403, "We could not confirm your sign-in"),
-        ("logout", 200, "You are signed out of Connections"),
+        ("logout", 200, "You are signed out of this app"),
     ],
 )
 async def test_browser_auth_owned_shell_uses_forwarded_identity(

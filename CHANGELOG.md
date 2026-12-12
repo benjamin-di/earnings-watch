@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.48.2] - 2026-12-12
+
+### Fixed
+- Resume the selected filing or company through browser sign-in and respect explicit logout on session expiry.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible. Restore 0.48.1 with its locked dependencies.
+
 ## [0.48.1] - 2026-12-04
 
 ### Fixed

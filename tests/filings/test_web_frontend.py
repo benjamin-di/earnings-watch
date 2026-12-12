@@ -236,7 +236,7 @@ def test_api_get_deduplicates_concurrent_401_login_redirects() -> None:
         globalThis.window = {
           location: {
             pathname: "/filings",
-            search: "?company=AAPL",
+            search: "?company=AAPL&q=private",
             set href(val) { navigations.push(val); },
           },
         };
@@ -247,7 +247,7 @@ def test_api_get_deduplicates_concurrent_401_login_redirects() -> None:
           app.apiGet("/api/companies"),
         ]);
         assert.equal(results.every((r) => r.status === "rejected"), true);
-        assert.deepEqual(navigations, ["/connections/login?next=%2Ffilings%3Fcompany%3DAAPL"]);
+        assert.deepEqual(navigations, ["/connections/login?automatic=1&next=%2Ffilings%3Fcompany%3DAAPL"]);
         """
     )
 

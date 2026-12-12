@@ -975,6 +975,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         if oidc_issuer and public_url:
             from signin_window.oidc import BrowserAuth, OIDCConfig
 
+            from filings_library.navigation import browser_return_path
+
             browser_auth = BrowserAuth(
                 OIDCConfig(
                     issuer=oidc_issuer,
@@ -986,6 +988,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     claim_names=("person_id",),
                 ),
                 home="/",
+                return_path=browser_return_path,
             )
         app = create_http_app(
             svc,

@@ -658,6 +658,8 @@ def test_connections_home_redirects_and_oidc_callback_lands_on_root(
 
     from signin_window.oidc import BrowserAuth, OIDCConfig
 
+    from filings_library.navigation import browser_return_path
+
     svc, *_ = _seed_service(tmp_path)
     state_dir = tmp_path / "browser"
     auth = BrowserAuth(
@@ -671,6 +673,7 @@ def test_connections_home_redirects_and_oidc_callback_lands_on_root(
             allow_loopback_http=True,
         ),
         home="/",
+        return_path=browser_return_path,
     )
     assert auth.home == "/"
 
@@ -683,11 +686,17 @@ def test_connections_home_redirects_and_oidc_callback_lands_on_root(
     )
     client = TestClient(app, base_url="http://localhost")
 
+    document = "/d/" + "a" * 24
+    entry = client.get(document + "?q=private", follow_redirects=False)
+    assert entry.headers["location"] == "/connections/login?automatic=1&next=" + document
+    assert browser_return_path("/filings?company=AAPL")
+    assert not browser_return_path("/filings?company=AAPL&q=private")
+
     # Unauthenticated /connections and /connections/ redirect to /connections/login with no-store
     for legacy_path in ("/connections", "/connections/"):
         unauth = client.get(legacy_path, follow_redirects=False)
         assert unauth.status_code == 303
-        assert unauth.headers["location"] == "/connections/login"
+        assert unauth.headers["location"] == "/connections/login?automatic=1"
         assert unauth.headers["cache-control"] == "no-store"
 
     # OIDC callback redirects directly to canonical / home (no extra /connections/ hop)

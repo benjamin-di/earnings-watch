@@ -42,6 +42,7 @@ from filings_library.service import FilingsService, clamp_limit
 from filings_library.targets_client import HubUnavailableError
 from filings_library.xbrl import STANDARD_XBRL_METRICS, build_xbrl_statements
 
+
 __all__ = [
     "LARGE_SECTION_CHUNK_THRESHOLD",
     "STANDARD_XBRL_METRICS",
@@ -1349,14 +1350,13 @@ def build_web_routes(
         who = _resolve_identity(request)
         if not who or not who.get("sub"):
             if browser_auth is not None:
-                next_url = request.url.path
-                if request.url.query:
-                    next_url = f"{next_url}?{request.url.query}"
-                return RedirectResponse(
-                    f"/connections/login?next={quote(next_url, safe='')}",
-                    status_code=303,
-                    headers={"Cache-Control": "no-store"},
-                )
+                company = request.query_params.get("company", "")
+                target = request.url.path
+                if target in ("/filings", "/filings/") and re.fullmatch(
+                    r"[A-Za-z0-9_-]{1,32}", company
+                ):
+                    target = f"/filings?company={company}"
+                return browser_auth.entry(request, next=target)
             return JSONResponse(
                 {"error": "unauthorized", "detail": "Web UI authentication is not configured"},
                 status_code=401,
@@ -1416,11 +1416,7 @@ def build_web_routes(
         who = _resolve_identity(request)
         if not who or not who.get("sub"):
             if browser_auth is not None:
-                return RedirectResponse(
-                    "/connections/login",
-                    status_code=303,
-                    headers={"Cache-Control": "no-store"},
-                )
+                return browser_auth.entry(request)
             return JSONResponse(
                 {"error": "unauthorized", "detail": "Web UI authentication is not configured"},
                 status_code=401,

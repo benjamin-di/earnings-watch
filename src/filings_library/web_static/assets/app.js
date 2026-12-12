@@ -379,7 +379,11 @@ export async function apiGet(path, { signal } = {}) {
   if (res.status === 401) {
     if (!redirectingToLogin) {
       redirectingToLogin = true;
-      window.location.href = `/connections/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+      const { pathname, search } = window.location;
+      const company = new URLSearchParams(search).get("company");
+      const next = /^\/filings\/?$/.test(pathname) && company && /^[A-Za-z0-9_-]{1,32}$/.test(company)
+        ? `/filings?company=${company}` : pathname;
+      window.location.href = `/connections/login?automatic=1&next=${encodeURIComponent(next)}`;
     }
     throw new Error("Unauthorized");
   }

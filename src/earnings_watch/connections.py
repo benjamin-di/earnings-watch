@@ -433,6 +433,8 @@ def create_app(
     if settings.directory_required and directory is None:
         raise ValueError("The identity directory is required")
     if auth is None and settings.oidc_issuer:
+        from filings_library.navigation import browser_return_path
+
         auth = BrowserAuth(
             OIDCConfig(
                 issuer=settings.oidc_issuer,
@@ -444,6 +446,7 @@ def create_app(
                 claim_names=("person_id", "email", "email_verified", "zoneinfo"),
             ),
             home="/",
+            return_path=browser_return_path,
             **renderer_options(BrowserAuth),
         )
     native = AuthenticatedApp(settings, mode, directory=directory)
@@ -1474,7 +1477,7 @@ def create_app(
             person, info = await identity(request)
             if not person:
                 return (
-                    RedirectResponse("/connections/login", 303)
+                    auth.entry(request)
                     if auth
                     else Response("Browser sign-in is not configured.", 503)
                 )
