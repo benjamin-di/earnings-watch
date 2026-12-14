@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.48.3] - 2026-12-14
+
+### Security
+
+- Upgrade `pillow` from `12.3.0` to `>=13.0.0` (`<14`) to address CVE-2026-112393 and related Pillow CRITICAL CVEs.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with previous version.
+
 ## [0.48.2] - 2026-12-12
 
 ### Fixed
