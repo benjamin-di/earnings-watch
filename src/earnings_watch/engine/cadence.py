@@ -10,6 +10,7 @@ from typing import Any
 from earnings_watch.model.events import Event, EventStatus, EventType
 from earnings_watch.model.sources import PeriodScheme, Source, event_id
 
+ESTIMATE_EVIDENCE = "Estimated from issuer historical reporting cadence"
 _PERIOD_RE = re.compile(r"^(?P<year>20\d{2})(?P<kind>FQ|Q|H)(?P<n>[1-4])$")
 
 
@@ -39,6 +40,39 @@ def _period_for_date(projected_date: date, source: Source) -> str:
     quarter = (elapsed - 1) // 3 + 1
     suffix = "FQ" if source.period_scheme == PeriodScheme.FISCAL_Q else "Q"
     return f"{fiscal_year}{suffix}{quarter}"
+
+
+def _period_end(period: str, source: Source) -> date | None:
+    """Last day of `period` in the issuer's fiscal calendar."""
+    match = _PERIOD_RE.match(period)
+    if match is None:
+        return None
+    months = 6 if match.group("kind") == "H" else 3
+    before_year_end = 12 - months * int(match.group("n"))
+    months_total = int(match.group("year")) * 12 + source.fy_end_month - 1 - before_year_end
+    year, month = divmod(months_total + 1, 12)
+    return date(year, month + 1, 1) - timedelta(days=1)
+
+
+def is_estimate(event: Event) -> bool:
+    return event.status == EventStatus.EXPECTED and event.evidence.startswith(ESTIMATE_EVIDENCE)
+
+
+def with_estimate(events: Iterable[Event], estimate: Event | None) -> list[Event]:
+    """`events` with `estimate` as the issuer's only one; without a new estimate, unchanged.
+
+    An issuer has one next results day. An earlier guess at it, under another period or date, is
+    replaced and never stays beside the new one.
+    """
+    if estimate is None:
+        return list(events)
+    kept = [ev for ev in events if not is_estimate(ev) or ev.date < estimate.first_seen]
+    if any(ev.id == estimate.id for ev in kept):
+        return sorted(kept, key=lambda ev: (ev.date, ev.id))
+    held = next((ev for ev in events if ev.id == estimate.id), None)
+    if held is not None:
+        estimate = estimate.model_copy(update={"first_seen": held.first_seen})
+    return sorted([*kept, estimate], key=lambda ev: (ev.date, ev.id))
 
 
 def _is_annual_period(period: str) -> bool:
@@ -89,7 +123,7 @@ def project_expected_earnings(
         for ev in issuer_earnings
         if ev.date < today
         and ev.status != EventStatus.EXPECTED
-        and "Estimated from issuer historical reporting cadence" not in ev.evidence
+        and ESTIMATE_EVIDENCE not in ev.evidence
     ]
     past_set: set[date] = {ev.date for ev in real_past_events}
     past_set.update(d for d in historical_dates if d < today)
@@ -98,7 +132,9 @@ def project_expected_earnings(
     past_dates = sorted(past_set)
 
     step_days = 182 if source.period_scheme == PeriodScheme.HALF_YEAR else 91
-    candidate = past_dates[-1] + timedelta(days=step_days)
+    # Known results days first: the other dates include notices a foreign issuer files between them.
+    latest_known = max((ev.date for ev in real_past_events), default=past_dates[-1])
+    candidate = latest_known + timedelta(days=step_days)
     while candidate < today - timedelta(days=35):
         candidate += timedelta(days=step_days)
 
@@ -134,6 +170,17 @@ def project_expected_earnings(
             or candidate
         )
 
+    # Results follow the end of their period. An earlier date belongs to the period before, or, if
+    # that one is out already, comes too soon.
+    end = _period_end(period, source)
+    while end is not None and projected_date <= end:
+        earlier = _advance_period(period, -1)
+        if earlier not in existing_past_periods:
+            period = earlier
+        else:
+            projected_date += timedelta(days=step_days)
+        end = _period_end(period, source)
+
     extra: dict[str, Any] = {}
     if "date_precision" in Event.model_fields:
         extra["date_precision"] = "week_of"
@@ -147,7 +194,7 @@ def project_expected_earnings(
         date=projected_date,
         status=EventStatus.EXPECTED,
         source_url=source.calendar_url,
-        evidence="Estimated from issuer historical reporting cadence (unconfirmed)",
+        evidence=f"{ESTIMATE_EVIDENCE} (unconfirmed)",
         first_seen=today,
         last_verified=today,
         **extra,

@@ -14,6 +14,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from earnings_watch.engine.cadence import ESTIMATE_EVIDENCE, is_estimate
 from earnings_watch.engine.dividend_dates import states_dividend_date
 from earnings_watch.engine.result_links import result_documents
 from earnings_watch.errors import EarningsError
@@ -552,6 +553,14 @@ class Catalogue(LibraryReader):
                 if old[event_id]["date"] < today_iso
                 and json.loads(old[event_id]["doc"]).get("status") == "expected"
             }
+            # An issuer has one estimate; the one it replaces was never anybody's statement.
+            replaced_estimates = {
+                event_id
+                for event_id in missing
+                if (held := json.loads(old[event_id]["doc"])).get("status") == "expected"
+                and str(held.get("evidence") or "").startswith(ESTIMATE_EVIDENCE)
+                and any(is_estimate(event) for event in events)
+            }
             # Accepted before the rule existed: the quote never stated a dividend date.
             unsupported = {
                 event_id
@@ -561,7 +570,10 @@ class Catalogue(LibraryReader):
                     date.fromisoformat(old[event_id]["date"]), str(held.get("evidence") or "")
                 )
             }
-            if authoritative and len(missing - expired_expected - unsupported) > removal_cap:
+            if (
+                authoritative
+                and len(missing - expired_expected - unsupported - replaced_estimates) > removal_cap
+            ):
                 raise EarningsError("temporarily_unavailable", "automatic removal cap exceeded")
             for event in events:
                 if (
@@ -616,7 +628,9 @@ class Catalogue(LibraryReader):
                 if old_key is not None and old_key in kept_non_earnings:
                     superseded_same_day.add(old_id)
             to_remove = (
-                missing if authoritative else expired_expected | superseded_same_day | unsupported
+                missing
+                if authoritative
+                else expired_expected | superseded_same_day | unsupported | replaced_estimates
             )
             for event_id in to_remove:
                 row = old[event_id]

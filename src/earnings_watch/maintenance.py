@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from .engine.cadence import project_expected_earnings
+from .engine.cadence import project_expected_earnings, with_estimate
 from .engine.coverage import confirmation_deadline_days
 from .engine.reconcile import reconcile
 from .engine.verify import check_timing_candidates, rejection_covered, verify_claims
@@ -577,18 +577,12 @@ class Maintenance:
                                         today=today,
                                         historical_dates=historical_dates,
                                     )
-                                    if projected is not None and projected.id not in {
-                                        e.id for e in merged
-                                    }:
-                                        merged = sorted(
-                                            [*merged, projected],
-                                            key=lambda item: (item.date, item.id),
-                                        )
+                                    merged = with_estimate(merged, projected)
                                     consecutive_transport_errors = 0
                                     planned.extend(e.model_dump(mode="json") for e in merged)
                                     counts["events"] += len(merged)
                                     if not dry_run:
-                                        if len(merged) != len(old):
+                                        if merged != sorted(old, key=lambda e: (e.date, e.id)):
                                             self.catalogue.commit_issuer(
                                                 source.key,
                                                 merged,
@@ -859,12 +853,7 @@ class Maintenance:
                                     today=today,
                                     historical_dates=historical_dates,
                                 )
-                                if projected is not None and projected.id not in {
-                                    e.id for e in merged
-                                }:
-                                    merged = sorted(
-                                        [*merged, projected], key=lambda item: (item.date, item.id)
-                                    )
+                                merged = with_estimate(merged, projected)
                                 uncovered_rejected = _uncovered_rejections(
                                     checked.rejected, source, merged, today
                                 )
@@ -947,13 +936,10 @@ class Maintenance:
                                 today=today_fallback,
                                 historical_dates=historical_dates,
                             )
-                            if projected_fallback is not None and projected_fallback.id not in {
-                                e.id for e in old
+                            fallback_events = with_estimate(old, projected_fallback)
+                            if {(e.id, e.date) for e in fallback_events} != {
+                                (e.id, e.date) for e in old
                             }:
-                                fallback_events = sorted(
-                                    [*old, projected_fallback],
-                                    key=lambda item: (item.date, item.id),
-                                )
                                 planned.extend(e.model_dump(mode="json") for e in fallback_events)
                                 counts["events"] += len(fallback_events)
                                 if not dry_run:

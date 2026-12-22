@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.53.4] - 2026-12-23
+
+### Fixed
+- An estimated results date never falls before the end of the period it is about. Estimates count from the last known results day, not from other notices a foreign issuer files with the SEC.
+- A company has one estimated results date. A new estimate replaces the earlier one instead of appearing beside it; wrong ones go with the next research sweep.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.3.
+
 ## [0.53.3] - 2026-12-23
 
 ### Fixed
