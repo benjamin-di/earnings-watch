@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.53.7] - 2026-12-23
+
+### Fixed
+- Every request to the ESEF index is repeated on its own. The statements of a report come in several requests, and one dropped request used to cost all of them.
+- Peers load the reports of two years, and the detailed statements of the newest one, which also states the year before.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.6.
+
 ## [0.53.6] - 2026-12-23
 
 ### Security

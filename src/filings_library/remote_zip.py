@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from filings_library.esef_http import ask_index
 from filings_library.url_safety import HostResolver, validate_public_https_url
 
 _EOCD_SIG = b"PK\x05\x06"
@@ -94,7 +95,7 @@ async def fetch_remote_zip_entries(
     """Fetch only entries matching `predicate(filename)` from a remote ZIP using HTTP `Range`."""
     safe_url = validate_public_https_url(url, allowed_hosts=allowed_hosts, resolver=resolver)
 
-    head = await client.head(safe_url)
+    head = await ask_index(client, safe_url, method="HEAD")
     head.raise_for_status()
     raw_len = head.headers.get("content-length") or ""
     accept_ranges = (head.headers.get("accept-ranges") or "").lower()
@@ -102,7 +103,7 @@ async def fetch_remote_zip_entries(
 
     if size <= 0 or "bytes" not in accept_ranges:
         if 0 < size <= max_full_fallback_bytes:
-            resp = await client.get(safe_url)
+            resp = await ask_index(client, safe_url)
             resp.raise_for_status()
             out: dict[str, bytes] = {}
             with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -116,7 +117,7 @@ async def fetch_remote_zip_entries(
         return {}
 
     async def _get_range(start: int, end: int) -> bytes:
-        r = await client.get(safe_url, headers={"Range": f"bytes={start}-{end}"})
+        r = await ask_index(client, safe_url, headers={"Range": f"bytes={start}-{end}"})
         if r.status_code not in (200, 206):
             r.raise_for_status()
         return r.content

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import io
+import zipfile
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
 
+from filings_library.esef_http import ask_index
 from filings_library.esef_listing import EsefIndexUnavailableError, fetch_esef_listing
+from filings_library.remote_zip import fetch_remote_zip_entries
 from filings_library.store import FilingsStore
 from filings_library.url_safety import UnsafeUrlError, remember_hosts, validate_public_https_url
 
@@ -40,7 +44,7 @@ class _Index:
 
 @pytest.fixture(autouse=True)
 def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("filings_library.esef_listing._WAITS_BEFORE_REPEATING", (0.0, 0.0))
+    monkeypatch.setattr("filings_library.esef_http.WAITS_BEFORE_REPEATING", (0.0, 0.0))
 
 
 async def _ask(index: _Index, store: FilingsStore | None, lei: str, at: datetime) -> Any:
@@ -125,3 +129,52 @@ def test_each_host_is_looked_up_once_and_failures_count() -> None:
             with pytest.raises(UnsafeUrlError):
                 validate_public_https_url(f"https://{host}.example.com/{path}", resolver=resolve)
     assert sorted(looked_up) == ["gone.example.com", "inside.example.com", "ok.example.com"]
+
+
+async def test_a_package_arrives_although_two_of_three_requests_are_dropped(monkeypatch) -> None:
+    """Its parts come in several requests; one lost part must not cost the whole."""
+    monkeypatch.setattr("filings_library.esef_http.WAITS_BEFORE_REPEATING", (0.0, 0.0, 0.0))
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("reports/report.xhtml", "x" * 50_000)
+        for name in ("a_pre.xml", "a_cal.xml", "a_lab-en.xml"):
+            archive.writestr(name, name * 200)
+    data, asked = packed.getvalue(), 0
+
+    def index(request: httpx.Request) -> httpx.Response:
+        nonlocal asked
+        asked += 1
+        if asked % 3 == 1:
+            raise httpx.ConnectError("closed", request=request)
+        if asked % 3 == 2:
+            return httpx.Response(502)
+        if request.method == "HEAD":
+            return httpx.Response(
+                200, headers={"content-length": str(len(data)), "accept-ranges": "bytes"}
+            )
+        start, end = map(int, request.headers["range"].removeprefix("bytes=").split("-"))
+        return httpx.Response(206, content=data[start : end + 1])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(index)) as client:
+        parts = await fetch_remote_zip_entries(
+            client,
+            "https://filings.xbrl.org/x/report.zip",
+            lambda name: name.endswith(".xml"),
+            allowed_hosts=frozenset({"filings.xbrl.org"}),
+            resolver=lambda host, port: ["93.184.216.34"],
+        )
+    assert parts == {
+        name: (name * 200).encode() for name in ("a_pre.xml", "a_cal.xml", "a_lab-en.xml")
+    }
+
+
+async def test_a_refusal_is_not_repeated() -> None:
+    asked: list[str] = []
+
+    def index(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(index)) as client:
+        assert (await ask_index(client, "https://filings.xbrl.org/x")).status_code == 404
+    assert len(asked) == 1

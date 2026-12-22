@@ -792,8 +792,11 @@ def test_sync_esef_prunes_stale_sibling_tree_for_same_period(tmp_path: Path) -> 
     assert remaining == ["doc-en"]
 
 
-def test_sync_esef_says_which_statements_did_not_arrive(tmp_path: Path) -> None:
-    """A package the index does not deliver is asked for twice and then reported, not passed over."""
+def test_sync_esef_says_which_statements_did_not_arrive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A package the index does not deliver is asked for again and then reported, not passed over."""
+    monkeypatch.setattr("filings_library.esef_http.WAITS_BEFORE_REPEATING", (0.0, 0.0, 0.0))
     from filings_library.esef_statements import EsefPackageUnavailableError
 
     store = FilingsStore(tmp_path / "filings.sqlite")
@@ -843,7 +846,7 @@ def test_sync_esef_says_which_statements_did_not_arrive(tmp_path: Path) -> None:
                 min_interval_seconds=0.0,
             )
         )
-    assert len(asked) == 2
+    assert len(asked) == 4
     store.close()
 
 
@@ -914,7 +917,7 @@ def test_stored_reports_are_read_again_while_the_index_is_silent(tmp_path: Path)
         raise httpx.ConnectError("closed", request=request)
 
     with pytest.MonkeyPatch.context() as patch, pytest.raises(EsefIndexUnavailableError):
-        patch.setattr("filings_library.esef_listing._WAITS_BEFORE_REPEATING", ())
+        patch.setattr("filings_library.esef_http.WAITS_BEFORE_REPEATING", ())
         asyncio.run(
             sync_esef_json_for_company(
                 comp,

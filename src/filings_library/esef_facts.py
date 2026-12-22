@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from filings_library.esef_http import ask_index
 from filings_library.esef_listing import EsefIndexUnavailableError, fetch_esef_listing
 from filings_library.adapters.esef_xbrl import _detect_esef_language, _parse_esef_revision
 from filings_library.cas import ContentAddressedStore
@@ -425,7 +426,7 @@ async def sync_esef_json_for_company(
                     full_url, allowed_hosts=ESEF_ALLOWED_HOSTS, resolver=resolver
                 )
                 await _throttle()
-                jresp = await client.get(safe_url, headers={"Accept": "application/json"})
+                jresp = await ask_index(client, safe_url, headers={"Accept": "application/json"})
                 if jresp.status_code == 429:
                     break
                 jresp.raise_for_status()

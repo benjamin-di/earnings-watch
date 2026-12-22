@@ -815,21 +815,16 @@ async def sync_esef_statement_trees_for_company(
             pkg_url = pkg_by_fxo.get(fxo_id) or pkg_by_period.get(period_end)
             if not pkg_url:
                 continue
-            entries = None
-            for _attempt in range(2):  # the index drops single requests
-                try:
-                    await _throttle()
-                    entries = await fetch_remote_zip_entries(
-                        client,
-                        pkg_url,
-                        _is_linkbase,
-                        allowed_hosts=ESEF_ALLOWED_HOSTS,
-                        resolver=resolver,
-                    )
-                    break
-                except Exception:
-                    continue
-            if entries is None:
+            try:
+                await _throttle()
+                entries = await fetch_remote_zip_entries(
+                    client,
+                    pkg_url,
+                    _is_linkbase,
+                    allowed_hosts=ESEF_ALLOWED_HOSTS,
+                    resolver=resolver,
+                )
+            except Exception:
                 missing.append(period_end)
                 continue
 

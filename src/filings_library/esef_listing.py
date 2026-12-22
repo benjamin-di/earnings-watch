@@ -9,12 +9,13 @@ reports do not change by the hour.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
+
+from filings_library.esef_http import ask_index
 
 if TYPE_CHECKING:
     from filings_library.store import FilingsStore
@@ -24,7 +25,6 @@ _FRESH = timedelta(hours=24)
 # Shorter than the time between two passes, so that a silent spell never costs the next pass too.
 _REST_AFTER_FAILURES = timedelta(minutes=15)
 _FAILURES_BEFORE_REST = 3
-_WAITS_BEFORE_REPEATING = (2.0, 5.0)
 _FAILED_KEY = "esef_listing_failures"
 _KEPT_ATTRIBUTES = (
     "report_url",
@@ -58,22 +58,14 @@ def _failures(store: FilingsStore) -> tuple[int, str | None]:
 
 
 async def _ask(client: httpx.AsyncClient, lei: str) -> list[Any]:
-    """The index's answer; a dropped request or a server error is repeated, a refusal is not."""
-    for wait in (*_WAITS_BEFORE_REPEATING, None):
-        try:
-            response = await client.get(
-                ESEF_FILINGS_URL,
-                params={"filter[entity.identifier]": lei},
-                headers={"Accept": "application/vnd.api+json, application/json"},
-            )
-            response.raise_for_status()
-            return list(response.json().get("data") or [])
-        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-            refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
-            if wait is None or refused:
-                raise
-        await asyncio.sleep(wait)
-    raise AssertionError("unreachable")
+    response = await ask_index(
+        client,
+        ESEF_FILINGS_URL,
+        params={"filter[entity.identifier]": lei},
+        headers={"Accept": "application/vnd.api+json, application/json"},
+    )
+    response.raise_for_status()
+    return list(response.json().get("data") or [])
 
 
 async def fetch_esef_listing(

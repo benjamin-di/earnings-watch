@@ -326,7 +326,9 @@ class SyncConfig:
     peer_refresh_seconds: float = 43200.0
     peer_budget_seconds: float = 900.0
     peer_retry_seconds: float = 3600.0
-    peer_backfill_years: int = 3
+    # The newest report also states the year before, which is all a comparison needs.
+    peer_backfill_years: int = 2
+    peer_max_statement_reports: int = 1
 
 
 @dataclass
@@ -1453,6 +1455,7 @@ async def sync_once(
                     cas,
                     transport=download_transport,
                     resolver=url_resolver,
+                    max_filings=4 if company.followed else cfg.peer_backfill_years,
                 )
                 if esef_written > 0:
                     result.facts_updated += 1
@@ -1468,7 +1471,7 @@ async def sync_once(
                     cas,
                     transport=download_transport,
                     resolver=url_resolver,
-                    max_filings=4,
+                    max_filings=4 if company.followed else cfg.peer_max_statement_reports,
                 )
             except Exception as exc:
                 result.errors.append(f"{company.source_key}/esef_statements: {exc}")
