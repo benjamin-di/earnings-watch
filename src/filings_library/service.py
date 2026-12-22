@@ -18,6 +18,7 @@ from filings_library.financials import (
     PeriodicityKind,
     build_financial_statements,
 )
+from filings_library.guidance import add_guidance
 from filings_library.models import FormFamily
 from filings_library.results_summary import summarize_results
 from filings_library.search import (
@@ -765,15 +766,40 @@ class FilingsService:
             ),
         }
 
+    def _releases_after(self, source_key: str, period_end: str) -> list[dict[str, str]]:
+        """SEC results releases of the weeks after a quarter's end, first one first."""
+        rows = self._store.conn.execute(
+            """
+            SELECT document_id FROM documents
+            WHERE source_key = ? AND adapter = 'sec_edgar' AND form_family = 'results_release'
+              AND form_type LIKE '8-K%' AND filing_date > ? AND filing_date <= date(?, '+75 days')
+            ORDER BY filing_date, document_id LIMIT 4
+            """,
+            (source_key, period_end, period_end),
+        ).fetchall()
+        return [
+            {
+                "document_id": str(r["document_id"]),
+                "text": "\n".join(
+                    s.markdown or "" for s in self._store.get_sections(str(r["document_id"]))
+                ),
+            }
+            for r in rows
+        ]
+
     def latest_results_sync(self, allowed: set[str], source_key: str) -> dict[str, Any] | None:
         """Newest interim result against the year before; caller holds scope and DB lifecycle.
 
         An extra on top of other answers: when it cannot be built, those answers still stand.
         """
         try:
-            return summarize_results(
+            summary = summarize_results(
                 self.statements_sync(allowed, source_key, periodicity="quarterly", max_periods=8)
             )
+            if summary is not None:
+                resolved = self._resolve_identifier_sync(allowed, source_key)
+                add_guidance(summary, lambda end: self._releases_after(str(resolved), end))
+            return summary
         except Exception:
             logging.getLogger(__name__).exception("latest results unavailable for %s", source_key)
             return None

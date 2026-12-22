@@ -276,6 +276,26 @@ def _select_ex99_exhibit(index_json: dict[str, Any], primary_doc: str) -> str | 
     return None
 
 
+_EXHIBIT_ROW_RE = re.compile(
+    r"<tr[^>]*>(?:(?!</tr>).)*?<a\s[^>]*>([^<]+)</a>(?:(?!</tr>).)*?<td[^>]*>\s*(EX-99[.\d]*)\s*</td>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def parse_exhibit_types(index_html: str) -> dict[str, str]:
+    """File name to exhibit type, for the press-release exhibits of a filing's index page."""
+    return {name.strip(): kind.upper() for name, kind in _EXHIBIT_ROW_RE.findall(index_html)}
+
+
+def _first_ex99(exhibit_types: dict[str, str]) -> str | None:
+    named = sorted(
+        (kind, name)
+        for name, kind in exhibit_types.items()
+        if _is_safe_doc_name(name) and name.lower().endswith((".htm", ".html", ".pdf"))
+    )
+    return named[0][1] if named else None
+
+
 def _select_6k_exhibit(index_json: dict[str, Any], primary_doc: str) -> str:
     """Pick an earnings/results EX-99.* exhibit from a 6-K accession `index.json`."""
     return _select_ex99_exhibit(index_json, primary_doc) or primary_doc
@@ -334,6 +354,29 @@ class SecEdgarAdapter:
         if self._store is not None:
             self._store.put_sec_index_cache(cik, accn, data)
         return data
+
+    async def _exhibit_from_index_page(
+        self, client: httpx.AsyncClient, index: dict[str, Any], *, cik: int, accn: str
+    ) -> str | None:
+        """Ask the index page which file is the release when its name does not say so.
+
+        Many issuers call it `q3fy27pr.htm`. The answer is kept with the cached file list.
+        """
+        types = index.get("exhibit_types")
+        if not isinstance(types, dict):
+            url = validate_public_https_url(
+                f"{SEC_ARCHIVES_BASE}/{cik}/{accn.replace('-', '')}/{accn}-index.htm",
+                allowed_hosts=SEC_ALLOWED_HOSTS,
+                resolver=self._resolver,
+            )
+            response = await client.get(url)
+            if response.status_code != 200:
+                return None
+            types = parse_exhibit_types(response.text)
+            index["exhibit_types"] = types
+            if self._store is not None:
+                self._store.put_sec_index_cache(cik, accn, index)
+        return _first_ex99(types)
 
     @property
     def user_agent(self) -> str:
@@ -460,7 +503,11 @@ class SecEdgarAdapter:
                             client, cik=cik, accn=accn, accn_nodash=accn_nodash
                         )
                         if index_data is not None:
-                            ex99_doc = _select_ex99_exhibit(index_data, primary_doc)
+                            ex99_doc = _select_ex99_exhibit(
+                                index_data, primary_doc
+                            ) or await self._exhibit_from_index_page(
+                                client, index_data, cik=cik, accn=accn
+                            )
 
                     if not _is_safe_doc_name(selected_doc):
                         continue

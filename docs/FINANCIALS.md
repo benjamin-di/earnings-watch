@@ -48,6 +48,17 @@ the newest quarter or half year with its headline lines against the same period 
 - `newer_report` appears when the issuer has published a later period whose figures are not in
   the library yet. An estimated date that has passed is not taken as publication.
 
+## Guidance
+
+For US issuers `latest_results` also compares revenue with what the company itself had guided.
+`guidance` is the range from the release of the quarter before, with `verdict` above, within or
+below. `outlook` is the range for the next quarter. Both keep the sentence they were read from.
+
+- Only total revenue for the next quarter counts: no segments, no "core" sales, no full years.
+- `basis` is `amount` for a stated range and `growth` when the range is worked out from a stated
+  growth rate in reported dollars and the filed revenue of the year before.
+- When a release makes two statements that disagree, nothing is shown.
+
 ## Operating measures
 
 Remaining performance obligations, deferred revenue, purchase commitments and inventory by stage
@@ -55,3 +66,15 @@ come from the issuer's own SEC tags, under `kpi:` keys. Read them as the issuer 
 remaining performance obligations often leave out contracts of a year or less, so they are not an
 order book. Only values dated at the period end count, and a change is only shown when both
 years use the same tag.
+
+## Interim reports of foreign issuers
+
+Foreign issuers tag only their annual reports. About ten headline lines of their quarters are read
+from the tables of the 6-K report, under rules that prefer a gap to a wrong figure:
+
+- A value belongs to the column it is printed in, and that column needs one full date and one
+  period length. The table must name one currency and one unit.
+- The income statement and the balance sheet must add up, and the balance sheet must repeat the
+  year end the issuer has tagged.
+- These figures are shown as printed. They are not combined with other documents, so no fourth
+  quarter and no trailing twelve months are calculated from them.

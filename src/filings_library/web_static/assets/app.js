@@ -2590,11 +2590,24 @@ export function renderLatestResultsHtml(results) {
         .map((l) => `${esc(l.label)} ${esc(signed(l.change, drivers.unit))}`)
         .join(" · ")}${drivers.more ? ` · ${drivers.more} more` : ""}</p>`
     : "";
+  const span = (g) =>
+    g.low === g.high ? formatCompactMoney(g.low, "USD") : `${formatCompactMoney(g.low, "USD")} to ${formatCompactMoney(g.high, "USD")}`;
+  const source = (g) =>
+    g.document_id ? ` <button type="button" class="btn btn-xs" data-jump-doc="${esc(g.document_id)}" title="${esc(g.quote || "")}">Source</button>` : "";
+  const guided = results.guidance;
+  const guidedShade = guided ? { above: "pos", below: "neg" }[guided.verdict] || "" : "";
+  const guidanceHtml = guided
+    ? `<p class="doc-sub">Revenue was <strong class="result-change ${guidedShade}">${esc(guided.verdict)}</strong> the company's own guidance of ${esc(span(guided))}.${source(guided)}</p>`
+    : "";
+  const outlook = results.outlook;
+  const outlookHtml = outlook
+    ? `<p class="doc-sub">For ${esc(outlook.period)} the company expects revenue of ${esc(span(outlook))}.${source(outlook)}</p>`
+    : "";
   return `
     <section class="latest-results" aria-label="Latest results">
       <div class="seg-head"><h3>Latest results · ${esc(results.period)}${prior ? ` against ${esc(prior)}` : ""}</h3><span class="doc-sub">Period ended ${esc(results.period_end || "")}</span></div>
       <dl class="result-tiles">${tiles}</dl>
-      ${driverHtml}
+      ${driverHtml}${guidanceHtml}${outlookHtml}
     </section>`;
 }
 

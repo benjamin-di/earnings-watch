@@ -228,6 +228,10 @@ def summarize_results(statements: Mapping[str, Any]) -> dict[str, Any] | None:
         before_unit = str(before.get("unit") or rows[key].get("unit") or "")
         # Issuers tag operating measures freely, so another tag may be another measure.
         same = not key.startswith("kpi:") or before.get("concept") == cell.get("concept")
+        # Printed interim figures are only compared within one report, parts of margins included.
+        behind = [*cells, *cells_before]
+        if any(c.get("source_method") == "html_interim" for c in behind):
+            same = same and len({c["document_id"] for c in behind if c.get("document_id")}) == 1
         if before_value is not None and before_unit == unit and same:
             line["prior"] = before_value
             line |= {
@@ -246,6 +250,11 @@ def summarize_results(statements: Mapping[str, Any]) -> dict[str, Any] | None:
         "period_end": (meta.get(period) or {}).get("period_end"),
         "compared_with": prior if any("prior" in line for line in lines) else None,
         "lines": lines,
+    }
+    summary["revenue_history"] = {
+        p: {"value": _number(cell), "end": (meta.get(p) or {}).get("period_end")}
+        for p in reported
+        if _number(cell := _cell("revenue", p)) is not None
     }
     revenue = next((ln for ln in lines if ln["key"] == "revenue" and "prior" in ln), None)
     if prior is not None and revenue is not None:

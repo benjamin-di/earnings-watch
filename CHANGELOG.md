@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.51.0] - 2026-12-22
+
+### Added
+- **Own guidance**: for US issuers the latest results say whether revenue was above, within or below what the company had guided a quarter earlier, and show its range for the next quarter, each with the sentence it was read from.
+- Quarterly headline figures of foreign issuers that publish interim reports as 6-K tables, although they tag only their annual reports. A report must agree with the tagged year end, and its figures are never combined with other documents.
+- Results releases with free file names are found through the exhibit types on the SEC index page.
+
+### Upgrade
+- Action required: none. The filings worker downloads the missing releases and reads stored 6-K reports over the first passes.
+- Rollback: compatible with 0.50.0, which shows the added figures but may combine them with annual values.
+
 ## [0.50.0] - 2026-12-22
 
 ### Changed

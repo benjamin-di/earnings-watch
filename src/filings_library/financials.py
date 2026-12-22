@@ -348,6 +348,38 @@ def _observation_rank(obs: Mapping[str, Any]) -> tuple[int, int, int, int, str, 
     return (-tier, -ver_rank, dec_score, fam_rank, filed, period_end, has_doc)
 
 
+# Figures from interim tables are shown as printed and never combined with other documents: the
+# annual report may use another basis, for example before a business was reclassified.
+_STANDALONE_METHOD = "html_interim"
+
+
+def _one_interim_report_per_period(
+    observations: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Take a period's interim lines from the newest report only; an older one may be restated."""
+    newest: dict[tuple[str, int, str, str], tuple[str, str]] = {}
+
+    def slot(obs: Mapping[str, Any]) -> tuple[str, int, str, str]:
+        return (
+            str(obs.get("statement")),
+            int(obs.get("fiscal_year") or 0),
+            str(obs.get("fiscal_period")),
+            str(obs.get("duration")),
+        )
+
+    def report(obs: Mapping[str, Any]) -> tuple[str, str]:
+        return str(obs.get("filed_date") or ""), str(obs.get("document_id") or "")
+
+    for obs in observations:
+        if obs.get("source_method") == _STANDALONE_METHOD:
+            newest[slot(obs)] = max(newest.get(slot(obs), ("", "")), report(obs))
+    return [
+        obs
+        for obs in observations
+        if obs.get("source_method") != _STANDALONE_METHOD or newest[slot(obs)] == report(obs)
+    ]
+
+
 def select_winning_observations(
     observations: Sequence[Mapping[str, Any]],
 ) -> dict[tuple[str, str, int, str, str, str], dict[str, Any]]:
@@ -361,7 +393,7 @@ def select_winning_observations(
     from datetime import timedelta as _timedelta
 
     today_cutoff = (_date.today() + _timedelta(days=15)).isoformat()
-    for obs in observations:
+    for obs in _one_interim_report_per_period(observations):
         val = obs.get("value")
         if not isinstance(val, (int, float)) or not math.isfinite(val):
             continue
@@ -418,7 +450,7 @@ def derive_missing_observations(
     # Index by (statement, metric_key, fiscal_year, fiscal_period, duration) for reported/adjusted
     by_slot: dict[tuple[str, str, int, str, str], dict[str, Any]] = {}
     for (stmt, mkey, fy, fp, dur, basis), obs in winners.items():
-        if basis == "reported":
+        if basis == "reported" and obs.get("source_method") != _STANDALONE_METHOD:
             by_slot[(stmt, mkey, fy, fp, dur)] = obs
 
     def _make_derived(
@@ -1159,14 +1191,32 @@ def build_financial_statements(
     derived_rows = _build_derived_rows(
         reported_rows_for_ratios, selected_periods, periodicity=derived_periodicity
     )
-    analytics = build_ratios_and_valuation_inputs(
-        winners,
-        collapsed,
-        selected_periods=selected_periods,
-        period_meta=period_meta,
-        template=resolved_template,
-        periodicity=periodicity,
-        bank_bs_bridge=bank_bs_bridge,
+    # A handful of printed lines is no full balance sheet: what they leave out, such as leases or
+    # minority interests, would count as zero in debt and valuation.
+    # So the ratios are those of an issuer without them, from the choice of sources onwards.
+    complete = [o for o in observations if o.get("source_method") != _STANDALONE_METHOD]
+    analytics = (
+        build_ratios_and_valuation_inputs(
+            winners,
+            collapsed,
+            selected_periods=selected_periods,
+            period_meta=period_meta,
+            template=resolved_template,
+            periodicity=periodicity,
+            bank_bs_bridge=bank_bs_bridge,
+        )
+        if len(complete) == len(observations)
+        else build_financial_statements(
+            complete,
+            periodicity=periodicity,
+            template=resolved_template,
+            include_kpis=include_kpis,
+            include_bank_cf=include_bank_cf,
+            max_annual_periods=max_annual_periods,
+            max_interim_periods=max_interim_periods,
+            max_periods=max_periods,
+            bank_bs_bridge=bank_bs_bridge,
+        )
     )
     return {
         "template": resolved_template,
@@ -1209,7 +1259,9 @@ def compute_ltm_snapshot(
 
     Returns `(metrics_by_key, ltm_meta)` or `({}, None)` when no post-FY interim exists.
     """
-    by_slot = _select_best_by_slot(winners)
+    by_slot = _select_best_by_slot(
+        {k: o for k, o in winners.items() if o.get("source_method") != _STANDALONE_METHOD}
+    )
 
     # Latest FY year with 12M anchor metric (corporate or bank)
     anchor_keys = ("revenue", "operating_income", "net_interest_income", "net_income")

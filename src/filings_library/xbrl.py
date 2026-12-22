@@ -361,9 +361,12 @@ def same_period_end(first: object, second: object) -> bool:
 
 
 def _combinable(a: Mapping[str, Any] | None, b: Mapping[str, Any] | None) -> bool:
-    return bool(
-        a and b and a.get("unit") == b.get("unit") and same_period_end(a.get("end"), b.get("end"))
-    )
+    if not a or not b or a.get("unit") != b.get("unit"):
+        return False
+    standalone = "html_interim" in (a.get("source_method"), b.get("source_method"))
+    if standalone and a.get("document_id") != b.get("document_id"):
+        return False  # Printed interim figures only combine within their own report.
+    return same_period_end(a.get("end"), b.get("end"))
 
 
 def _doubt(*cells: Mapping[str, Any]) -> dict[str, str]:
