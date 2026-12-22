@@ -2372,6 +2372,19 @@ class FilingsStore:
                 (source_key, *kept, source_key, *periods),
             )
 
+    def tagged_total_assets(self, source_key: str) -> dict[str, float]:
+        """Total assets by period end, as the issuer tagged them in its regulatory reports."""
+        rows = self._conn.execute(
+            """
+            SELECT period_end, value FROM financial_observations
+            WHERE source_key = ? AND metric_key = 'total_assets' AND value > 0
+              AND source_method IN ('esef_json', 'sec_xbrl')
+            ORDER BY filed_date, id
+            """,
+            (source_key,),
+        ).fetchall()
+        return {str(r["period_end"]): float(r["value"]) for r in rows}
+
     def files_us_reports(self, source_key: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM documents WHERE source_key = ? AND form_type IN ('10-K', '10-Q') LIMIT 1",

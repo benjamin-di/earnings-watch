@@ -103,5 +103,8 @@ Tangible book value is ordinary shareholders' equity less intangible assets.
 - Bank Comps shows the balance sheet date of each bank. After 16 months without a newer one the
   valuation columns stay empty.
 
+Tables read from the text of a tagged annual report must show the total assets the bank tagged; a
+factor of a thousand or a million is corrected, anything else is left out.
+
 A PDF table is used only if its column dates are possible and distinct. A report without a
 publication date is read by the period it is about.

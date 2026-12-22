@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.53.5] - 2026-12-23
+
+### Fixed
+- Tables read from a tagged annual report are held against the total assets the issuer tagged. They are scaled when the report names its unit elsewhere, and left out when they do not agree. Figures in millions could be taken for single euros.
+- Equity that does not fit the size of the tagged balance sheet is not used for a valuation.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.4.
+
 ## [0.53.4] - 2026-12-23
 
 ### Fixed

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from filings_library.financials import sanitize_filed_date
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-HTML_TREE_EXTRACTOR_VERSION = "html-table-3"
+HTML_TREE_EXTRACTOR_VERSION = "html-table-4"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _SPACER_TOKENS = frozenset({"", "$", "w", "₩", "€", "£", "¥", "us$", "hk$", "a$", "krw", "usd"})
@@ -698,6 +698,60 @@ def extract_html_statement_tree(
     }
 
 
+_POWERS_OF_THOUSAND = (1.0, 1e3, 1e6, 1e9)
+
+
+def _in_tagged_units(
+    tree: dict[str, Any], tagged: Mapping[str, float], *, must_agree: bool
+) -> dict[str, Any] | None:
+    """`tree` in the units of the figures the issuer tagged, or `None` if it contradicts them.
+
+    A report can name "€ million" far from its tables. Its balance sheet total then shows by what
+    the printed figures have to be multiplied. `must_agree` is for a tagged report, whose own tags
+    say what is right: tables that cannot be held against them are not used.
+    """
+    sheet = (tree.get("statements") or {}).get("bs") or {}
+    totals = {
+        str(value.get("end") or ""): float(value.get("val") or 0.0)
+        for row in sheet.get("rows") or ()
+        if str(row.get("concept") or "") == "pdf:bs:total_assets"
+        for value in row.get("values") or ()
+    }
+    ratios = [tagged[end] / total for end, total in totals.items() if total and tagged.get(end)]
+    if not ratios:
+        return None if must_agree else tree
+    factor = next(
+        (p for p in _POWERS_OF_THOUSAND if all(abs(r / p - 1.0) <= 0.01 for r in ratios)), None
+    )
+    if factor is None:
+        return None if must_agree else tree
+    if factor == 1.0:
+        return tree
+    statements = {
+        kind: {
+            **block,
+            "rows": [
+                row
+                if "per share" in str(row.get("label") or "").lower()
+                else {
+                    **row,
+                    "values": [
+                        {**value, "val": round(float(value["val"]) * factor, 2)}
+                        for value in row.get("values") or ()
+                    ],
+                }
+                for row in block.get("rows") or ()
+            ],
+        }
+        for kind, block in tree["statements"].items()
+    }
+    return {
+        **tree,
+        "statements": statements,
+        "source_scale": float(tree.get("source_scale") or 1.0) * factor,
+    }
+
+
 def sync_html_statement_trees_for_company(
     company: CompanyTarget,
     store: FilingsStore,
@@ -727,6 +781,7 @@ def sync_html_statement_trees_for_company(
     for doc in rows:
         doc_id = str(doc["document_id"])
         existing = store.get_filing_statement_tree(doc_id)
+        ex_method: str | None = None
         if existing is not None:
             ex_sha = str(existing.get("tree_sha256") or "")
             if ex_sha and cas.has(ex_sha):
@@ -757,8 +812,19 @@ def sync_html_statement_trees_for_company(
             period_end=str(doc["period_end"] or ""),
             fy_end_month=company.fy_end_month,
         )
+        if tree is not None:
+            tree = _in_tagged_units(
+                tree,
+                store.tagged_total_assets(company.source_key),
+                must_agree=str(doc["form_type"] or "") == "ESEF-AR",
+            )
         if tree is None:
             store.append_document_warning(doc_id, "html_statements:quarantined_no_verified_tables")
+            if ex_method == "sec_html_table":
+                with store.transaction():
+                    store.conn.execute(
+                        "DELETE FROM filing_statement_trees WHERE document_id = ?", (doc_id,)
+                    )
             continue
 
         tree_bytes = json.dumps(tree, ensure_ascii=False, sort_keys=True).encode("utf-8")

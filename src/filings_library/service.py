@@ -703,6 +703,16 @@ class FilingsService:
                     quarterly_bridge = extract_bank_equity_bridge_from_bs_tree(bs_quarterly)
                     for pkey, bval in quarterly_bridge.items():
                         bank_bs_bridge.setdefault(pkey, bval)
+                    # Whatever went wrong before: equity in other units than the tagged balance
+                    # sheet total never reaches a valuation.
+                    assets = self._store.tagged_total_assets(resolved)
+                    largest = max(assets.values(), default=None)
+                    bank_bs_bridge = {
+                        pkey: bval
+                        for pkey, bval in bank_bs_bridge.items()
+                        if (total := assets.get(str(bval.get("period_end") or ""), largest)) is None
+                        or 0.001 * total < float(bval["book_value"]) < total
+                    }
                     # Filter out mislabelled bank EBIT rows (e.g. ProfitLossFromOperatingActivities
                     # or databook 'operating result') from operating_income so true Revenue / NBI wins.
                     _bogus_bank_opinc_tokens = (
