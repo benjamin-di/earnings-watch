@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.52.1] - 2026-12-22
+
+### Changed
+- The filings sync reports the seconds spent per company and source.
+
+### Fixed
+- The company's forecast for the next quarter is also read from releases that arrive through the calendar, which the newest ones usually do.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.52.0.
+
 ## [0.52.0] - 2026-12-22
 
 ### Added

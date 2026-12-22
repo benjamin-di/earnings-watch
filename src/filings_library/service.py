@@ -771,13 +771,16 @@ class FilingsService:
         }
 
     def _releases_after(self, source_key: str, period_end: str) -> list[dict[str, str]]:
-        """SEC results releases of the weeks after a quarter's end, first one first."""
+        """The issuer's results releases of the weeks after a quarter's end, first one first.
+
+        The newest one usually comes through the calendar, hours before the SEC index is read.
+        """
         rows = self._store.conn.execute(
             """
             SELECT document_id FROM documents
-            WHERE source_key = ? AND adapter = 'sec_edgar' AND form_family = 'results_release'
-              AND form_type LIKE '8-K%' AND filing_date > ? AND filing_date <= date(?, '+75 days')
-            ORDER BY filing_date, document_id LIMIT 4
+            WHERE source_key = ? AND form_family = 'results_release'
+              AND filing_date > ? AND filing_date <= date(?, '+75 days')
+            ORDER BY filing_date, source_url LIKE 'https://www.sec.gov/%' DESC, document_id LIMIT 6
             """,
             (source_key, period_end, period_end),
         ).fetchall()

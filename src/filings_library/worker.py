@@ -8,6 +8,7 @@ import os
 import re
 import ssl
 import tempfile
+import time
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
@@ -330,6 +331,8 @@ class SyncResult:
     transcriptions_queued: int = 0
     transcriptions_completed: int = 0
     facts_updated: int = 0
+    # Seconds per company: finding documents, and everything else.
+    seconds: dict[str, dict[str, float]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
 
@@ -727,6 +730,8 @@ async def sync_once(
         store.upsert_company(company)
         result.companies_synced += 1
 
+        started = time.monotonic()
+        spent = result.seconds.setdefault(company.source_key, {})
         candidates: list[FilingCandidate] = []
         # Priority order: Earnings Watch hub (verified_documents + ir_assets),
         # then official regulatory registries (SEC, HKEX, ESEF, ASX).
@@ -738,11 +743,13 @@ async def sync_once(
         adapter_list.append(("asx", asx))
 
         for adapter_name, adapter in adapter_list:
+            asked = time.monotonic()
             try:
                 discovered = await adapter.discover(company, today=today)  # type: ignore[attr-defined]
                 candidates.extend(discovered)
             except Exception as exc:
                 result.errors.append(f"{company.source_key}/{adapter_name}: {exc}")
+            spent[adapter_name] = round(time.monotonic() - asked, 1)
 
         # Deduplicate against existing DB entries and canonical URLs within this batch first.
         ref_date = today or date.today()
@@ -1476,6 +1483,7 @@ async def sync_once(
             sync_projected_observations_for_company(company, store, cas)
         except Exception as exc:
             result.errors.append(f"{company.source_key}/tree_projection: {exc}")
+        spent["total"] = round(time.monotonic() - started, 1)
 
     if cfg.enable_webcast_asr:
         _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)

@@ -301,3 +301,66 @@ def test_the_card_states_the_verdict_and_the_outlook() -> None:
         assert.ok(!html.includes("<b>"));
         """
     )
+
+
+@pytest.mark.parametrize("adapter", ["sec_edgar", "earnings_watch"])
+def test_the_newest_release_counts_whatever_way_it_arrived(tmp_path, adapter: str) -> None:
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.models import CompanyTarget
+    from filings_library.service import FilingsService, StaticScopeResolver
+    from filings_library.store import FilingsStore
+
+    store = FilingsStore(tmp_path / "f.sqlite3")
+    store.upsert_company(CompanyTarget(source_key="synth", ticker="SYN", name="Synth"))
+    quarters = {"2025-12-31": ("Q4", 2025), "2026-03-31": ("Q1", 2026), "2026-06-30": ("Q2", 2026)}
+    for end, (quarter, year) in quarters.items():
+        observation = {
+            "source_key": "synth",
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "label": "Revenue",
+            "fiscal_year": year,
+            "fiscal_period": quarter,
+            "period_end": end,
+            "duration": "3M",
+            "basis": "reported",
+            "value": 11.0e9,
+            "currency": "USD",
+            "scale": 1,
+            "decimals": 0,
+            "document_id": "d",
+            "locator": "",
+            "tier": 1,
+            "source_method": "sec_xbrl",
+            "concept": "us-gaap:Revenues",
+            "verification_status": "verified",
+            "filed_date": end,
+        }
+        store.upsert_financial_observations([observation])
+    releases = {
+        "2026-04-28": "We expect second quarter 2026 revenue of $10 billion to $10.5 billion.",
+        "2026-07-28": "We expect third quarter 2026 revenue of $12 billion to $13 billion.",
+    }
+    for filed, text in releases.items():
+        store.conn.execute(
+            "INSERT INTO documents (document_id, source_key, adapter, external_id, form_type, "
+            "form_family, title, filing_date, source_url, source_sha256, source_mime, "
+            "source_bytes, created_at) VALUES (?, 'synth', ?, ?, 'release', 'results_release', "
+            "'Results', ?, 'https://example.com', 'x', 'text/html', 1, '')",
+            (filed, adapter, filed, filed),
+        )
+        store.conn.execute(
+            "INSERT INTO sections (document_id, ordinal, locator, title, markdown) "
+            "VALUES (?, 0, 'section:document', '', ?)",
+            (filed, text),
+        )
+    store.conn.commit()
+    service = FilingsService(store, ContentAddressedStore(tmp_path), StaticScopeResolver({}))
+    results = service.latest_results_sync({"synth"}, "synth")
+    assert results is not None
+    assert (results["guidance"]["verdict"], results["guidance"]["high"]) == (
+        "above",
+        10_500_000_000,
+    )
+    assert results["outlook"]["low"] == 12_000_000_000
+    store.close()

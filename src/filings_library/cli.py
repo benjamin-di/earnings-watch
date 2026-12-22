@@ -491,6 +491,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             "documents_skipped_existing": result.documents_skipped_existing,
             "documents_skipped_quota": result.documents_skipped_quota,
             "facts_updated": result.facts_updated,
+            "seconds": result.seconds,
             "errors": result.errors,
         }
         _print_output(payload, as_json=args.as_json)
