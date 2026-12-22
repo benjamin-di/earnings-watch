@@ -2,6 +2,10 @@
 
 ## [0.49.0] - 2026-12-22
 
+### Changed
+- MCP `filings_statements` no longer repeats every row under `statements`; use `rows`. The concise company brief moves `unit` from each cell to its row and leaves out per-cell provenance.
+- Tentative issuer dates are labelled "Issuer date, not final".
+
 ### Added
 - **Segments tab**: revenue and operating income by segment, product and region from SEC XBRL, nested and ordered as the issuer's own tables, with share, growth, margin and a tie-out to the reported total. Also included in `filings_statements` and `earnings_company_brief`.
 - `withheld` in financial statements lists figures that were left out on purpose, with a reason. See `docs/FINANCIALS.md`.
@@ -18,10 +22,6 @@
 - `earnings_get_events` accepts the dividend ids returned by `earnings_upcoming` and returns the events it found when others are unknown.
 - 6-K filings carry the title, type and period stated in their text; data supplements count as published results and periods before a listing are not overdue.
 - Assets and equity of issuers that file under US GAAP and IFRS are no longer mixed in one column.
-
-### Changed
-- MCP `filings_statements` no longer repeats every row under `statements`; use `rows`. The concise company brief moves `unit` from each cell to its row and leaves out per-cell provenance.
-- Tentative issuer dates are labelled "Issuer date, not final".
 
 ### Upgrade
 - Action required: none. The filings worker rebuilds stored spreadsheet figures, dividends and 6-K titles once from retained originals; allow a few minutes on the first pass. SEC segment data fills in over the next passes.
