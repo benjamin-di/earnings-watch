@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol, TypeVar
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
 from filings_library.adapters.sec_edgar import query_facts, search_concepts
 from filings_library.capital_returns import derive_active_buybacks
+from filings_library.bank_snapshot import bank_line, bank_lines
 from filings_library.cas import ContentAddressedStore
 from filings_library.financials import (
     PeriodicityKind,
@@ -114,6 +115,9 @@ class TargetsScopeResolver:
     async def allowed_source_keys(self, person: str) -> set[str]:
         return await self._client.allowed_source_keys_for(person)
 
+    async def peer_source_keys(self, person: str) -> set[str]:
+        return await self._client.peer_source_keys_for(person)
+
 
 class StaticScopeResolver:
     """In-memory scope resolver for tests or explicit static grants."""
@@ -135,6 +139,14 @@ class AllCompaniesScopeResolver:
         del person
         rows = self._store.conn.execute("SELECT source_key FROM companies").fetchall()
         return {str(r["source_key"]) for r in rows}
+
+
+class ReadableKeys(set[str]):
+    """Followed companies plus peers. A ticker means the followed company when both have it."""
+
+    def __init__(self, followed: Collection[str], peers: Collection[str]) -> None:
+        super().__init__({*followed, *peers})
+        self.followed = set(followed)
 
 
 class FilingsService:
@@ -174,6 +186,16 @@ class FilingsService:
         keys = await self._scope_resolver.allowed_source_keys(person)
         return set(keys)
 
+    async def _peer_keys(self, person: str) -> set[str]:
+        """Companies kept for comparison; a resolver without peer groups has none."""
+        peers = getattr(self._scope_resolver, "peer_source_keys", None)
+        return set(await peers(person)) if peers is not None else set()
+
+    async def _readable_keys(self, person: str) -> ReadableKeys:
+        """What `person` may open by name. Feeds and lists use `_allowed_keys`: follows only."""
+        followed = await self._allowed_keys(person)
+        return ReadableKeys(followed, await self._peer_keys(person))
+
     def _resolve_identifier_sync(self, allowed: set[str], identifier: str) -> str | None:
         """Resolve a `source_key` or case-insensitive `ticker` strictly within `allowed`."""
         cleaned = (identifier or "").strip()
@@ -182,11 +204,13 @@ class FilingsService:
         if cleaned in allowed:
             return cleaned
         low = cleaned.lower()
-        for company in self._store.list_companies(allowed):
-            if company.source_key.lower() == low:
-                return company.source_key
-            if company.ticker and company.ticker.lower() == low:
-                return company.source_key
+        followed = allowed.followed if isinstance(allowed, ReadableKeys) else allowed
+        for keys in (followed, allowed - followed):
+            for company in self._store.list_companies(keys) if keys else []:
+                if company.source_key.lower() == low:
+                    return company.source_key
+                if company.ticker and company.ticker.lower() == low:
+                    return company.source_key
         return None
 
     async def health_check(self) -> bool:
@@ -201,13 +225,18 @@ class FilingsService:
 
         return await self._run_db(_check)
 
-    async def list_companies(self, person: str) -> list[dict[str, Any]]:
-        """Return only companies in `person`'s allowed `source_keys`."""
+    async def list_companies(
+        self, person: str, *, include_peers: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return the companies `person` follows, and on request the peers, marked as such."""
         allowed = await self._allowed_keys(person)
+        peers = (await self._peer_keys(person)) - allowed if include_peers else set()
 
         def _query() -> list[dict[str, Any]]:
-            companies = self._store.list_companies(allowed)
-            return [c.model_dump() for c in companies]
+            rows = [c.model_dump() for c in self._store.list_companies(allowed | peers)]
+            for row in rows:
+                row["followed"] = row["source_key"] in allowed
+            return rows
 
         return await self._run_db(_query)
 
@@ -223,7 +252,9 @@ class FilingsService:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         """List documents strictly within `person`'s allowed `source_keys`."""
-        allowed = await self._allowed_keys(person)
+        allowed = await (
+            self._allowed_keys(person) if source_key is None else self._readable_keys(person)
+        )
         bounded_limit = clamp_limit(limit)
 
         def _query() -> list[dict[str, Any]]:
@@ -257,9 +288,14 @@ class FilingsService:
         language: str | None = None,
         since: str | None = None,
         limit: int = 20,
+        include_peers: bool = False,
     ) -> list[dict[str, Any]]:
-        """Search filings strictly within `person`'s allowed `source_keys`."""
-        allowed = await self._allowed_keys(person)
+        """Search followed companies; peers only when named or asked for."""
+        allowed = await (
+            self._readable_keys(person)
+            if include_peers or source_key is not None
+            else self._allowed_keys(person)
+        )
         bounded_limit = clamp_limit(limit)
 
         def _query() -> list[dict[str, Any]]:
@@ -294,7 +330,7 @@ class FilingsService:
         char_offset: int = 0,
     ) -> dict[str, Any]:
         """Read bounded sections of a document within `person`'s allowed scope."""
-        allowed = await self._allowed_keys(person)
+        allowed = await self._readable_keys(person)
         bounded_max_chars = clamp_max_chars(max_chars)
 
         def _query() -> dict[str, Any]:
@@ -318,7 +354,7 @@ class FilingsService:
         query: str | None = None,
     ) -> dict[str, Any]:
         """Return a document's unified section/chunk TOC and peer links within `person`'s scope."""
-        allowed = await self._allowed_keys(person)
+        allowed = await self._readable_keys(person)
         clean_query = (query or "").strip()
 
         def _query() -> dict[str, Any]:
@@ -387,7 +423,7 @@ class FilingsService:
         format: Literal["hunks", "markdown"] = "hunks",
     ) -> dict[str, Any]:
         """Compute a word-level redline diff (or section-level overview when locator is omitted)."""
-        allowed = await self._allowed_keys(person)
+        allowed = await self._readable_keys(person)
         clean_loc = (locator or "").strip()
 
         def _query() -> dict[str, Any]:
@@ -823,7 +859,7 @@ class FilingsService:
         include_latest_results: bool = False,
     ) -> dict[str, Any]:
         """Return standardized multi-tier financial statements, KPIs, and tie-out checks for one issuer."""
-        allowed = await self._allowed_keys(person)
+        allowed = await self._readable_keys(person)
 
         def _query() -> dict[str, Any]:
             payload = self.statements_sync(
@@ -837,6 +873,28 @@ class FilingsService:
             if include_latest_results:
                 payload["latest_results"] = self.latest_results_sync(allowed, source_key)
             return payload
+
+        return await self._run_db(_query)
+
+    def bank_line_sync(self, source_key: str) -> dict[str, Any] | None:
+        """One company's inputs for the bank comparison; `None` when it is no bank or has no figures."""
+        try:
+            return bank_line(
+                self.statements_sync(
+                    {source_key}, source_key, periodicity="combined", max_periods=8
+                )
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("bank comparison unavailable for %s", source_key)
+            return None
+
+    async def bank_comparison(self, person: str) -> list[dict[str, Any]]:
+        """Comparison inputs of every bank `person` follows and of every peer, marked which is which."""
+        readable = await self._readable_keys(person)
+
+        def _query() -> list[dict[str, Any]]:
+            lines = bank_lines(self._store, readable, self.bank_line_sync)
+            return [{**line, "followed": line["source_key"] in readable.followed} for line in lines]
 
         return await self._run_db(_query)
 
@@ -887,7 +945,7 @@ class FilingsService:
         from filings_library.segment_sync import read_segments
         from filings_library.statement_stitcher import stitch_as_reported_statement
 
-        allowed = await self._allowed_keys(person)
+        allowed = await self._readable_keys(person)
         bounded_periods = max(1, min(int(max_periods), 24))
 
         def _query() -> dict[str, Any]:
@@ -985,7 +1043,9 @@ class FilingsService:
         limit_per_company: int = 8,
     ) -> list[dict[str, Any]]:
         """Query cached SEC XBRL `companyfacts` (or discover concepts) across `person`'s allowed companies."""
-        allowed = await self._allowed_keys(person)
+        allowed = await (
+            self._allowed_keys(person) if source_keys is None else self._readable_keys(person)
+        )
         clean_search = (concept_search or "").strip()
         if not concepts and not clean_search:
             return []
@@ -1044,12 +1104,16 @@ class FilingsService:
         *,
         detail: Literal["summary", "full"] = "full",
         source_key: str | None = None,
+        peers: bool = False,
     ) -> dict[str, Any]:
-        """Return per-issuer coverage report strictly for `person`'s allowed companies.
+        """Return a coverage report for the companies `person` follows, one company, or the peers.
 
-        Never exposes corpus-wide totals or unfollowed issuer state.
+        Never exposes corpus-wide totals or which companies other people follow.
         """
-        allowed = await self._allowed_keys(person)
+        readable = await self._readable_keys(person)
+        allowed: set[str] = readable
+        if source_key is None:
+            allowed = readable - readable.followed if peers else readable.followed
 
         def _query() -> dict[str, Any]:
             if source_key is not None:
@@ -1297,7 +1361,7 @@ class FilingsService:
         source_key: str,
     ) -> dict[str, Any]:
         """Return dividend declarations, buyback events, and active buybacks for one authorized issuer."""
-        allowed = await self._allowed_keys(subject)
+        allowed = await self._readable_keys(subject)
 
         def _query() -> dict[str, Any]:
             resolved = self._resolve_identifier_sync(allowed, source_key)

@@ -1,0 +1,99 @@
+"""One stored line per company for the bank comparison, so opening it reads instead of recomputing.
+
+The worker writes the line at the end of each company's pass. It holds the exact inputs the
+company's own page would show. A line written by other code, or before the company's figures last
+changed, is ignored and computed afresh.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Collection
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+from filings_library.store import FilingsStore
+
+_META = "bank_snapshot:"
+
+
+@cache
+def _code_version() -> str:
+    digest = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(path.name.encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _data_version(store: FilingsStore, source_key: str) -> str:
+    """A digest of the company's figures and statements, the time of writing having whole seconds."""
+    digest = hashlib.sha256()
+    for query in (
+        "SELECT id, metric_key, fiscal_year, fiscal_period, duration, value, currency, tier,"
+        " verification_status, updated_at FROM financial_observations WHERE source_key = ?"
+        " ORDER BY id",
+        "SELECT document_id, tree_sha256 FROM filing_statement_trees WHERE source_key = ?"
+        " ORDER BY document_id",
+    ):
+        for row in store.conn.execute(query, (source_key,)):
+            digest.update(repr(tuple(row)).encode())
+    return digest.hexdigest()[:16]
+
+
+def bank_line(statements: dict[str, Any]) -> dict[str, Any] | None:
+    """The comparison inputs of one `statements()` answer; `None` for a company that is no bank."""
+    inputs = statements.get("valuation_inputs")
+    if statements.get("template") != "bank" or not isinstance(inputs, dict):
+        return None
+    if inputs.get("template") != "bank":
+        return None
+    warnings = [
+        str(check.get("message") or check.get("check_id") or "")
+        for check in statements.get("checks") or []
+        if isinstance(check, dict) and check.get("status") == "warn"
+    ]
+    return {
+        "source_key": str(statements.get("source_key") or ""),
+        "ticker": str(statements.get("ticker") or ""),
+        "name": str(statements.get("name") or ""),
+        "inputs": inputs,
+        "warnings": warnings,
+    }
+
+
+def write_bank_snapshot(store: FilingsStore, source_key: str, line: dict[str, Any] | None) -> None:
+    row = {"code": _code_version(), "data": _data_version(store, source_key), "bank": line}
+    store.set_meta(_META + source_key, json.dumps(row))
+
+
+def stale_bank_snapshots(store: FilingsStore, source_keys: Collection[str]) -> list[str]:
+    """Companies without a line that matches this code and their present figures."""
+    return [key for key in source_keys if _read(store, key) is None]
+
+
+def bank_lines(
+    store: FilingsStore,
+    source_keys: Collection[str],
+    compute: Callable[[str], dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    """The banks among `source_keys`, stored lines first and computed only where there is none."""
+    lines: list[dict[str, Any]] = []
+    for key in sorted(source_keys):
+        stored = _read(store, key)
+        line = stored["bank"] if stored is not None else compute(key)
+        if line is not None:
+            lines.append(line)
+    return lines
+
+
+def _read(store: FilingsStore, source_key: str) -> dict[str, Any] | None:
+    try:
+        row = json.loads(store.get_meta(_META + source_key) or "null")
+    except ValueError:
+        return None
+    if not isinstance(row, dict) or row.get("code") != _code_version() or "bank" not in row:
+        return None
+    return row if row.get("data") == _data_version(store, source_key) else None

@@ -9,7 +9,7 @@ import re
 import ssl
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -23,9 +23,11 @@ from filings_library.adapters.earnings_watch import EarningsWatchAdapter, is_dir
 from filings_library.adapters.esef_xbrl import EsefXbrlAdapter
 from filings_library.adapters.hkexnews import HkexnewsAdapter
 from filings_library.adapters.sec_edgar import SecEdgarAdapter
+from filings_library.bank_snapshot import stale_bank_snapshots, write_bank_snapshot
 from filings_library.cas import ContentAddressedStore, SymlinkRejectedError
 from filings_library.extractor.app import MAX_EXTRACT_BYTES, ExtractorClient
 from filings_library.models import (
+    CompanyTarget,
     ArtifactKind,
     DocumentRecord,
     ExtractedDocument,
@@ -320,6 +322,11 @@ class SyncConfig:
     enable_webcast_asr: bool = False
     webcast_guestbook_email: str | None = None
     company_facts_ttl_seconds: float = 86400.0
+    # Companies nobody follows change slowly and must never hold up the followed ones.
+    peer_refresh_seconds: float = 43200.0
+    peer_budget_seconds: float = 900.0
+    peer_retry_seconds: float = 3600.0
+    peer_backfill_years: int = 3
 
 
 @dataclass
@@ -463,6 +470,7 @@ async def _drain_audio_transcriptions(
     download_transport: httpx.AsyncBaseTransport | None,
     url_resolver: HostResolver | None,
     transcriber: Callable[[bytes, str], Awaitable[tuple[bytes, ExtractedDocument]]] | None,
+    followed: Collection[str],
 ) -> None:
     def _is_transcribable(url: str) -> bool:
         return is_direct_audio_url(url) or (
@@ -493,6 +501,10 @@ async def _drain_audio_transcriptions(
         leased += 1
         payload = job["payload"]
         source_key = str(payload["source_key"])
+        if source_key not in followed:
+            # Removed rather than closed: a closed job would hold back a new one after a re-follow.
+            store.conn.execute("DELETE FROM jobs WHERE id = ?", (job["id"],))
+            continue
         external_id = str(payload["external_id"])
         source_url = str(payload["source_url"])
         title = str(payload.get("title") or "Earnings Call Transcript")
@@ -675,6 +687,38 @@ async def _drain_audio_transcriptions(
             result.errors.append(f"transcribe {external_id}: {exc}")
 
 
+def _refresh_bank_snapshot(
+    store: FilingsStore, cas: ContentAddressedStore, source_key: str, result: SyncResult
+) -> None:
+    from filings_library.service import FilingsService, StaticScopeResolver
+
+    try:
+        service = FilingsService(store, cas, StaticScopeResolver({}))
+        write_bank_snapshot(store, source_key, service.bank_line_sync(source_key))
+    except Exception as exc:
+        result.errors.append(f"{source_key}/bank_snapshot: {exc}")
+
+
+_WEBCAST_FORM_TYPES = frozenset({"webcast_replay", "earnings_call_audio_replay"})
+_PEER_SYNCED_META = "peer_synced:"
+
+
+def _peers_due(
+    store: FilingsStore, peers: Sequence[CompanyTarget], cfg: SyncConfig
+) -> list[CompanyTarget]:
+    """Peers whose last pass is old enough, longest waiting first."""
+    now = time.time()
+    waiting: list[tuple[float, str, CompanyTarget]] = []
+    for peer in peers:
+        try:
+            last = float(store.get_meta(_PEER_SYNCED_META + peer.source_key) or 0.0)
+        except ValueError:
+            last = 0.0
+        if not 0 <= now - last < cfg.peer_refresh_seconds:
+            waiting.append((last, peer.source_key, peer))
+    return [peer for _last, _key, peer in sorted(waiting, key=lambda item: item[:2])]
+
+
 async def sync_once(
     *,
     store: FilingsStore,
@@ -727,7 +771,24 @@ async def sync_once(
 
     sec_ua = sec.user_agent if sec is not None else cfg.sec_user_agent
 
-    for company in payload.companies:
+    followed = [company for company in payload.companies if company.followed]
+    peers = _peers_due(store, [c for c in payload.companies if not c.followed], cfg)
+    peers_started: float | None = None
+    # Lines written by an earlier version would be recomputed on every visit until their turn comes.
+    for key in stale_bank_snapshots(store, store.company_keys()):
+        _refresh_bank_snapshot(store, cas, key, result)
+
+    for company in [*followed, *peers]:
+        if not company.followed:
+            if peers_started is None:
+                peers_started = time.monotonic()
+            elif time.monotonic() - peers_started >= cfg.peer_budget_seconds:
+                break
+            # Written first, so a company that breaks the pass waits its turn like the others.
+            store.set_meta(_PEER_SYNCED_META + company.source_key, str(time.time()))
+        # Peers fill at most half of the store, so that they never take the last room from a
+        # followed company.
+        global_cap = cfg.global_cap_bytes if company.followed else cfg.global_cap_bytes // 2
         store.upsert_company(company)
         result.companies_synced += 1
 
@@ -754,6 +815,15 @@ async def sync_once(
 
         # Deduplicate against existing DB entries and canonical URLs within this batch first.
         ref_date = today or date.today()
+        if not company.followed:
+            oldest = (ref_date - timedelta(days=366 * cfg.peer_backfill_years)).isoformat()
+            candidates = [
+                c
+                for c in candidates
+                if (c.period_end or c.filing_date) >= oldest
+                and c.form_type not in _WEBCAST_FORM_TYPES
+                and not is_direct_audio_url(c.source_url)
+            ]
         max_allowed_date = (ref_date + timedelta(days=2)).isoformat()
         pending_candidates: list[FilingCandidate] = []
         seen_batch_urls: set[str] = set()
@@ -893,7 +963,7 @@ async def sync_once(
                     result.transcriptions_queued += 1
                 continue
 
-            if cand.form_type in {"webcast_replay", "earnings_call_audio_replay"}:
+            if cand.form_type in _WEBCAST_FORM_TYPES:
                 doc_id = _make_document_id(cand.source_key, str(cand.adapter), cand.external_id)
                 md_text = f"## {cand.title}\n\nOfficial webcast replay: [{cand.source_url}]({cand.source_url})\n"
                 md_bytes = md_text.encode("utf-8")
@@ -1030,7 +1100,7 @@ async def sync_once(
             quota = store.check_quota(
                 len(raw_bytes),
                 source_key=company.source_key,
-                global_cap_bytes=cfg.global_cap_bytes,
+                global_cap_bytes=global_cap,
                 per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
                 cas_bytes=cas.total_bytes(),
             )
@@ -1074,7 +1144,7 @@ async def sync_once(
             md_quota = store.check_quota(
                 len(raw_bytes) + len(md_bytes),
                 source_key=company.source_key,
-                global_cap_bytes=cfg.global_cap_bytes,
+                global_cap_bytes=global_cap,
                 per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
                 cas_bytes=cas.total_bytes(),
             )
@@ -1289,7 +1359,7 @@ async def sync_once(
                     facts_quota = store.check_quota(
                         len(facts_bytes),
                         source_key=company.source_key,
-                        global_cap_bytes=cfg.global_cap_bytes,
+                        global_cap_bytes=global_cap,
                         per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
                         cas_bytes=cas.total_bytes(),
                     )
@@ -1484,10 +1554,21 @@ async def sync_once(
             sync_projected_observations_for_company(company, store, cas)
         except Exception as exc:
             result.errors.append(f"{company.source_key}/tree_projection: {exc}")
+        _refresh_bank_snapshot(store, cas, company.source_key, result)
+        if not company.followed and any(
+            e.startswith(f"{company.source_key}/") for e in result.errors
+        ):
+            # Something did not answer: ask again soon instead of after the full interval.
+            store.set_meta(
+                _PEER_SYNCED_META + company.source_key,
+                str(time.time() - cfg.peer_refresh_seconds + cfg.peer_retry_seconds),
+            )
         spent["total"] = round(time.monotonic() - started, 1)
 
     if cfg.enable_webcast_asr:
-        _enqueue_resolvable_webcasts(store=store, cfg=cfg, result=result)
+        _enqueue_resolvable_webcasts(
+            store=store, cfg=cfg, result=result, followed={c.source_key for c in followed}
+        )
 
     await _drain_audio_transcriptions(
         store=store,
@@ -1497,6 +1578,7 @@ async def sync_once(
         download_transport=download_transport,
         url_resolver=url_resolver,
         transcriber=transcriber,
+        followed={c.source_key for c in followed},
     )
 
     return result
@@ -1507,6 +1589,7 @@ def _enqueue_resolvable_webcasts(
     store: FilingsStore,
     cfg: SyncConfig,
     result: SyncResult,
+    followed: Collection[str],
 ) -> None:
     """Enqueue ASR jobs for resolvable webcast bookmarks lacking an official or ASR transcript."""
     if cfg.max_transcriptions_per_sync <= 0:
@@ -1529,6 +1612,8 @@ def _enqueue_resolvable_webcasts(
         if not is_resolvable_webcast_url(source_url):
             continue
         source_key = str(row["source_key"])
+        if source_key not in followed:
+            continue
         asr_external_id = f"{row['external_id']}:asr"
         if (
             store.get_document_by_external_id(

@@ -90,11 +90,12 @@ export function formatCompanyCoverage(companies) {
 const state = {
   me: null,
   companies: [],
+  peers: [], // kept for comparison; nobody follows them
   view: "companies", // "companies" | "reader" | "xbrl"
   selectedCompany: null,
   unknownCompany: null,
   companyTab: "filings", // "filings" | "financials" | "events" | "news"
-  railScope: "all", // "all" | "holdings" | "watchlist"
+  railScope: "all", // "all" | "holdings" | "watchlist" | "peers"
   mobileShowList: false,
   companyCalendar: null,
   companyNews: null,
@@ -118,6 +119,7 @@ const state = {
   bankCompsError: null,
   bankCompsSort: { key: "p_to_tbv", dir: "asc" },
   bankCompsSeq: 0,
+  bankCompsScope: "all", // "all" | "followed"
   // Reader state
   docId: null,
   docDetail: null,
@@ -1173,7 +1175,7 @@ async function selectCompany(
   if (!keepFamily && switchingCompany) {
     state.familyFilter = "";
   }
-  const activeComp = state.companies.find((c) => c.source_key === sourceKey);
+  const activeComp = findCompany(sourceKey);
   const hasDocs = Number(activeComp?.document_count || 0) > 0;
   if (explicitTab) {
     state.companyTab = defaultCompanyTab(activeComp, explicitTab);
@@ -1241,12 +1243,21 @@ async function selectCompany(
   await Promise.allSettled(tasks);
 }
 
+function findCompany(sourceKey) {
+  const byKey = (c) => c.source_key === sourceKey;
+  return state.companies.find(byKey) || state.peers.find(byKey) || null;
+}
+
+/** Companies for the rail. Peers appear in their own list, or when a typed filter names them. */
+export function railCompanies(companies, peers, scope, filterVal) {
+  if (scope === "peers") return peers;
+  if (scope === "holdings") return companies.filter((c) => Boolean(c.is_holding));
+  if (scope === "watchlist") return companies.filter((c) => Boolean(c.is_watchlist));
+  return filterVal ? [...companies, ...peers] : companies;
+}
+
 function renderCompanyListItems(filterVal) {
-  const scopeFiltered = state.companies.filter((c) => {
-    if (state.railScope === "holdings") return Boolean(c.is_holding);
-    if (state.railScope === "watchlist") return Boolean(c.is_watchlist);
-    return true;
-  });
+  const scopeFiltered = railCompanies(state.companies, state.peers, state.railScope, filterVal);
   const filtered = scopeFiltered.filter(
     (c) =>
       !filterVal ||
@@ -1285,7 +1296,7 @@ function renderCompanyListItems(filterVal) {
     `
     : "";
   const activeComp = state.selectedCompany
-    ? state.companies.find((c) => c.source_key === state.selectedCompany)
+    ? findCompany(state.selectedCompany)
     : null;
   const companyRows = filtered
     .map(
@@ -1296,6 +1307,7 @@ function renderCompanyListItems(filterVal) {
         <div class="company-row-sub">${esc(c.name)}</div>
       </div>
       <div class="company-row-right">
+        ${c.is_peer && state.railScope !== "peers" ? `<span class="badge badge-muted">Peer</span>` : ""}
         ${
           c.market && c.market.close != null
             ? `<span class="rail-mkt">
@@ -1446,6 +1458,7 @@ export function renderBankCompsPaneHtml({
   loading = false,
   error = null,
   sort = { key: "p_to_tbv", dir: "asc" },
+  scope = "all",
 } = {}) {
   if (loading) {
     return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">Loading bank valuation &amp; KPI peer table…</div>`;
@@ -1453,8 +1466,12 @@ export function renderBankCompsPaneHtml({
   if (error) {
     return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">${esc(error)}</div>`;
   }
-  const banks = Array.isArray(data?.banks) ? [...data.banks] : [];
-  const medians = data?.medians || {};
+  const allBanks = Array.isArray(data?.banks) ? [...data.banks] : [];
+  const followedCount = allBanks.filter((b) => b.followed !== false).length;
+  const hasPeers = followedCount > 0 && followedCount < allBanks.length;
+  const onlyFollowed = hasPeers && scope === "followed";
+  const banks = onlyFollowed ? allBanks.filter((b) => b.followed !== false) : allBanks;
+  const medians = onlyFollowed ? data?.medians_followed || {} : data?.medians || {};
   if (!banks.length) {
     return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">No bank issuers with financial data in your authorized coverage yet.</div>`;
   }
@@ -1530,7 +1547,11 @@ export function renderBankCompsPaneHtml({
         <td>
           <button type="button" class="xbrl-link" data-comps-open="${esc(b.source_key)}">
             <strong>${esc(b.ticker || b.source_key)}</strong>
-          </button>${warnBadge}
+          </button>${warnBadge}${
+            b.outdated
+              ? ` <span class="badge warn" title="Its newest balance sheet here is over 16 months old, so no valuation is shown.">Old figures</span>`
+              : ""
+          }
           <div class="xbrl-sub">${esc(b.name)}${b.bs_period ? ` · ${esc(b.bs_period)}` : ""}</div>
         </td>
         ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b)).join("")}
@@ -1550,9 +1571,17 @@ export function renderBankCompsPaneHtml({
     <div class="dossier-header">
       <div>
         <h2>Bank Peer Comps</h2>
-        <div class="doc-sub">${banks.length} authorized banks · Click column headers to sort · Click a bank to open its dossier</div>
+        <div class="doc-sub">${banks.length} banks · Click column headers to sort · Click a bank to open its dossier</div>
       </div>
       <div class="dossier-actions">
+        ${
+          hasPeers
+            ? `<div class="comps-scope" role="group" aria-label="Banks shown">
+                <button type="button" class="btn btn-sm ${onlyFollowed ? "" : "active"}" aria-pressed="${!onlyFollowed}" data-comps-scope="all">All (${allBanks.length})</button>
+                <button type="button" class="btn btn-sm ${onlyFollowed ? "active" : ""}" aria-pressed="${onlyFollowed}" data-comps-scope="followed">Followed (${followedCount})</button>
+              </div>`
+            : ""
+        }
         <a class="btn btn-sm" href="/api/banks/comps/export/xlsx" download="bank-peer-comps.xlsx">Export .xlsx</a>
       </div>
     </div>
@@ -3291,7 +3320,7 @@ function extractProofTargetFromButton(btn) {
 
 function renderCompanyFinancialsPane() {
   const activeComp = state.selectedCompany
-    ? state.companies.find((c) => c.source_key === state.selectedCompany)
+    ? findCompany(state.selectedCompany)
     : null;
   const ar =
     state.companyAsReportedSourceKey === state.selectedCompany ? state.companyAsReported : null;
@@ -3793,7 +3822,7 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
   if (!main) return;
   const filterVal = (document.getElementById("company-filter-input")?.value || "").toLowerCase();
   const activeComp = state.selectedCompany
-    ? state.companies.find((c) => c.source_key === state.selectedCompany)
+    ? findCompany(state.selectedCompany)
     : null;
   const coverage = formatCompanyCoverage(state.companies);
   const hasScopeFlags = state.companies.some(
@@ -3809,6 +3838,7 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
       loading: state.bankCompsLoading,
       error: state.bankCompsError,
       sort: state.bankCompsSort,
+      scope: state.bankCompsScope,
     });
   } else if (state.unknownCompany) {
     rightPaneHtml = `
@@ -3920,6 +3950,9 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
         </div>
       `
       : "";
+    const peerFilterHtml = state.peers.length
+      ? `<button type="button" class="rail-peer-btn ${state.railScope === "peers" ? "active" : ""}" data-rail-scope="peers" title="Kept for comparison. Not in your watchlist, alerts or calendar.">Peers (${state.peers.length})</button>`
+      : "";
 
     main.innerHTML = `
       <div class="companies-layout ${state.mobileShowList ? "mobile-show-list" : ""}">
@@ -3934,6 +3967,7 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
               </div>
             </div>
             ${scopeFilterHtml}
+            ${peerFilterHtml}
           </div>
           <div class="company-list">
             ${renderCompanyListItems(filterVal)}
@@ -4002,6 +4036,13 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
       } else {
         state.bankCompsSort = { key: nextKey, dir: nextKey === "ticker" ? "asc" : "desc" };
       }
+      renderCompaniesView();
+    });
+  });
+
+  matrixPane.querySelectorAll("[data-comps-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.bankCompsScope = btn.dataset.compsScope === "followed" ? "followed" : "all";
       renderCompaniesView();
     });
   });
@@ -4582,6 +4623,9 @@ function renderCompanyCalendarPane() {
   if (!state.companyCalendar) {
     return `<div class="empty-state">Loading corporate events…</div>`;
   }
+  if (findCompany(state.selectedCompany)?.is_peer) {
+    return `<div class="empty-state">You do not follow this company; it is kept for comparison. Add it under Manage to get its calendar and alerts.</div>`;
+  }
   if (state.companyCalendar.unavailable) {
     return `<div class="empty-state">Corporate events are available on the unified Earnings Watch origin.</div>`;
   }
@@ -4903,7 +4947,7 @@ async function loadCompanyFinancialsForTab(
   sourceKey,
   { signal, bypassCache = false, resetMatrixScroll = false } = {}
 ) {
-  const activeComp = state.companies.find((c) => c.source_key === sourceKey) || null;
+  const activeComp = findCompany(sourceKey);
   const hasCompanyFacts = Boolean(activeComp?.has_company_facts);
   let subtab = state.companyFinSubtab || "pnl";
   if ((subtab === "standardized" || subtab === "ratios") && !hasCompanyFacts) {
@@ -5219,7 +5263,7 @@ function renderReaderView() {
   const pdfPageMatch = isPdfRaw ? /^page:(\d+)$/i.exec(String(state.activeLocator || "")) : null;
   const pdfPageLabel = pdfPageMatch ? `Open PDF p. ${pdfPageMatch[1]} ↗` : "Open PDF ↗";
   const safeSourceUrl = isSafeHttpsUrl(doc.source_url) ? doc.source_url : "";
-  const activeComp = state.companies.find((c) => c.source_key === doc.source_key);
+  const activeComp = findCompany(doc.source_key);
   const canRedline = isComparableFamily(doc.form_family) && (doc.peer_documents || []).length > 0;
   const canXbrl = Boolean(activeComp?.has_company_facts);
 
@@ -5759,7 +5803,7 @@ async function runCmdSearch() {
   try {
     const data = await apiGet(`/api/search?${qs}`);
     if (reqId !== state.cmdSearchSeq) return;
-    const compMatches = state.companies
+    const compMatches = [...state.companies, ...state.peers]
       .filter(
         (c) =>
           c.name.toLowerCase().includes(q.toLowerCase()) ||
@@ -5770,7 +5814,7 @@ async function runCmdSearch() {
         kind: "company",
         source_key: c.source_key,
         title: `${c.ticker || c.source_key} — ${c.name}`,
-        meta: `Jump to company · ${c.document_count} filings`,
+        meta: `Jump to ${c.is_peer ? "peer" : "company"} · ${c.document_count} filings`,
       }));
     const docMatches = (data.results || []).map((r) => ({
       kind: "hit",
@@ -5860,7 +5904,7 @@ async function routeFromLocation({ replaceUrl = true } = {}) {
     const familyParam = params.get("family") || "";
     const companyParam = params.get("company");
     if (companyParam) {
-      const exists = state.companies.some((c) => c.source_key === companyParam);
+      const exists = Boolean(findCompany(companyParam));
       if (!exists) {
         state.selectedCompany = null;
         state.unknownCompany = companyParam;
@@ -5929,6 +5973,7 @@ async function init() {
     const [me, compData] = await Promise.all([apiGet("/api/me"), apiGet("/api/companies")]);
     state.me = me;
     state.companies = compData.companies || [];
+    state.peers = compData.peers || [];
     SPA_BASE = resolveSpaBase(
       me.spa_base || document.documentElement?.dataset?.spaBase,
       window.location.pathname
@@ -5950,10 +5995,10 @@ async function init() {
 
     const compSel = document.getElementById("cmd-company-filter");
     if (compSel) {
-      state.companies.forEach((c) => {
+      [...state.companies, ...state.peers].forEach((c) => {
         const opt = document.createElement("option");
         opt.value = c.source_key;
-        opt.textContent = `${c.ticker || c.source_key} — ${c.name}`;
+        opt.textContent = `${c.ticker || c.source_key} — ${c.name}${c.is_peer ? " (peer)" : ""}`;
         compSel.appendChild(opt);
       });
     }

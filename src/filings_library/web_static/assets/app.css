@@ -588,6 +588,23 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(23, 25, 29, 0.1);
 }
+.rail-peer-btn {
+  align-self: flex-start;
+  border: 1px solid var(--rule-2);
+  background: transparent;
+  color: var(--ink-2);
+  height: 24px;
+  margin-top: 6px;
+  padding: 0 10px;
+  border-radius: 12px;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.rail-peer-btn:hover { color: var(--ink); }
+.rail-peer-btn.active { background: var(--ink); border-color: var(--ink); color: var(--surface); }
+.comps-scope { display: inline-flex; gap: 4px; }
+.comps-scope .btn.active { background: var(--track); font-weight: 600; }
 .mobile-rail-bar { display: none; }
 .pane-search input, .select-input {
   width: 100%;

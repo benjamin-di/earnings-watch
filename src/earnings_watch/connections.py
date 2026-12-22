@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hmac
 import html
 from importlib import resources
@@ -312,6 +312,7 @@ async def _library_targets_payload(settings, directory, *, schema_version: int =
         scopes.append({"person": subject, "source_keys": sorted(person_keys)})
 
     if schema_version == 2:
+        peer_keys = library.peer_keys() & sources_by_key.keys()
         v2_companies: list[dict] = [
             {
                 "source_key": source.key,
@@ -335,8 +336,9 @@ async def _library_targets_payload(settings, directory, *, schema_version: int =
                 },
                 "verified_documents": docs_by_source.get(source.key, []),
                 "ir_assets": ir_assets_by_source.get(source.key, []),
+                "followed": source.key in active_source_keys,
             }
-            for source_key in sorted(active_source_keys)
+            for source_key in sorted(active_source_keys | peer_keys)
             for source in (sources_by_key[source_key],)
         ]
         return {
@@ -344,6 +346,7 @@ async def _library_targets_payload(settings, directory, *, schema_version: int =
             "generated_at": generated_at,
             "companies": v2_companies,
             "scopes": scopes,
+            "peer_source_keys": sorted(peer_keys),
         }
 
     companies: list[dict] = []
@@ -375,6 +378,26 @@ async def _library_targets_payload(settings, directory, *, schema_version: int =
         "companies": companies,
         "scopes": scopes,
     }
+
+
+# A year's balance sheet is replaced within some four months of the next year end.
+_OUTDATED_AFTER_DAYS = 500
+_VALUATION_COLUMNS = (
+    "p_to_tbv",
+    "p_to_bv",
+    "rotbv_pct",
+    "pe_ltm",
+    "implied_coe_pct",
+    "total_shareholder_yield_pct",
+)
+
+
+def _is_outdated(period_end: str, today: date | None = None) -> bool:
+    try:
+        age = (today or datetime.now(timezone.utc).date()) - date.fromisoformat(period_end)
+    except ValueError:
+        return False
+    return age.days > _OUTDATED_AFTER_DAYS
 
 
 def _merge_companies(follows: list[dict], *, show_holdings: bool) -> list[dict]:
@@ -2408,7 +2431,7 @@ def create_app(
             from .store.news_archive import build_company_news_feed
 
             try:
-                allowed = await filings_svc._allowed_keys(subject)
+                allowed = await filings_svc._readable_keys(subject)
                 if source_key not in allowed:
                     return JSONResponse(
                         {"error": "not_found", "detail": "Company not accessible"},
@@ -2488,7 +2511,7 @@ def create_app(
             )
 
             try:
-                allowed = await filings_svc._allowed_keys(subject)
+                allowed = await filings_svc._readable_keys(subject)
                 if source_key not in allowed:
                     return JSONResponse(
                         {"error": "not_found", "detail": "Company not accessible"},
@@ -2700,20 +2723,10 @@ def create_app(
                 read_instrument,
             )
 
-            allowed = sorted(await filings_svc._allowed_keys(subject))
             rows: list[dict[str, Any]] = []
-            for sk in allowed:
-                try:
-                    stmts = await filings_svc.statements(
-                        subject, sk, periodicity="combined", max_periods=8
-                    )
-                except Exception:
-                    continue
-                if stmts.get("template") != "bank":
-                    continue
-                val_inputs = stmts.get("valuation_inputs")
-                if not val_inputs or val_inputs.get("template") != "bank":
-                    continue
+            for bank in await filings_svc.bank_comparison(subject):
+                sk = bank["source_key"]
+                val_inputs = bank["inputs"]
 
                 def _load_mkt(key: str = sk) -> tuple[dict[str, Any], dict[str, Any] | None]:
                     inst = read_instrument(settings.market_db, key)
@@ -2796,16 +2809,18 @@ def create_app(
                 )
                 if not val:
                     continue
-                warn_msgs = [
-                    str(c.get("message") or c.get("check_id") or "")
-                    for c in (stmts.get("checks") or [])
-                    if isinstance(c, dict) and c.get("status") == "warn"
-                ]
+                warn_msgs = bank["warnings"]
+                outdated = _is_outdated(str(val_inputs.get("bs_period_end") or ""))
+                if outdated:
+                    # Today's price against a balance sheet from years ago is not a valuation.
+                    val = {**val, **dict.fromkeys(_VALUATION_COLUMNS)}
                 rows.append(
                     {
                         "source_key": sk,
-                        "ticker": str(stmts.get("ticker") or sk.upper()),
-                        "name": str(stmts.get("name") or sk),
+                        "ticker": bank["ticker"] or sk.upper(),
+                        "name": bank["name"] or sk,
+                        "followed": bank["followed"],
+                        "outdated": outdated,
                         "currency": val.get("currency") or "",
                         "market_cap": val.get("market_cap"),
                         "p_to_tbv": val.get("p_to_tbv"),
@@ -2846,12 +2861,20 @@ def create_app(
                 "cost_of_risk_bps",
                 "npl_ratio_pct",
             )
-            medians: dict[str, float | None] = {}
-            for col in metric_cols:
-                vals_c = [float(r[col]) for r in rows if isinstance(r.get(col), (int, float))]
-                medians[col] = round(float(median(vals_c)), 2) if vals_c else None
 
-            return {"banks": rows, "count": len(rows), "medians": medians}
+            def _medians(group: list[dict[str, Any]]) -> dict[str, float | None]:
+                out: dict[str, float | None] = {}
+                for col in metric_cols:
+                    vals = [float(r[col]) for r in group if isinstance(r.get(col), (int, float))]
+                    out[col] = round(float(median(vals)), 2) if vals else None
+                return out
+
+            return {
+                "banks": rows,
+                "count": len(rows),
+                "medians": _medians(rows),
+                "medians_followed": _medians([r for r in rows if r["followed"]]),
+            }
 
         async def api_bank_comps(request):
             subject, _, err = await _resolve_web_subject(request)
@@ -2911,7 +2934,7 @@ def create_app(
             from .store.market import read_upcoming_dividend
 
             try:
-                allowed = await filings_svc._allowed_keys(subject)
+                allowed = await filings_svc._readable_keys(subject)
                 if source_key not in allowed:
                     return JSONResponse(
                         {"error": "not_found", "detail": "Company not accessible"},
@@ -2971,6 +2994,7 @@ def create_app(
 
             try:
                 status_payload = await filings_svc.status(subject)
+                peer_status = await filings_svc.status(subject, peers=True)
             except HubUnavailableError as exc:
                 return JSONResponse(
                     {"error": "hub_unavailable", "detail": str(exc)},
@@ -3058,6 +3082,14 @@ def create_app(
                         "next_event": next_event_by_key.get(sk),
                     }
 
+                peer_reports = [
+                    comp
+                    for comp in peer_status.get("companies", [])
+                    if comp["source_key"] not in companies_by_key
+                ]
+                for comp in peer_reports:
+                    companies_by_key[comp["source_key"]] = {**comp, "is_peer": True}
+
                 from datetime import timedelta
 
                 from .engine.market import build_market_summary
@@ -3086,10 +3118,13 @@ def create_app(
                         c["market"] = summary
                 return {
                     **status_payload,
-                    "companies": merged,
-                    "company_count": len(merged),
+                    "companies": [c for c in merged if not c.get("is_peer")],
+                    "peers": [c for c in merged if c.get("is_peer")],
+                    "company_count": len(companies_by_key) - len(peer_reports),
                     "covered_companies": sum(
-                        1 for c in merged if int(c.get("document_count") or 0) > 0
+                        1
+                        for c in merged
+                        if not c.get("is_peer") and int(c.get("document_count") or 0) > 0
                     ),
                 }
 

@@ -137,6 +137,13 @@ class LibraryTargetsClient:
                 return set(scope.source_keys)
         return set()
 
+    async def peer_source_keys_for(self, person: str) -> set[str]:
+        """Companies kept for comparison, for anyone the hub knows."""
+        payload = await self.fetch_targets()
+        if any(scope.person == person for scope in payload.scopes):
+            return set(payload.peer_source_keys)
+        return set()
+
     async def download_ir_asset(
         self,
         asset_id: str,

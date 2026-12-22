@@ -19,6 +19,7 @@ from .settings import Settings
 from .store.database import LibraryReader
 from .store.market import (
     init_market_db,
+    read_fx_rate,
     read_latest_bar_date,
     read_upcoming_dividend,
     upsert_bars,
@@ -302,6 +303,9 @@ def _sync_fx_rates(settings: Settings) -> int:
         return 0
     today_iso = datetime.now(timezone.utc).date().isoformat()
     for base, quote in _FX_SYNC_PAIRS:
+        known = read_fx_rate(settings.market_db, base, quote)
+        if known is not None and known[1] == today_iso:
+            continue
         try:
             fi = yf.Ticker(f"{base}{quote}=X").fast_info
             last_price = fi.get("lastPrice") or fi.get("previousClose")
@@ -338,6 +342,8 @@ def sync_market_data(
         wanted = {k.strip() for k in source_keys if k.strip()}
         sources = [s for s in sources if s.key in wanted or s.ticker in wanted]
 
+    # First, and also when only some companies are asked for: the scheduled job always names them.
+    fx_synced = _sync_fx_rates(settings)
     results: list[dict[str, Any]] = []
     counts = {"ok": 0, "fresh": 0, "unmapped": 0, "error": 0}
     for src in sources:
@@ -349,7 +355,6 @@ def sync_market_data(
         st = str(item.get("status") or "error")
         counts[st] = counts.get(st, 0) + 1
         results.append(item)
-    fx_synced = 0 if source_keys else _sync_fx_rates(settings)
     return {
         "database": str(settings.market_db),
         "total": len(results),

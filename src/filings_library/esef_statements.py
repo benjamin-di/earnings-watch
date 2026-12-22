@@ -659,6 +659,10 @@ def _pick_esef_linkbases(entries: Mapping[str, bytes]) -> tuple[bytes, bytes, by
     return pre_xml, cal_xml, lab_en or lab_neutral
 
 
+class EsefPackageUnavailableError(RuntimeError):
+    """The index listed a report package and did not deliver it."""
+
+
 async def sync_esef_statement_trees_for_company(
     company: CompanyTarget,
     store: FilingsStore,
@@ -771,6 +775,7 @@ async def sync_esef_statement_trees_for_company(
         last_req_ts = time.monotonic()
 
     written = 0
+    missing: list[str] = []
     async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
         await _throttle()
         items = await fetch_esef_listing(client, lei, store)
@@ -810,16 +815,22 @@ async def sync_esef_statement_trees_for_company(
             pkg_url = pkg_by_fxo.get(fxo_id) or pkg_by_period.get(period_end)
             if not pkg_url:
                 continue
-            try:
-                await _throttle()
-                entries = await fetch_remote_zip_entries(
-                    client,
-                    pkg_url,
-                    _is_linkbase,
-                    allowed_hosts=ESEF_ALLOWED_HOSTS,
-                    resolver=resolver,
-                )
-            except Exception:
+            entries = None
+            for _attempt in range(2):  # the index drops single requests
+                try:
+                    await _throttle()
+                    entries = await fetch_remote_zip_entries(
+                        client,
+                        pkg_url,
+                        _is_linkbase,
+                        allowed_hosts=ESEF_ALLOWED_HOSTS,
+                        resolver=resolver,
+                    )
+                    break
+                except Exception:
+                    continue
+            if entries is None:
+                missing.append(period_end)
                 continue
 
             pre_xml, cal_xml, lab_xml = _pick_esef_linkbases(entries)
@@ -889,6 +900,9 @@ async def sync_esef_statement_trees_for_company(
             _prune_stale_sibling_esef_trees(doc_id, period_end)
             written += 1
 
+    if missing:
+        # What did arrive is stored; the rest is asked for again by the next pass.
+        raise EsefPackageUnavailableError(f"no statements yet for {', '.join(missing)}")
     return written
 
 

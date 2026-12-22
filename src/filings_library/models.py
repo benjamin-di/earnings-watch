@@ -73,6 +73,8 @@ class CompanyTarget(BaseModel):
     ir_urls: list[str] = Field(default_factory=list)
     verified_documents: list[VerifiedDocumentHint] = Field(default_factory=list)
     ir_assets: list[VerifiedDocumentHint] = Field(default_factory=list)
+    # False for a company kept only for comparison, which nobody follows.
+    followed: bool = True
 
     @field_validator("ir_urls", mode="before")
     @classmethod
@@ -113,6 +115,7 @@ class LibraryTargetsPayload(BaseModel):
     generated_at: str
     companies: list[CompanyTarget] = Field(default_factory=list)
     scopes: list[PersonScope] = Field(default_factory=list)
+    peer_source_keys: list[str] = Field(default_factory=list)
 
 
 class ExtractedSection(BaseModel):

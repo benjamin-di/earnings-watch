@@ -1,13 +1,14 @@
 """The list of an issuer's ESEF filings, asked for once a day.
 
 Three steps of a pass need it: finding reports, reading their figures and reading their
-statements. The index is slow and at times does not answer at all, so its answer is kept, and
-after a failure it is left alone for a while. Meanwhile the last known list stays in use: annual
-reports do not change by the hour.
+statements. The index is slow, drops single requests and at times does not answer at all. So its
+answer is kept, a dropped request is repeated, and only an index that keeps silent is left alone
+for a while. Meanwhile the last known list stays in use: annual reports do not change by the hour.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 ESEF_FILINGS_URL = "https://filings.xbrl.org/api/filings"
 _FRESH = timedelta(hours=24)
 _REST_AFTER_FAILURE = timedelta(hours=1)
+_WAITS_BEFORE_REPEATING = (2.0, 5.0)
 _FAILED_KEY = "esef_listing_failed_at"
 _KEPT_ATTRIBUTES = (
     "report_url",
@@ -46,6 +48,25 @@ def _within(moment: str | None, span: timedelta, now: datetime) -> bool:
         return False
 
 
+async def _ask(client: httpx.AsyncClient, lei: str) -> list[Any]:
+    """The index's answer; a dropped request or a server error is repeated, a refusal is not."""
+    for wait in (*_WAITS_BEFORE_REPEATING, None):
+        try:
+            response = await client.get(
+                ESEF_FILINGS_URL,
+                params={"filter[entity.identifier]": lei},
+                headers={"Accept": "application/vnd.api+json, application/json"},
+            )
+            response.raise_for_status()
+            return list(response.json().get("data") or [])
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            refused = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500
+            if wait is None or refused:
+                raise
+        await asyncio.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 async def fetch_esef_listing(
     client: httpx.AsyncClient,
     lei: str,
@@ -64,13 +85,7 @@ async def fetch_esef_listing(
             return list(known["items"])
         raise EsefIndexUnavailableError("the ESEF index did not answer within the last hour")
     try:
-        response = await client.get(
-            ESEF_FILINGS_URL,
-            params={"filter[entity.identifier]": lei},
-            headers={"Accept": "application/vnd.api+json, application/json"},
-        )
-        response.raise_for_status()
-        data = response.json().get("data") or []
+        data = await _ask(client, lei)
     except (httpx.HTTPError, ValueError) as exc:
         if store is not None:
             store.set_meta(_FAILED_KEY, at.isoformat())

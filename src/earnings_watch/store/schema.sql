@@ -40,4 +40,5 @@ CREATE TABLE IF NOT EXISTS company_news_links (
 );
 CREATE INDEX IF NOT EXISTS idx_company_news_links_source_pub
     ON company_news_links(source_key, published_at DESC, linked_at DESC);
+CREATE TABLE IF NOT EXISTS peer_group_members (group_name TEXT NOT NULL, source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, added_at TEXT NOT NULL, PRIMARY KEY(group_name, source_key));
 PRAGMA user_version=3;

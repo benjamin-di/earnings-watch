@@ -19,10 +19,11 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
+from filings_library.databook_extract import _canonical_period_end
 from filings_library.financials import sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
 from filings_library.printed_numbers import (
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-8"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-9"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _DOT_LEADER_RE = re.compile(r"(?:\s*\u045e)+")
 _STUB_MONTH_WORDS: dict[str, int] = {
@@ -97,6 +98,8 @@ _DAY_MONTH_RE = re.compile(
     rf"(?:\b(\d{{1,2}})[ \t]{{1,2}}({_MONTH_NAMES_PAT})\b|\b({_MONTH_NAMES_PAT})[ \t]{{1,2}}(\d{{1,2}})(?!\d)\b)",
     re.I,
 )
+
+_TITLE_DATE_RE = re.compile(r"^\s*(?:as\s+)?at\s+[^\d]*\d{0,2}[^\d]*20\d{2}\s*$", re.I)
 
 _MONTH_DAYS: dict[int, int] = {
     1: 31,
@@ -538,6 +541,10 @@ def _detect_period_columns(
     if stmt_kind == "bs":
         # Collect explicit month/day mentions with horizontal start position
         date_lines = header_lines[max(0, year_line_idx - 2) : year_line_idx + 1]
+        # The title's own "As at 31 December 2025" is no column; counted as one, it shifts the rest.
+        columns_only = [ln for ln in date_lines if not _TITLE_DATE_RE.match(ln)]
+        if any(_DAY_MONTH_RE.search(ln) for ln in columns_only):
+            date_lines = columns_only
         date_zone = " ".join(date_lines)
         day_months: list[tuple[int, int]] = []
         day_months_x: list[tuple[int, int, int]] = []
@@ -1056,6 +1063,52 @@ def _slice_offering_appendix_i_sections(
     return out
 
 
+_RESULT_LINE_RE = re.compile(
+    r"\b(?:profits?|loss(?:es)?|income|earnings|results?|ebita?|ebitda|ebt|margin|taxation"
+    r"|(?:pre-?|before\s+)tax|ppop|pbt|pat|utile|perdita|risultato|r[ée]sultat|b[ée]n[ée]fice"
+    r"|ergebnis|gewinn|lucros?|resultados?)\b",
+    re.I,
+)
+_NOT_MONEY_LINE_RE = re.compile(
+    r"\b(?:emissions?|ghg|scope\s+[123]|t?co\S*\s*eq|mwh|gwh|energy|water|waste"
+    r"|employees|headcount|ftes?)\b",
+    re.I,
+)
+
+
+def _names_a_result(statement: Mapping[str, Any]) -> bool:
+    return any(
+        _RESULT_LINE_RE.search(str(row.get("label") or "")) for row in statement.get("rows") or ()
+    )
+
+
+def _is_about_money(statement: Mapping[str, Any]) -> bool:
+    """False for a table of emissions, energy or staff, which annual reports also head like one."""
+    return not any(
+        _NOT_MONEY_LINE_RE.search(str(row.get("label") or ""))
+        for row in statement.get("rows") or ()
+    )
+
+
+def _misdated(statement: Mapping[str, Any], filed: str) -> bool:
+    """Whether the column headings were misread, so that no column can be trusted.
+
+    Two signs: a column claims a period that had not ended when the document came out, or two
+    columns claim the same one. Keeping the plausible columns is no way out: a nine-month table
+    taken for full years puts last year's nine months where last year's total belongs.
+    """
+    for row in statement.get("rows") or ():
+        columns = [
+            (str(value.get("end") or ""), str(value.get("duration") or ""))
+            for value in row.get("values") or ()
+        ]
+        if len(set(columns)) < len(columns):
+            return True
+        if any(_exceeds_filing_date(end, filed) for end, _duration in columns):
+            return True
+    return False
+
+
 def extract_pdf_statement_tree(
     sections: Sequence[tuple[str, str]],
     *,
@@ -1127,6 +1180,7 @@ def extract_pdf_statement_tree(
     statements: dict[str, dict[str, Any]] = {}
     for kind in ("pnl", "bs", "cf"):
         ranked = sorted(candidates[kind], key=lambda x: (-x[0], x[1]))
+        unnamed: dict[str, Any] | None = None
         for _score, start_idx, end_idx in ranked:
             page_slice = list(sections[start_idx : end_idx + 1])
             parsed = _parse_statement_pages(
@@ -1155,9 +1209,17 @@ def extract_pdf_statement_tree(
                             default_currency=default_currency,
                             fallback_period_end=period_end,
                         )
-            if parsed is not None:
-                statements[kind] = parsed
-                break
+            if parsed is None or (not is_offering and _misdated(parsed, clean_filing)):
+                continue
+            if kind == "pnl" and not _names_a_result(parsed):
+                # A lease note, or a statement in unusual words: used only if nothing better comes.
+                if unnamed is None and _is_about_money(parsed):
+                    unnamed = parsed
+                continue
+            statements[kind] = parsed
+            break
+        if kind not in statements and unnamed is not None:
+            statements[kind] = unnamed
 
     if not statements:
         return None
@@ -1228,6 +1290,21 @@ def extract_pdf_statement_tree(
     }
 
 
+def _dated_by(row: Mapping[str, Any], fy_end_month: int) -> str:
+    """The filing date, or for a document without one the end of the period it is about.
+
+    The period end is the earliest day the document can be from, so a dated filing on the same
+    period stays ahead of it, and no column later than that period is read from it.
+    """
+    filed = sanitize_filed_date(str(row["filing_date"] or ""))
+    if filed:
+        return filed
+    end = _canonical_period_end(str(row["fiscal_period"] or ""), fy_end_month)
+    if end is None or end > date.today():
+        return ""
+    return end.isoformat()
+
+
 def sync_pdf_statement_trees_for_company(
     company: CompanyTarget,
     store: FilingsStore,
@@ -1236,25 +1313,27 @@ def sync_pdf_statement_trees_for_company(
     max_filings: int = 12,
 ) -> int:
     """Extract Contract A statement trees from periodic PDF filings for `company`."""
-    rows = list(
+    rows = sorted(
         store.conn.execute(
             """
-            SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256
+            SELECT document_id, form_type, form_family, filing_date, period_end, fiscal_period,
+                   source_sha256
             FROM documents
             WHERE source_key = ?
               AND LOWER(source_mime) LIKE '%pdf%'
               AND form_family IN ('annual_report', 'interim_report', 'quarterly_report', 'results_release')
-            ORDER BY filing_date DESC, document_id DESC
-            LIMIT ?
             """,
-            (company.source_key, max(1, int(max_filings))),
-        ).fetchall()
-    )
+            (company.source_key,),
+        ).fetchall(),
+        key=lambda row: (_dated_by(row, company.fy_end_month), str(row["document_id"])),
+        reverse=True,
+    )[: max(1, int(max_filings))]
     # Also include up to 2 most-recent substantial offering PDFs (e.g. HKEX GLOBAL OFFERING
     # prospectuses with Appendix I Accountant's Report) so post-IPO releases never evict them.
     offering_rows = store.conn.execute(
         """
-        SELECT document_id, form_type, form_family, filing_date, period_end, source_sha256
+        SELECT document_id, form_type, form_family, filing_date, period_end, fiscal_period,
+               source_sha256
         FROM documents
         WHERE source_key = ?
           AND LOWER(source_mime) LIKE '%pdf%'
@@ -1280,7 +1359,8 @@ def sync_pdf_statement_trees_for_company(
     # version bumps upgrade older annual/interim reports instead of stranding stale trees.
     existing_pdf_rows = store.conn.execute(
         """
-        SELECT d.document_id, d.form_type, d.form_family, d.filing_date, d.period_end, d.source_sha256
+        SELECT d.document_id, d.form_type, d.form_family, d.filing_date, d.period_end,
+               d.fiscal_period, d.source_sha256
         FROM filing_statement_trees t
         JOIN documents d ON d.document_id = t.document_id
         WHERE t.source_key = ?
@@ -1337,7 +1417,7 @@ def sync_pdf_statement_trees_for_company(
             if ex_version == PDF_TREE_EXTRACTOR_VERSION:
                 continue
 
-        doc_filing_date = sanitize_filed_date(str(doc["filing_date"] or ""))
+        doc_filing_date = _dated_by(doc, company.fy_end_month)
         if not doc_filing_date or (
             doc_period_end and _exceeds_filing_date(doc_period_end, doc_filing_date)
         ):
@@ -1360,7 +1440,7 @@ def sync_pdf_statement_trees_for_company(
             source_key=company.source_key,
             form_type=str(doc["form_type"] or ""),
             form_family=str(doc["form_family"] or ""),
-            filing_date=str(doc["filing_date"] or ""),
+            filing_date=doc_filing_date,
             period_end=str(doc["period_end"] or ""),
             fy_end_month=company.fy_end_month,
             default_currency=default_ccy,
@@ -1368,8 +1448,16 @@ def sync_pdf_statement_trees_for_company(
         )
         if tree is None:
             store.append_document_warning(doc_id, "pdf_statements:quarantined_no_verified_tables")
+            if ex_method == "pdf_layout":
+                # What an earlier version read from this report did not stand up to this one.
+                with store.transaction():
+                    store.conn.execute(
+                        "DELETE FROM filing_statement_trees WHERE document_id = ?", (doc_id,)
+                    )
             continue
 
+        if not sanitize_filed_date(str(doc["filing_date"] or "")):
+            tree["filing_date"] = ""  # only bounded above, not known
         inferred_pe = sanitize_filed_date(str(tree.get("period_end") or ""))
         if doc_family == "annual_report" and inferred_pe and inferred_pe in covered_xbrl_ends:
             if existing is not None and ex_method == "pdf_layout":

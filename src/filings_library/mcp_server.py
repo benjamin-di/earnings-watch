@@ -250,10 +250,20 @@ def create_mcp_server(
 
     @mcp.tool(title="List filings companies", annotations=read)
     @guarded
-    async def filings_list_companies() -> list[dict[str, Any]]:
-        """List companies the caller is authorized to access in the filings library."""
+    async def filings_list_companies(
+        include_peers: Annotated[
+            bool,
+            Field(
+                description="Also list companies kept for comparison that the caller does not follow."
+            ),
+        ] = False,
+    ) -> list[dict[str, Any]]:
+        """List the companies the caller follows; `followed` is false for a peer.
+
+        Any listed company, peer or not, can be named as `source_key` in the other filings tools.
+        """
         person = _require_subject()
-        return await _call_service(service.list_companies(person))
+        return await _call_service(service.list_companies(person, include_peers=include_peers))
 
     @mcp.tool(title="List filings documents", annotations=read)
     @guarded
@@ -343,8 +353,14 @@ def create_mcp_server(
             int,
             Field(description="Maximum ranked citations returned (1-200)."),
         ] = 20,
+        include_peers: Annotated[
+            bool,
+            Field(
+                description="Also search companies kept for comparison (see filings_list_companies)."
+            ),
+        ] = False,
     ) -> list[dict[str, Any]]:
-        """Search filings across the caller's authorized companies and return ranked citations."""
+        """Search filings of the companies the caller follows and return ranked citations."""
         person = _require_subject()
         results = await _call_service(
             service.search(
@@ -356,6 +372,7 @@ def create_mcp_server(
                 language=language,
                 since=since,
                 limit=clamp_limit(limit),
+                include_peers=include_peers,
             )
         )
         if public_base_url:

@@ -146,7 +146,8 @@ def iso_date_to_fiscal_period(
     fiscal_year = year if month <= fy_m else year + 1
     if form_family == "annual_report" or (elapsed == 12 and form_family != "quarterly_report"):
         return f"{fiscal_year}FY"
-    if period_scheme == "half-year" or form_family == "interim_report":
+    # An interim report of a quarterly reporter can also be on three or nine months.
+    if period_scheme == "half-year" or (form_family == "interim_report" and elapsed not in (3, 9)):
         half = 1 if elapsed <= 6 else 2
         return f"{fiscal_year}H{half}" if half == 1 else f"{fiscal_year}FY"
     quarter = min(4, (elapsed - 1) // 3 + 1)
@@ -154,7 +155,7 @@ def iso_date_to_fiscal_period(
 
 
 # Bump when a rule changes: stored documents are then labelled again.
-FISCAL_PERIOD_RULES = "2"
+FISCAL_PERIOD_RULES = "3"
 _NOT_A_PERIOD_RESULT_RE = re.compile(
     r"\bstress\s+test|\bmonthly\b|\btender\b|\bauction\b|\bbuy-?back", re.I
 )

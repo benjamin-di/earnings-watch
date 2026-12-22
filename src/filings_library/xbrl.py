@@ -73,7 +73,7 @@ STANDARD_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "net_income",
         "Net Income",
         "income",
-        ("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent"),
+        ("NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"),
     ),
     (
         "eps_diluted",
@@ -963,7 +963,7 @@ EXPANDED_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "net_income",
         "Net Income",
         "pnl",
-        ("NetIncomeLoss", "ProfitLoss", "ProfitLossAttributableToOwnersOfParent"),
+        ("NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"),
     ),
     (
         "eps_basic",

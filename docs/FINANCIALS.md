@@ -85,3 +85,20 @@ from the tables of the 6-K report, under rules that prefer a gap to a wrong figu
   year end the issuer has tagged.
 - These figures are shown as printed. They are not combined with other documents, so no fourth
   quarter and no trailing twelve months are calculated from them.
+
+## Book value of banks
+
+Tangible book value is ordinary shareholders' equity less intangible assets.
+
+- Ordinary equity leaves out minority interests and perpetual capital instruments (AT1). Where a
+  bank prints no total, it is the sum of its parts: capital, premium, reserves and the year's
+  profit, less interim dividends and treasury shares.
+- Intangible assets are the bank's own total line, or goodwill plus every other intangible line,
+  software included. If none is found, tangible book value is unknown and is not shown.
+- Net income is the part that belongs to the shareholders of the parent. The total including
+  minority owners is used only where a report tags no split.
+- Bank Comps shows the balance sheet date of each bank. After 16 months without a newer one the
+  valuation columns stay empty.
+
+A PDF table is used only if its column dates are possible and distinct. A report without a
+publication date is read by the period it is about.

@@ -111,6 +111,10 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("sources")
     p.add_argument("action", choices=["list", "show", "import", "validate", "export"])
     p.add_argument("value", nargs="?")
+    p = sub.add_parser("peers", help="Companies kept for comparison that nobody follows")
+    p.add_argument("action", choices=["list", "sync"])
+    p.add_argument("group", nargs="?")
+    p.add_argument("file", nargs="?", type=Path, help="YAML with a `sources` list")
     p = sub.add_parser("export")
     p.add_argument("kind", choices=["events", "sources", "mail"])
     p.add_argument("--legacy", action="store_true")
@@ -294,6 +298,16 @@ def execute(args, settings):
             if args.action != "show" or s.key == args.value
         ]
         return {"sources": rows}
+    if command == "peers":
+        from .peers import sync_group
+
+        catalogue = Catalogue(settings.db)
+        if args.action == "list":
+            return {"groups": catalogue.peer_groups()}
+        if not args.group or not args.file:
+            raise EarningsError("invalid_argument", "a group name and a source file are required")
+        with maintenance_lock(settings):
+            return sync_group(catalogue, args.group, yaml.safe_load(args.file.read_text()))
     if command == "export":
         from .exports import render
 

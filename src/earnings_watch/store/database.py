@@ -162,6 +162,12 @@ def _ensure_news_links_table(db: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_peer_groups_table(db: sqlite3.Connection) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS peer_group_members (group_name TEXT NOT NULL, source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, added_at TEXT NOT NULL, PRIMARY KEY(group_name, source_key))"
+    )
+
+
 def _upgrade(path: Path) -> None:
     """Explicit initialization upgrades candidate databases in one transaction."""
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
@@ -202,6 +208,7 @@ def _upgrade(path: Path) -> None:
                 "CREATE TABLE IF NOT EXISTS coverage_verdicts (source_key TEXT NOT NULL REFERENCES sources(key) ON DELETE CASCADE, fiscal_period TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL, evidence_url TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '', checked_at TEXT NOT NULL, next_retry_at TEXT NOT NULL, PRIMARY KEY(source_key, fiscal_period, slot))"
             )
             _ensure_news_links_table(db)
+            _ensure_peer_groups_table(db)
         elif version != SCHEMA:
             raise EarningsError("temporarily_unavailable", "unsupported database schema")
         db.commit()
@@ -254,6 +261,23 @@ class LibraryReader:
                 Source.model_validate_json(row[0])
                 for row in db.execute("SELECT doc FROM sources ORDER BY key")
             ]
+
+    def peer_groups(self) -> dict[str, list[str]]:
+        """Companies the operator keeps for comparison, by group. Nobody follows them."""
+        with connect(self.path) as db:
+            try:
+                rows = db.execute(
+                    "SELECT group_name, source_key FROM peer_group_members ORDER BY 1, 2"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {}  # an older database, before its next explicit initialization
+        groups: dict[str, list[str]] = {}
+        for group, key in rows:
+            groups.setdefault(group, []).append(key)
+        return groups
+
+    def peer_keys(self) -> set[str]:
+        return {key for keys in self.peer_groups().values() for key in keys}
 
     def events(self) -> list[Row]:
         with connect(self.path) as db:
@@ -412,7 +436,30 @@ class Catalogue(LibraryReader):
                 for row in db.execute("SELECT * FROM overrides")
             ]
 
-    def put_source(self, source: Source) -> None:
+    def set_peer_group(self, group: str, keys: set[str]) -> None:
+        """Replace the members of `group`; an empty set removes it. Follows never change."""
+        with connect(self.path, write=True) as db:
+            _ensure_peer_groups_table(db)
+            known = {row[0] for row in db.execute("SELECT key FROM sources")}
+            if missing := sorted(keys - known):
+                raise EarningsError("invalid_argument", f"unknown companies: {', '.join(missing)}")
+            held = {
+                row[0]
+                for row in db.execute(
+                    "SELECT source_key FROM peer_group_members WHERE group_name=?", (group,)
+                )
+            }
+            db.executemany(
+                "DELETE FROM peer_group_members WHERE group_name=? AND source_key=?",
+                [(group, key) for key in sorted(held - keys)],
+            )
+            db.executemany(
+                "INSERT INTO peer_group_members VALUES(?,?,?)",
+                [(group, key, now()) for key in sorted(keys - held)],
+            )
+
+    def put_source(self, source: Source, *, claim_requests: bool = True) -> None:
+        """Store a company; by default it also answers the open requests that name it."""
         source_exchange = source.exchange or ""
         with connect(self.path, write=True) as db:
             db.execute(
@@ -445,6 +492,8 @@ class Catalogue(LibraryReader):
                 changed_people.add(row["person"])
             for person in changed_people:
                 db.execute("UPDATE profiles SET revision=revision+1 WHERE person=?", (person,))
+            if not claim_requests:
+                return
             pending = db.execute(
                 "SELECT id,person,origin FROM follows WHERE source_key IS NULL AND (ticker=? OR (? IS NOT NULL AND json_extract(hints,'$.isin')=?)) AND (exchange='' OR exchange=?)",
                 (source.ticker, source.isin, source.isin, source_exchange),

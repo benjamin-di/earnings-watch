@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.53.0] - 2026-12-23
+
+### Added
+- Peer groups: companies kept for comparison that nobody follows. `earnings-watch peers sync GROUP FILE` sets a group's members. Peers appear in Bank Comps, in their own list on the Companies page and in the filings tools when named; they never enter a watchlist, the Latest feed, alerts, calendars, transcription or the daily research sweep. See `docs/OPERATIONS.md`.
+- Bank Comps can be limited to followed banks. A bank whose newest balance sheet is over 16 months old shows no valuation.
+- `filings_list_companies` and `filings_search` take `include_peers`.
+
+### Changed
+- Bank Comps opens from lines the worker stores after each company instead of recomputing every company on each visit.
+- A dropped request to the ESEF index is repeated twice before the index counts as silent.
+
+### Fixed
+- Reports without a publication date but with a known period are read; before, their statements were left out.
+- Shareholders' equity of banks that print no total (the Italian layout) now includes the year's profit and deducts interim dividends and treasury shares; perpetual capital instruments no longer count as ordinary equity.
+- Net income of European issuers is the shareholders' part, as in their own headlines and in US filings; before, the part of minority owners could be included, which overstated returns and understated P/E.
+- Report packages the ESEF index lists but does not deliver are asked for again and reported as missing.
+- Intangible assets under their own names (software, or beside separate goodwill) are deducted from tangible book value. When they are unknown, no tangible book value is shown; before, the full book value stood in for it.
+- A PDF table whose column dates are impossible or repeated is dropped whole, and a date in the table's title is no longer taken for a column. Nine-month or quarterly figures could be stored under the wrong period.
+- An interim report on three or nine months is no longer labelled a half or full year.
+- A bank whose balance sheet detail is still missing is valued on its newest year's profit, not its oldest.
+- Exchange rates are loaded by the scheduled market update, so valuations across currencies work.
+
+### Upgrade
+- Action required: none. The table for peers is added with the first `peers sync`.
+- Rollback: compatible with 0.52.2, which ignores peers.
+
 ## [0.52.2] - 2026-12-22
 
 ### Changed

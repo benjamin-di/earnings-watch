@@ -97,6 +97,9 @@ ESEF_IFRS_CONCEPT_MAP: dict[str, tuple[str, str, str]] = {
 }
 
 
+_OWNERS_PROFIT_CONCEPT = "ProfitLossAttributableToOwnersOfParent"
+
+
 def strip_oim_unit(raw_unit: str | None) -> str:
     """Normalize OIM unit strings (`iso4217:EUR` -> `EUR`, `iso4217:EUR/xbrli:shares` -> `EUR/shares`)."""
     cleaned = (raw_unit or "").strip()
@@ -285,6 +288,16 @@ def parse_esef_xbrl_json(
                 "filed_date": clean_filed,
             }
         )
+
+    # Net income is the shareholders' part, as in US filings and in the issuers' own headlines. The
+    # total, which includes the part of minority owners, only stands in where no split is tagged.
+    def _slot(o: dict[str, Any]) -> tuple[Any, ...]:
+        return o["fiscal_year"], o["fiscal_period"], o["duration"], o["currency"]
+
+    owners = {_slot(o) for o in observations if o["concept"].endswith(":" + _OWNERS_PROFIT_CONCEPT)}
+    observations = [
+        o for o in observations if not (o["concept"].endswith(":ProfitLoss") and _slot(o) in owners)
+    ]
 
     # Derive Net Interest Income where gross interest revenue & expense are both present and NII isn't
     existing_nii = {

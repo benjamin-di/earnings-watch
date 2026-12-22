@@ -403,7 +403,7 @@ def build_web_routes(
         document_id = request.path_params["document_id"]
         query = (request.query_params.get("q") or "").strip()
         try:
-            allowed = await service._allowed_keys(subject)
+            allowed = await service._readable_keys(subject)
 
             def _load() -> dict[str, Any] | None:
                 doc = service.store.get_document(document_id)
@@ -665,7 +665,7 @@ def build_web_routes(
                 target_scale = None
 
         try:
-            allowed = await service._allowed_keys(subject)
+            allowed = await service._readable_keys(subject)
 
             def _resolve() -> dict[str, Any] | None:
                 doc = service.store.get_document(document_id)
@@ -979,7 +979,7 @@ def build_web_routes(
         locator = (request.query_params.get("locator") or "").strip()
         query = (request.query_params.get("q") or "").strip()
         try:
-            allowed = await service._allowed_keys(subject)
+            allowed = await service._readable_keys(subject)
 
             def _load() -> dict[str, Any] | None:
                 doc = service.store.get_document(document_id)
@@ -1034,7 +1034,7 @@ def build_web_routes(
         locator = (request.query_params.get("locator") or "").strip()
         changes_only = request.query_params.get("changes_only", "1") not in ("0", "false", "False")
         try:
-            allowed = await service._allowed_keys(subject)
+            allowed = await service._readable_keys(subject)
 
             def _load() -> dict[str, Any] | None:
                 new_doc = service.store.get_document(new_id)
@@ -1264,7 +1264,7 @@ def build_web_routes(
             if req_page < 1 or req_page > 10000:
                 return _json({"error": "invalid_page"}, 400)
             try:
-                allowed = await service._allowed_keys(subject)
+                allowed = await service._readable_keys(subject)
 
                 def _load_webp() -> bytes | None:
                     from filings_library.models import ArtifactKind
@@ -1301,7 +1301,7 @@ def build_web_routes(
                 },
             )
         try:
-            allowed = await service._allowed_keys(subject)
+            allowed = await service._readable_keys(subject)
 
             def _load() -> tuple[DocumentRecord, bytes] | None:
                 doc = service.store.get_document(document_id)

@@ -26,28 +26,46 @@ class InProcessScopeResolver:
         self._settings = settings
         self._directory = directory
 
-    async def allowed_source_keys(self, person: str) -> set[str]:
+    async def _portfolio_admitted(self, subject: str) -> bool | None:
+        """Whether an admitted person may see holdings; `None` when they may see nothing."""
         from filings_library.targets_client import HubUnavailableError
 
-        subject = (person or "").strip()
         if not subject:
-            return set()
+            return None
         if self._directory is not None:
             try:
                 info = await self._directory.resolve(subject)
             except EarningsError as exc:
                 if exc.code == "unauthorized":
-                    return set()
+                    return None
                 raise HubUnavailableError("identity directory unavailable") from exc
             except Exception as exc:
                 raise HubUnavailableError("identity directory unavailable") from exc
             if not info.get("admitted") or info.get("disabled"):
-                return set()
-            portfolio_admitted = bool(info.get("portfolio_admitted") is True)
-        elif self._settings.directory_required:
+                return None
+            return bool(info.get("portfolio_admitted") is True)
+        if self._settings.directory_required:
             raise HubUnavailableError("identity directory required but unconfigured")
-        else:
-            portfolio_admitted = True
+        return True
+
+    async def peer_source_keys(self, person: str) -> set[str]:
+        """Companies kept for comparison: public, and the same for every admitted person."""
+        from filings_library.targets_client import HubUnavailableError
+
+        if await self._portfolio_admitted((person or "").strip()) is None:
+            return set()
+        try:
+            return await asyncio.to_thread(LibraryReader(self._settings.db).peer_keys)
+        except Exception as exc:
+            raise HubUnavailableError(f"earnings catalogue unavailable: {exc}") from exc
+
+    async def allowed_source_keys(self, person: str) -> set[str]:
+        from filings_library.targets_client import HubUnavailableError
+
+        subject = (person or "").strip()
+        portfolio_admitted = await self._portfolio_admitted(subject)
+        if portfolio_admitted is None:
+            return set()
 
         def _load_keys() -> set[str]:
             library = LibraryReader(self._settings.db)

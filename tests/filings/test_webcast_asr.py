@@ -433,7 +433,10 @@ async def test_stage_single_file_byterange_hls_rewrites_and_rejects_cross_host(
 
 
 @pytest.mark.asyncio
-async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path: Path) -> None:
+@pytest.mark.parametrize("followed", [True, False])
+async def test_sync_once_transcribes_webcasts_of_followed_companies_only(
+    tmp_path: Path, followed: bool
+) -> None:
     store = FilingsStore(tmp_path / "filings.sqlite3")
     cas = ContentAddressedStore(tmp_path)
 
@@ -449,6 +452,7 @@ async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path:
                         "ticker": "EXM",
                         "exchange": "XNYS",
                         "name": "Example Corp",
+                        "followed": followed,
                         "ir_urls": {},
                         "verified_documents": [],
                         "ir_assets": [
@@ -519,6 +523,9 @@ async def test_sync_once_enqueues_and_transcribes_webcast_when_enabled(tmp_path:
         transcriber=fake_transcriber,
     )
     assert res.errors == []
+    if not followed:
+        assert res.transcriptions_queued == res.transcriptions_completed == 0
+        return
     assert res.transcriptions_queued == 1
     assert res.transcriptions_completed == 1
     docs = {d.external_id: d for d in store.list_documents({"example-corp"})}

@@ -26,12 +26,21 @@ class _Index:
     def __init__(self) -> None:
         self.asked: list[str] = []
         self.up = True
+        self.drops = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.asked.append(request.url.params["filter[entity.identifier]"])
+        if self.drops:
+            self.drops -= 1
+            raise httpx.ConnectError("closed", request=request)
         if not self.up:
             raise httpx.ReadTimeout("slow", request=request)
         return httpx.Response(200, json=LISTING)
+
+
+@pytest.fixture(autouse=True)
+def _no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("filings_library.esef_listing._WAITS_BEFORE_REPEATING", (0.0, 0.0))
 
 
 async def _ask(index: _Index, store: FilingsStore | None, lei: str, at: datetime) -> Any:
@@ -60,9 +69,18 @@ async def test_a_silent_index_is_left_alone_for_an_hour(tmp_path) -> None:
     for lei in ("B", "C", "D"):
         with pytest.raises(EsefIndexUnavailableError):
             await _ask(index, store, lei, later + timedelta(minutes=5))
-    assert index.asked == ["A", "A"]
+    assert index.asked == ["A", "A", "A", "A"]  # one answer, then three tries before resting
     index.up = True
     assert await _ask(index, store, "B", later + timedelta(minutes=61))
+    store.close()
+
+
+async def test_a_dropped_request_is_repeated_not_taken_for_silence(tmp_path) -> None:
+    store, index = FilingsStore(tmp_path / "f.sqlite3"), _Index()
+    index.drops = 2
+    assert await _ask(index, store, "A", NOW)
+    assert await _ask(index, store, "B", NOW)
+    assert index.asked == ["A", "A", "A", "B"]
     store.close()
 
 

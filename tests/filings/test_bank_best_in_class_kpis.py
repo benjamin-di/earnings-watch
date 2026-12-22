@@ -851,3 +851,30 @@ assert.ok(html.includes("Capital, Ratios &amp; Valuation"), "Bank ratios label s
 assert.ok(ratiosIdx > 0 && cfIdx > ratiosIdx, "Bank subtab order should place Ratios before Cash Flow on first paint");
 """
     _run_node(script)
+
+
+def test_valuation_takes_the_newest_year_without_a_balance_sheet_tree() -> None:
+    obs = [
+        o
+        for year, profit in ((2023, 300e6), (2024, 200e6), (2025, 100e6))
+        for o in (
+            _obs("net_income", year, "FY", "12M", profit, f"{year}-12-31"),
+            _obs(
+                "stockholders_equity", year, "FY", "instant", 2e9, f"{year}-12-31", statement="bs"
+            ),
+            _obs(
+                "cost_to_income",
+                year,
+                "FY",
+                "12M",
+                profit / 1e7,
+                f"{year}-12-31",
+                statement="capital",
+            ),
+        )
+    ]
+    inputs = build_financial_statements(obs, periodicity="combined", template="bank")[
+        "valuation_inputs"
+    ]
+    assert (inputs["net_income_period"], inputs["net_income"]) == ("FY2025", 100e6)
+    assert inputs["bs_period"] == "FY2025"

@@ -850,6 +850,10 @@ class FilingsStore:
             return None
         return self._row_to_company(row)
 
+    def company_keys(self) -> list[str]:
+        rows = self._conn.execute("SELECT source_key FROM companies ORDER BY source_key")
+        return [str(row["source_key"]) for row in rows.fetchall()]
+
     def list_companies(self, allowed_source_keys: Collection[str]) -> list[CompanyTarget]:
         allowed = sorted(set(allowed_source_keys))
         if not allowed:

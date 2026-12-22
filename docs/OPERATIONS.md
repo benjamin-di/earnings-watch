@@ -134,3 +134,31 @@ retirement. Original mail markers and pending effects remain preserved. Treat
 these as read-only compatibility projections. Roll back using the original
 stopped snapshot and matching legacy image, rather than resuming the old writer
 against new calendar fingerprints or partially reconciled effects.
+
+## Peer groups
+
+A peer is a company kept for comparison that nobody follows. Peers are the same for every admitted
+person and come from public filings only.
+
+```console
+earnings-watch peers sync banks peers.yaml   # make the group exactly what the file lists
+earnings-watch peers list
+```
+
+The file has a `sources` list in the format of `sources import`; an entry can also be only
+`key: name` for a company the catalogue already knows. A company that someone follows keeps its own
+definition, and a key that belongs to another company is refused. An empty list removes the group.
+The companies themselves stay in the catalogue. Importing a peer never answers someone's open
+request for a company.
+
+| Place | Peers |
+|---|---|
+| Bank Comps, a company's own page, filings tools with a named company | yes |
+| Company list and search across companies | on request |
+| Watchlist, Latest, alerts, digests, calendars | no |
+| Research sweep, transcription | no |
+
+The filings worker handles followed companies first. Then it spends at most 15 minutes per pass on
+peers, longest waiting first, and asks each at most twice a day. A peer whose source did not answer
+is asked again after an hour. Peers keep three years of reports, no webcasts, and use at most half
+of the storage limit.

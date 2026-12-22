@@ -2373,10 +2373,14 @@ def build_ratios_and_valuation_inputs(
 
         bank_val_inputs: dict[str, Any] | None = None
         if latest_bridge is not None:
+            # Without a balance sheet tree the display order is oldest first.
+            newest_first = sorted(
+                ratios_periods, key=lambda p: (p == "LTM", _period_sort_key(p)), reverse=True
+            )
             bp = str(latest_bridge.get("bs_period") or "")
             latest_ni: float | None = None
             latest_ni_period: str | None = None
-            for p_cand in ratios_periods:
+            for p_cand in newest_first:
                 if _is_annual_or_ltm(p_cand) and _val("net_income", p_cand) is not None:
                     latest_ni = _val("net_income", p_cand)
                     latest_ni_period = p_cand
@@ -2415,7 +2419,7 @@ def build_ratios_and_valuation_inputs(
             if cet1_cap is None and cet1_rat is not None and rwa_v is not None and rwa_v > 0:
                 cet1_cap = round((cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * rwa_v, 2)
             if cet1_rat is None:
-                for p_cand in ratios_periods:
+                for p_cand in newest_first:
                     if _val("cet1_ratio", p_cand) is not None:
                         cet1_rat = _val("cet1_ratio", p_cand)
                         latest_cet1_period = p_cand
@@ -2442,7 +2446,7 @@ def build_ratios_and_valuation_inputs(
             foreseeable_v = abs(foreseeable_raw) if foreseeable_raw is not None else None
             mda_raw = _same_date_capital("cet1_mda_requirement")
             if mda_raw is None:
-                for p_cand in ratios_periods:
+                for p_cand in newest_first:
                     if _val("cet1_mda_requirement", p_cand) is not None:
                         mda_raw = _val("cet1_mda_requirement", p_cand)
                         break
@@ -2467,7 +2471,7 @@ def build_ratios_and_valuation_inputs(
             def _latest_aq(m_dict: dict[str, dict[str, Any]]) -> float | None:
                 if bp in m_dict:
                     return float(m_dict[bp]["val"])
-                for p_cand in ratios_periods:
+                for p_cand in newest_first:
                     if p_cand in m_dict:
                         return float(m_dict[p_cand]["val"])
                 return None
@@ -2482,7 +2486,7 @@ def build_ratios_and_valuation_inputs(
             latest_roe_cell = roe_vals.get(latest_ni_period) if latest_ni_period else None
             diluted_sh = _val("diluted_shares", latest_ni_period) if latest_ni_period else None
             if diluted_sh is None:
-                for p_cand in ratios_periods:
+                for p_cand in newest_first:
                     if _val("diluted_shares", p_cand) is not None:
                         diluted_sh = _val("diluted_shares", p_cand)
                         break
@@ -2497,7 +2501,8 @@ def build_ratios_and_valuation_inputs(
                 "at1_in_parent_equity": latest_bridge.get("at1_in_parent_equity"),
                 "book_value": latest_bridge.get("book_value"),
                 "intangibles": latest_bridge.get("intangibles"),
-                "tangible_book_value": latest_bridge.get("tangible_book_value"),
+                "tangible_book_value": latest_bridge.get("tangible_book_value")
+                or (tbv_vals[bp]["val"] if bp in tbv_vals else None),
                 "cet1_capital": cet1_cap,
                 "latest_cet1_capital": latest_cet1_cap,
                 "latest_cet1_period": latest_cet1_period,
@@ -3083,6 +3088,85 @@ def compute_corporate_valuation(
     }
 
 
+_NAMED_INTANGIBLE = re.compile(
+    r"computer\s?software|^software|\bsoftware\b|softwareund|intangible|immater", re.IGNORECASE
+)
+
+
+_ORDINARY_EQUITY_PARTS = frozenset(
+    {
+        "issuedcapital",
+        "sharecapital",
+        "sharepremium",
+        "sharepremiumreserve",
+        "reserves",
+        "retainedearnings",
+        "otherreserves",
+        "otherreservesother",
+        "altreriserve",
+        "riservedavalutazione",
+    }
+)
+# Reduce equity whichever way they are printed: XBRL states them as positive amounts.
+_EQUITY_DEDUCTIONS = frozenset(
+    {
+        "treasuryshares",
+        "interimdividend",
+        "interimdividends",
+        "advancedividends",
+        "advanceddividends",
+    }
+)
+
+
+_YEARS_RESULT_RE = re.compile(
+    r"(?:net\s+)?(?:profit|income|loss|result)(?:\s*/?\s*\(?(?:loss|profit)\)?)?"
+    r"(?:\s+(?:for|of)\s+the\s+(?:financial\s+)?(?:year|period))?"
+)
+
+
+def _equity_part(
+    concept: str, local: str, label: str, value: float
+) -> tuple[Literal["ordinary", "at1"], float] | None:
+    """What a balance sheet line adds to shareholders' equity in the layout of Italian banks.
+
+    Workbooks and PDFs name the line in its label ("155. Interim dividend (-)"), XBRL in its
+    concept. The year's profit and the interim dividend are parts of equity like the reserves.
+    """
+    plain = re.sub(r"^\d{2,3}\.\s*|\s*\([-+/\u2212\u2013\s]+\)$", "", label).strip()
+    names = {local, re.sub(r"[^a-z]", "", plain)}
+    if names & _EQUITY_DEDUCTIONS:
+        return "ordinary", -abs(value)
+    if names & {"equityinstruments", "equityinstrument"} and ":assets:" not in concept:
+        return "at1", abs(value)
+    if (
+        names & _ORDINARY_EQUITY_PARTS
+        or "200_net_income" in concept
+        or "200_profit" in concept
+        or _YEARS_RESULT_RE.fullmatch(plain)
+        or any(name.startswith("valuationreserve") for name in names)
+        or re.fullmatch(r"(?:total)?profit(?:and|or)?lossattributabletoownersofparent", local)
+    ):
+        return "ordinary", value
+    return None
+
+
+def _is_beside_parent_equity(
+    gaps: Sequence[float], other_income: Sequence[float], total: float
+) -> bool:
+    """Whether what is missing between the parent line and total equity is ordinary equity too.
+
+    It is when it reduces equity, or equals a printed line of accumulated other comprehensive
+    income. An unexplained addition is another holder's capital and stays out.
+    """
+    slack = 0.005 * total
+    if min(map(abs, gaps)) <= slack:
+        return False
+    return max(gaps) < -slack or any(
+        abs(gap - line) <= slack for gap in gaps for line in other_income if line
+    )
+
+
 def extract_bank_equity_bridge_from_bs_tree(
     bs_payload: Mapping[str, Any] | None,
 ) -> dict[str, dict[str, Any]]:
@@ -3117,10 +3201,14 @@ def extract_bank_equity_bridge_from_bs_tree(
         intang_combined: float | None = None
         goodwill_only: float | None = None
         other_intang: float | None = None
+        named_intang: dict[str, float] = {}
+        intang_subtotal = 0.0
         bs_loans: float | None = None
         bs_cc_recv: float | None = None
         # Component sum fallback for Italian ESEF/PDF balance sheets without a top-level Total Equity line
         ord_components: list[float] = []
+        part_at1: float | None = None
+        other_income: list[float] = []
         ccy = default_ccy
 
         for r in rows:
@@ -3204,6 +3292,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                 or "non-controlling interest" in lbl
                 or "noncontrolling interest" in lbl
                 or "minority interest" in lbl
+                or "minority shareholders" in lbl
             ):
                 if nci is None:
                     nci = abs(val)
@@ -3216,15 +3305,18 @@ def extract_bank_equity_bridge_from_bs_tree(
                     "otherequityinterest",
                     "otherequityowners",
                     "additionalequitycomponent",
+                    "additionalequityinstruments",
                     "otherequityinstrumentsissued",
                     "strumentidicapitale",
                 )
                 or "additional-equity-components" in concept
                 or "140_equity_instruments" in concept
                 or "additional equity component" in lbl
+                or "additional equity instrument" in lbl
                 or "other equity interest" in lbl
                 or "other equity owners" in lbl
                 or "other equity instruments issued" in lbl
+                or (lbl == "other equity instruments" and ":equity:" in concept)
                 or "additional tier 1" in lbl
                 or (
                     re.search(r"\bat1\b", lbl)
@@ -3239,6 +3331,11 @@ def extract_bank_equity_bridge_from_bs_tree(
             if re.search(r"\btangible\b", lbl) and "intangible" in lbl:
                 continue
             if "tangibleandintangible" in local:
+                continue
+            if local == "intangibleassetsotherthangoodwill":
+                # Labelled "Intangible assets" by issuers who show goodwill on its own line.
+                if other_intang is None:
+                    other_intang = abs(val)
                 continue
             if (
                 local == "intangibleassetsandgoodwill"
@@ -3262,46 +3359,39 @@ def extract_bank_equity_bridge_from_bs_tree(
                 if goodwill_only is None:
                     goodwill_only = abs(val)
                 continue
-            if local == "intangibleassetsotherthangoodwill":
-                if other_intang is None:
-                    other_intang = abs(val)
+            # Software, licences and the like under their own name, as Greek and Austrian banks do.
+            if _NAMED_INTANGIBLE.search(f"{local} {lbl}") and not re.search(
+                r"of which|tax|amorti[sz]ation|impairment|property|equipment|premises", lbl
+            ):
+                generic = re.search(r"intangible|immater", f"{local} {lbl}") is not None
+                if generic and lbl.startswith("total") and "other intangible" in lbl:
+                    if "goodwill" in lbl:
+                        intang_combined = abs(val) if intang_combined is None else intang_combined
+                    else:
+                        # The total of the lines above it, goodwill apart.
+                        named_intang = {concept or lbl: abs(val)}
+                elif generic and lbl.startswith("total"):
+                    intang_combined = abs(val) if intang_combined is None else intang_combined
+                elif generic:
+                    named_intang[concept or lbl] = intang_subtotal = abs(val)
+                elif abs(val) > intang_subtotal:
+                    named_intang[concept or lbl] = abs(val)
+                else:
+                    # Software below an intangibles line that can hold it is a part of that line.
+                    intang_subtotal -= abs(val)
                 continue
 
-            # 7. Ordinary equity components (for Italian ESEF/PDF fallback when no Total Equity row)
-            if (
-                local
-                in (
-                    "issuedcapital",
-                    "sharepremium",
-                    "retainedearnings",
-                    "otherreserves",
-                    "otherreservesother",
-                    "riservedavalutazione",
-                    "altreriserve",
-                    "treasuryshares",
-                )
-                or any(
-                    k in concept
-                    for k in (
-                        "120_valuation_reserves",
-                        "150_reserves",
-                        "160_share_premium",
-                        "170_share_capital",
-                        "180_treasury_shares",
-                        "200_net_income",
-                        "200_profit",
-                    )
-                )
-                or lbl
-                in (
-                    "valuation reserves",
-                    "reserves",
-                    "share capital",
-                    "share premium",
-                    "treasury shares",
-                )
-            ):
-                ord_components.append(val)
+            if "comprehensiveincome" in re.sub(r"[^a-z]", "", f"{local} {lbl}"):
+                other_income.append(val)
+
+            # 7. Ordinary equity by its parts, for the Italian layout, which prints no total
+            part = _equity_part(concept, local, lbl, val)
+            if part is not None:
+                kind, amount = part
+                if kind == "at1":
+                    part_at1 = amount if part_at1 is None else part_at1
+                else:
+                    ord_components.append(amount)
 
         nci_val = nci if nci is not None else 0.0
         at1_val = at1 if at1 is not None else 0.0
@@ -3313,6 +3403,23 @@ def extract_bank_equity_bridge_from_bs_tree(
             at1_in_parent = False
             if total_eq is None:
                 total_eq = round(book_val + at1_val + nci_val, 2)
+        elif (
+            parent_eq is not None
+            and total_eq is not None
+            and _is_beside_parent_equity(
+                [
+                    total_eq - parent_eq - minority - part
+                    for minority in (nci_val, -nci_val)  # losses can turn it negative
+                    for part in (0.0, at1_val)
+                ],
+                other_income,
+                abs(total_eq),
+            )
+        ):
+            # The "parent" line is not all of it: Spanish banks tag shareholders' funds that way
+            # and show accumulated other comprehensive income beside them.
+            at1_in_parent = False
+            book_val = total_eq - nci_val - at1_val
         elif parent_eq is not None and total_eq is not None:
             if at1_val > 0:
                 err_excl = abs((parent_eq + at1_val + nci_val) - total_eq)
@@ -3333,6 +3440,7 @@ def extract_bank_equity_bridge_from_bs_tree(
             book_val = parent_eq
             total_eq = round(parent_eq + nci_val, 2)
         elif ord_components:
+            at1_val = at1_val or part_at1 or 0.0
             book_val = round(sum(ord_components), 2)
             total_eq = round(book_val + at1_val + nci_val, 2)
             at1_in_parent = False
@@ -3343,10 +3451,12 @@ def extract_bank_equity_bridge_from_bs_tree(
         intang_val: float | None = None
         if intang_combined is not None:
             intang_val = intang_combined
-        elif goodwill_only is not None or other_intang is not None:
-            intang_val = (goodwill_only or 0.0) + (other_intang or 0.0)
+        elif goodwill_only is not None or other_intang is not None or named_intang:
+            named = sum(named_intang.values()) if other_intang is None else 0.0
+            intang_val = (goodwill_only or 0.0) + (other_intang or 0.0) + named
 
-        tbv_val = round(book_val - intang_val, 2) if intang_val is not None else round(book_val, 2)
+        # Without its intangibles a book value is not a tangible one: say nothing.
+        tbv_val = round(book_val - intang_val, 2) if intang_val is not None else None
         total_cust_credit: float | None = None
         if bs_cc_recv is not None and bs_loans is not None:
             total_cust_credit = round(bs_loans + bs_cc_recv, 2)

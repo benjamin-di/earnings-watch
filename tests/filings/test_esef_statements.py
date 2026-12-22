@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 import httpx
+import pytest
 
 from filings_library.cas import ContentAddressedStore
 from filings_library.esef_statements import (
@@ -789,3 +790,58 @@ def test_sync_esef_prunes_stale_sibling_tree_for_same_period(tmp_path: Path) -> 
     )
     remaining = [m["document_id"] for m in store.list_filing_statement_trees("synth-prune-bank")]
     assert remaining == ["doc-en"]
+
+
+def test_sync_esef_says_which_statements_did_not_arrive(tmp_path: Path) -> None:
+    """A package the index does not deliver is asked for twice and then reported, not passed over."""
+    from filings_library.esef_statements import EsefPackageUnavailableError
+
+    store = FilingsStore(tmp_path / "filings.sqlite")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    comp = CompanyTarget(source_key="bank", ticker="B", name="B", lei="JU1U6S0PRUNE00000000")
+    store.upsert_company(comp)
+    facts = json.dumps(_ESEF_COMPACT_FACTS).encode("utf-8")
+    fxo = "JU1U6S0PRUNE00000000-2025-12-31-ESEF-IT-0"
+    store.upsert_esef_json_cache(
+        fxo, "bank", period_end="2025-12-31", facts_sha256=cas.put_bytes(facts), fact_count=3
+    )
+    store.upsert_document(
+        DocumentRecord(
+            document_id="doc",
+            source_key="bank",
+            adapter=SourceAdapter.ESEF_XBRL,
+            external_id=fxo,
+            form_type="ESEF",
+            form_family=FormFamily.ANNUAL_REPORT,
+            title="2025 Annual Report",
+            filing_date="2026-03-10",
+            period_end="2025-12-31",
+            language="it",
+            source_url="https://filings.xbrl.org/test/doc.xhtml",
+            source_sha256=cas.put_bytes(facts),
+            source_mime="application/xhtml+xml",
+            source_bytes=len(facts),
+        )
+    )
+    package = {"fxo_id": fxo, "period_end": "2025-12-31", "package_url": "/x/report.zip"}
+    asked: list[str] = []
+
+    def index(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/filings":
+            return httpx.Response(200, json={"data": [{"id": "1", "attributes": package}]})
+        asked.append(request.url.path)
+        raise httpx.ConnectError("closed", request=request)
+
+    with pytest.raises(EsefPackageUnavailableError, match="2025-12-31"):
+        asyncio.run(
+            sync_esef_statement_trees_for_company(
+                comp,
+                store,
+                cas,
+                transport=httpx.MockTransport(index),
+                resolver=lambda host, port: ["93.184.216.34"],
+                min_interval_seconds=0.0,
+            )
+        )
+    assert len(asked) == 2
+    store.close()

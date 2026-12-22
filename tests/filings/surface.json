@@ -7,10 +7,16 @@
         "open_world_hint": false,
         "read_only_hint": true
       },
-      "description": "List companies the caller is authorized to access in the filings library.",
+      "description": "List the companies the caller follows; `followed` is false for a peer.\n\nAny listed company, peer or not, can be named as `source_key` in the other filings tools.",
       "input_schema": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "include_peers": {
+            "default": false,
+            "description": "Also list companies kept for comparison that the caller does not follow.",
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "meta": {
@@ -138,7 +144,7 @@
         "open_world_hint": false,
         "read_only_hint": true
       },
-      "description": "Search filings across the caller's authorized companies and return ranked citations.",
+      "description": "Search filings of the companies the caller follows and return ranked citations.",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -184,6 +190,11 @@
               "other"
             ],
             "type": "string"
+          },
+          "include_peers": {
+            "default": false,
+            "description": "Also search companies kept for comparison (see filings_list_companies).",
+            "type": "boolean"
           },
           "language": {
             "description": "Optional ISO-639 language code filter (e.g. en, zh).",

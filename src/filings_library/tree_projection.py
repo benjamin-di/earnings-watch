@@ -105,7 +105,7 @@ _PNL_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"^(?:net\s+\(?(?:income|profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit|income)\)?)?|"
-            r"\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+for\s+the\s+(?:year(?:\s*/\s*period)?|period))$",
+            r"(?:\d{3}\.\s*)?\(?(?:profit|loss)\)?(?:\s*/?\s*\(?(?:loss|profit)\)?)?\s+(?:for|of)\s+the\s+(?:year(?:\s*/\s*period)?|period))$",
             re.I,
         ),
         "net_income",
