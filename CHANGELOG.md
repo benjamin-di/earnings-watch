@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.53.1] - 2026-12-23
+
+### Fixed
+- The parts of a line that covers buildings, equipment and intangible assets together no longer count as intangible assets.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.0.
+
 ## [0.53.0] - 2026-12-23
 
 ### Changed

@@ -265,6 +265,16 @@ def test_intangibles_are_counted_once_and_in_full(lines, intangibles) -> None:
     assert bridge["tangible_book_value"] == 1000.0 - intangibles
 
 
+def test_a_line_shared_with_buildings_says_nothing_about_intangibles() -> None:
+    shared = "databook:bs:assets:property-equipment-and-intangible-assets"
+    bridge = _bridge(
+        (shared, "Property, equipment and intangible assets", 182.0),
+        (f"{shared}__assets-owned", "Assets owned", 172.0),
+        (f"{shared}__rights-of-use", "Rights of use acquired under leases", 10.0),
+    )
+    assert bridge["intangibles"] is None and bridge["tangible_book_value"] is None
+
+
 def test_unknown_intangibles_leave_tangible_book_unknown() -> None:
     bridge = _bridge()
     assert bridge["book_value"] == 1000.0

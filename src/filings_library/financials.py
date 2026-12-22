@@ -3360,8 +3360,11 @@ def extract_bank_equity_bridge_from_bs_tree(
                     goodwill_only = abs(val)
                 continue
             # Software, licences and the like under their own name, as Greek and Austrian banks do.
+            # A workbook's sub-lines carry their parent's name: "Assets owned" below "Property,
+            # equipment and intangible assets" is no intangible either.
             if _NAMED_INTANGIBLE.search(f"{local} {lbl}") and not re.search(
-                r"of which|tax|amorti[sz]ation|impairment|property|equipment|premises", lbl
+                r"of which|tax|amorti[sz]ation|impairment|property|equipment|premises",
+                f"{local} {lbl}",
             ):
                 generic = re.search(r"intangible|immater", f"{local} {lbl}") is not None
                 if generic and lbl.startswith("total") and "other intangible" in lbl:
