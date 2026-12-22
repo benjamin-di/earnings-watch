@@ -25,6 +25,7 @@ from filings_library.databook_extract import (
     _should_skip_sheet,
     _slugify,
     detect_sheet_scale_and_currency,
+    sheet_scale,
     parse_period_column_header,
 )
 from filings_library.financials import sanitize_filed_date
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-DATABOOK_TREE_EXTRACTOR_VERSION = "databook-stmts-3"
+DATABOOK_TREE_EXTRACTOR_VERSION = "databook-stmts-4"
 
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _BS_TOTAL_RE = re.compile(
@@ -235,7 +236,8 @@ def _extract_databook_pnl_block(
     if not grid:
         return None
 
-    scale, _dec, detected_ccy = detect_sheet_scale_and_currency(grid)
+    _caption, _dec, detected_ccy = detect_sheet_scale_and_currency(grid)
+    scale = sheet_scale(ws, grid)
     currency = detected_ccy or default_currency or "EUR"
     locator = f"section:sheet-{_slugify(pnl_name)}"
     clean_filed = sanitize_filed_date(filing_date)
@@ -449,7 +451,8 @@ def _extract_databook_bs_block(
     if not grid:
         return None
 
-    scale, _dec, detected_ccy = detect_sheet_scale_and_currency(grid)
+    _caption, _dec, detected_ccy = detect_sheet_scale_and_currency(grid)
+    scale = sheet_scale(ws, grid)
     currency = detected_ccy or default_currency or "EUR"
     locator = f"section:sheet-{_slugify(bs_name)}"
 

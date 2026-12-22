@@ -2056,3 +2056,16 @@ mark.proof-hit {
   background: var(--raised);
   font-weight: 600;
 }
+
+/* Segment, product and region tables */
+.seg-block { margin: 0 0 24px; }
+.seg-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0 6px; }
+.seg-head h3 { margin: 0; font-size: 14px; }
+.seg-table tbody .seg-label, .seg-table tfoot th:first-child { position: static; background: none; font-size: 12px; color: var(--ink); font-weight: 500; }
+.seg-table .seg-subtotal .seg-label, .seg-table .seg-subtotal td { font-weight: 700; }
+.seg-table tbody .seg-nested { padding-left: 26px; }
+.seg-table .seg-reconciling, .seg-table .seg-detail { color: var(--ink-3); }
+.seg-table tfoot th, .seg-table tfoot td { border-top: 2px solid var(--rule); font-weight: 700; }
+.seg-sub { display: block; font-size: 10.5px; font-weight: 400; color: var(--ink-3); }
+.seg-sub.pos { color: var(--ok); }
+.seg-sub.neg { color: var(--bad); }

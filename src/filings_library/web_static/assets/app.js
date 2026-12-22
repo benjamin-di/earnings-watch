@@ -2464,6 +2464,80 @@ export function renderAsReportedErrorBannerHtml(errorMsg) {
   return `<div class="xbrl-inline-bar" role="alert"><div class="doc-sub" style="color:var(--warn, #d97706);">As-reported statements unavailable (${esc(errorMsg)}) — showing standardized summary</div><div class="toolbar-actions"><button type="button" class="btn btn-xs" id="retry-as-reported-btn">Retry</button></div></div>`;
 }
 
+function segmentShade(delta) {
+  return delta === null || delta === undefined ? "" : delta >= 0 ? "pos" : "neg";
+}
+
+/** Tables of revenue and profit by segment, product and region, with share, growth and tie-out. */
+export function renderSegmentsPaneHtml(segments, { order = "asc" } = {}) {
+  const blocks = Array.isArray(segments?.blocks) ? segments.blocks : [];
+  if (!blocks.length) {
+    return `<div class="empty-state">This issuer reports no segment breakdown for this period type.</div>`;
+  }
+  return blocks
+    .map((block) => {
+      const periods = order === "desc" ? [...block.periods] : [...block.periods].reverse();
+      const isRevenue = block.metric === "revenue";
+      const heading = `${block.title} · ${isRevenue ? "Revenue" : "Operating income"}`;
+      const newest = block.periods[0];
+      const rows = block.rows
+        .filter((r) => periods.some((p) => r.values[p]))
+        .map((r) => {
+          const nested = r.level ? " seg-nested" : "";
+          const cells = periods
+            .map((p) => {
+              const cell = r.values[p];
+              if (!cell) return `<td class="num">—</td>`;
+              const sub = isRevenue ? cell.yoy_pct : cell.margin_pct;
+              const subText =
+                sub === null || sub === undefined
+                  ? ""
+                  : isRevenue
+                    ? `${sub >= 0 ? "+" : ""}${sub.toFixed(1)}%`
+                    : `${sub.toFixed(1)}% margin`;
+              const share =
+                isRevenue && cell.share_pct !== undefined ? `${cell.share_pct.toFixed(1)}% of revenue` : "";
+              return `<td class="num" title="${esc(share)}">${esc(formatNumber(cell.val, block.unit))}${subText ? `<span class="seg-sub ${isRevenue ? segmentShade(sub) : ""}">${esc(subText)}</span>` : ""}</td>`;
+            })
+            .join("");
+          return `<tr class="seg-${esc(r.role)}"><th scope="row" class="seg-label${nested}">${esc(r.label)}</th>${cells}</tr>`;
+        })
+        .join("");
+      const totals = periods
+        .map((p) => `<td class="num">${block.totals[p] === undefined ? "—" : esc(formatNumber(block.totals[p], block.unit))}</td>`)
+        .join("");
+      const open = periods.filter((p) => !block.checks[p]?.ties);
+      const derived = periods.filter((p) => block.checks[p]?.derived);
+      const regrouped = periods.filter((p) => block.checks[p]?.regrouped);
+      const notes = [
+        open.length
+          ? `The lines do not add up to the reported total in ${open.join(", ")}: the issuer leaves part of it unallocated.`
+          : regrouped.length
+            ? ""
+            : "All lines add up to the reported total.",
+        regrouped.length ? `${regrouped.join(", ")} used a different grouping, shown here in the newest one.` : "",
+        derived.length ? `${derived.join(", ")} calculated as full year minus nine months.` : "",
+      ].filter(Boolean);
+      const source = block.document_ids?.[newest];
+      return `
+        <section class="seg-block">
+          <div class="seg-head">
+            <h3>${esc(heading)}</h3>
+            ${source ? `<button type="button" class="btn btn-xs" data-jump-doc="${esc(source)}">Source filing ${esc(newest)}</button>` : ""}
+          </div>
+          <div class="table-scroll">
+            <table class="fin-table seg-table">
+              <thead><tr><th scope="col">${esc({ segment: "Segment", product: "Product", region: "Region" }[block.axis] || "")}</th>${periods.map((p) => `<th scope="col" class="num">${esc(p)}</th>`).join("")}</tr></thead>
+              <tbody>${rows}</tbody>
+              <tfoot><tr><th scope="row">Reported total</th>${totals}</tr></tfoot>
+            </table>
+          </div>
+          <p class="doc-sub">${esc(notes.join(" "))}</p>
+        </section>`;
+    })
+    .join("");
+}
+
 export function renderCompanyFinancialsPaneHtml({
   activeComp = null,
   selectedCompany = "",
@@ -2522,6 +2596,7 @@ export function renderCompanyFinancialsPaneHtml({
             <button type="button" class="pill ${subtab === "pnl" ? "active" : ""}" data-fin-subtab="pnl">Income Statement</button>
             <button type="button" class="pill ${subtab === "bs" ? "active" : ""}" data-fin-subtab="bs">Balance Sheet</button>
             ${!isBank ? `<button type="button" class="pill ${subtab === "cf" ? "active" : ""}" data-fin-subtab="cf">Cash Flow</button>` : ""}
+            ${ar?.has_segments || subtab === "segments" ? `<button type="button" class="pill ${subtab === "segments" ? "active" : ""}" data-fin-subtab="segments">Segments</button>` : ""}
           `
           : ""
       }
@@ -2552,6 +2627,17 @@ export function renderCompanyFinancialsPaneHtml({
         <button type="button" class="btn btn-xs${periodicity === "quarterly" ? " btn-primary" : ""}" data-ar-periodicity="quarterly">${interimLabel}</button>
       </div>
     `;
+    if (subtab === "segments" && ar) {
+      return `
+        ${subtabsHtml}
+        ${arErrorBanner}
+        <div class="xbrl-inline-bar">
+          <div class="doc-sub">Segments, products and regions as tagged in SEC filings</div>
+          <div class="toolbar-actions">${periodicityToggleHtml}${orderToggleHtml}</div>
+        </div>
+        ${renderSegmentsPaneHtml(ar.segments, { order: normOrder })}
+      `;
+    }
     if (ar && ar.has_as_reported) {
       const cfMode = arCfMode || "ytd";
       const metricMode =

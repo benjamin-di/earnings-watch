@@ -610,7 +610,9 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
 
     store, _cas = _open_store_and_cas(args.data_dir)
     try:
-        clauses = ["form_family IN ('current_report', 'results_release')"]
+        clauses = [
+            "(form_family IN ('current_report', 'results_release') OR form_type LIKE '6-K%')"
+        ]
         params: list[Any] = []
         if args.source_key:
             clauses.append("source_key = ?")
@@ -698,11 +700,7 @@ def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
 
 
 def _cmd_backfill_statements(args: argparse.Namespace) -> int:
-    from filings_library.databook_extract import (
-        compute_databook_signature,
-        extract_databook_observations,
-        infer_default_databook_mapping,
-    )
+    from filings_library.databook_sync import sync_databook_observations_for_company
     from filings_library.databook_statements import sync_databook_statement_trees_for_company
     from filings_library.esef_statements import sync_esef_statement_trees_for_company
     from filings_library.html_statements import sync_html_statement_trees_for_company
@@ -757,47 +755,7 @@ def _cmd_backfill_statements(args: argparse.Namespace) -> int:
                 # Backfill databook Balance Sheet tree + standardized Group observations
                 try:
                     n_comp += sync_databook_statement_trees_for_company(comp, store, cas)
-                    db_docs = store.conn.execute(
-                        """
-                        SELECT document_id, filing_date, source_sha256
-                        FROM documents
-                        WHERE source_key = ?
-                          AND LOWER(source_mime) LIKE '%spreadsheetml%'
-                        ORDER BY filing_date DESC, created_at DESC
-                        LIMIT 1
-                        """,
-                        (comp.source_key,),
-                    ).fetchall()
-                    for db_doc in db_docs:
-                        sha = str(db_doc["source_sha256"] or "")
-                        if sha and cas.has(sha):
-                            raw_xlsx = cas.get_bytes(sha)
-                            if not raw_xlsx.startswith(b"PK"):
-                                continue
-                            sig = compute_databook_signature(raw_xlsx)
-                            tmpl, mapping = infer_default_databook_mapping(raw_xlsx)
-                            if mapping.get("sheets"):
-                                store.upsert_financial_mapping(
-                                    comp.source_key,
-                                    "databook_xlsx",
-                                    signature=sig,
-                                    template_kind=tmpl,
-                                    mapping=mapping,
-                                )
-                                obs = extract_databook_observations(
-                                    raw_xlsx,
-                                    source_key=comp.source_key,
-                                    mapping=mapping,
-                                    document_id=str(db_doc["document_id"]),
-                                    filed_date=str(db_doc["filing_date"] or ""),
-                                    fy_end_month=comp.fy_end_month,
-                                )
-                                store.replace_financial_observations(
-                                    comp.source_key,
-                                    document_id=str(db_doc["document_id"]),
-                                    source_method="databook_xlsx",
-                                    observations=obs,
-                                )
+                    n_comp += sync_databook_observations_for_company(comp, store, cas, force=True)
                 except Exception as exc:
                     errors.append(f"{comp.source_key}/databook: {exc}")
 
@@ -1127,11 +1085,7 @@ def _build_tier3_runner(max_calls: int) -> Any:
 
 
 def _cmd_backfill_capital(args: argparse.Namespace) -> int:
-    from filings_library.databook_extract import (
-        compute_databook_signature,
-        extract_databook_observations,
-        infer_default_databook_mapping,
-    )
+    from filings_library.databook_sync import sync_databook_observations_for_company
     from filings_library.financials import detect_template_kind
     from filings_library.llm_financials import extract_bank_capital_for_company
 
@@ -1163,50 +1117,9 @@ def _cmd_backfill_capital(args: argparse.Namespace) -> int:
                 db_written = 0
                 llm_summary: dict[str, Any] = {}
                 try:
-                    db_docs = store.conn.execute(
-                        """
-                        SELECT document_id, filing_date, source_sha256
-                        FROM documents
-                        WHERE source_key = ?
-                          AND LOWER(source_mime) LIKE '%spreadsheetml%'
-                        ORDER BY
-                          CASE WHEN filing_date = 'undated' OR filing_date = '' THEN '0000-00-00' ELSE filing_date END DESC,
-                          created_at DESC
-                        LIMIT 2
-                        """,
-                        (comp.source_key,),
-                    ).fetchall()
-                    for db_doc in db_docs:
-                        sha = str(db_doc["source_sha256"] or "")
-                        if not (sha and cas.has(sha)):
-                            continue
-                        raw_xlsx = cas.get_bytes(sha)
-                        if not raw_xlsx.startswith(b"PK"):
-                            continue
-                        sig = compute_databook_signature(raw_xlsx)
-                        tmpl, mapping = infer_default_databook_mapping(raw_xlsx)
-                        if mapping.get("sheets"):
-                            store.upsert_financial_mapping(
-                                comp.source_key,
-                                "databook_xlsx",
-                                signature=sig,
-                                template_kind=tmpl,
-                                mapping=mapping,
-                            )
-                            obs = extract_databook_observations(
-                                raw_xlsx,
-                                source_key=comp.source_key,
-                                mapping=mapping,
-                                document_id=str(db_doc["document_id"]),
-                                filed_date=str(db_doc["filing_date"] or ""),
-                                fy_end_month=comp.fy_end_month,
-                            )
-                            db_written += store.replace_financial_observations(
-                                comp.source_key,
-                                document_id=str(db_doc["document_id"]),
-                                source_method="databook_xlsx",
-                                observations=obs,
-                            )
+                    db_written = sync_databook_observations_for_company(
+                        comp, store, cas, force=True
+                    )
                 except Exception as exc:
                     errors.append(f"{comp.source_key}/databook: {exc}")
 

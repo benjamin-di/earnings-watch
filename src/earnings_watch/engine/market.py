@@ -8,8 +8,10 @@ from __future__ import annotations
 import bisect
 import math
 import re
-from datetime import date, timedelta
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..model.sources import Source
 
@@ -221,22 +223,91 @@ def compute_returns_and_range(
     }
 
 
-def _classify_event_timing(ev: dict[str, Any]) -> str:
-    """Return `'BMO'`, `'AMC'`, or `'uncertain'` from verified event timing metadata."""
+# Regular session per listing venue: IANA zone, open, close (minutes after local midnight).
+_US_SESSION = ("America/New_York", 9 * 60 + 30, 16 * 60)
+_SESSIONS: dict[str, tuple[str, int, int]] = {
+    **dict.fromkeys(("XNYS", "XNAS", "ARCX", "XASE", "BATS"), _US_SESSION),
+    "XLON": ("Europe/London", 8 * 60, 16 * 60 + 30),
+    "XETR": ("Europe/Berlin", 9 * 60, 17 * 60 + 30),
+    "XPAR": ("Europe/Paris", 9 * 60, 17 * 60 + 30),
+    "XAMS": ("Europe/Amsterdam", 9 * 60, 17 * 60 + 30),
+    "XMIL": ("Europe/Rome", 9 * 60, 17 * 60 + 30),
+    "MTAA": ("Europe/Rome", 9 * 60, 17 * 60 + 30),
+    "XLIS": ("Europe/Lisbon", 8 * 60, 16 * 60 + 30),
+    "XWBO": ("Europe/Vienna", 9 * 60, 17 * 60 + 30),
+    "XATH": ("Europe/Athens", 10 * 60 + 15, 17 * 60 + 20),
+    "ASEX": ("Europe/Athens", 10 * 60 + 15, 17 * 60 + 20),
+    "XHKG": ("Asia/Hong_Kong", 9 * 60 + 30, 16 * 60),
+    "XASX": ("Australia/Sydney", 10 * 60, 16 * 60),
+}
+
+
+def _session_position(moment: datetime, exchange: str) -> str:
+    """Place an aware instant against the venue's regular session of its own local day."""
+    session = _SESSIONS.get(exchange)
+    if session is None:
+        return "uncertain"
+    zone, opens, closes = session
+    local = moment.astimezone(ZoneInfo(zone))
+    minute = local.hour * 60 + local.minute
+    return "BMO" if minute < opens else "AMC" if minute >= closes else "DURING"
+
+
+def _event_clock(ev: Mapping[str, Any]) -> datetime | None:
+    raw, zone = str(ev.get("release_time") or ""), str(ev.get("release_tz") or "")
+    if not raw or not zone:
+        return None
+    try:
+        return datetime.fromisoformat(f"{ev['date']}T{raw}").replace(tzinfo=ZoneInfo(zone))
+    except (KeyError, ValueError, ZoneInfoNotFoundError):
+        return None
+
+
+def _venue_day(ev: Mapping[str, Any], exchange: str) -> str:
+    """Date of the release on the venue's own calendar; 06:00 in Hong Kong is still yesterday
+    in New York."""
+    clock = _event_clock(ev)
+    if clock is None or exchange not in _SESSIONS:
+        return str(ev["date"])
+    return str(clock.astimezone(ZoneInfo(_SESSIONS[exchange][0])).date())
+
+
+def _classify_event_timing(
+    ev: Mapping[str, Any],
+    *,
+    exchange: str = "",
+    filed_at: str = "",
+    call: Mapping[str, Any] | None = None,
+) -> str:
+    """Return `BMO`, `AMC`, `DURING` or `uncertain` from evidence about the release itself.
+
+    `filed_at` is when the regulator accepted the results filing. Issuers never publish after
+    it, so acceptance before the open proves BMO. Acceptance after the close only suggests AMC;
+    a results call that also starts after the close confirms it.
+    """
+    # "Before the market opens" refers to the issuer's home market; a clock is unambiguous.
+    clock = _event_clock(ev)
+    if clock is not None and exchange in _SESSIONS:
+        return _session_position(clock, exchange)
     hint = str(ev.get("time_hint") or "").strip().upper()
-    if hint == "BMO":
+    if hint in ("BMO", "AMC", "DURING"):
+        return hint
+    if clock is not None:
+        return "BMO" if clock.hour < 12 else "AMC" if clock.hour >= 15 else "uncertain"
+    try:
+        accepted = datetime.fromisoformat(filed_at.replace("Z", "+00:00")) if filed_at else None
+    except ValueError:
+        accepted = None
+    if accepted is None or accepted.tzinfo is None or exchange not in _SESSIONS:
+        return "uncertain"
+    if str(accepted.astimezone(ZoneInfo(_SESSIONS[exchange][0])).date()) != str(ev.get("date")):
+        return "uncertain"
+    position = _session_position(accepted, exchange)
+    if position == "BMO":
         return "BMO"
-    if hint == "AMC":
-        return "AMC"
-    rel_time = str(ev.get("release_time") or "").strip()
-    if len(rel_time) >= 5 and rel_time[2] == ":":
-        try:
-            hour = int(rel_time[:2])
-        except ValueError:
-            return "uncertain"
-        if hour < 12:
-            return "BMO"
-        if hour >= 15:
+    call_clock = _event_clock(call) if call is not None else None
+    if position == "AMC" and call_clock is not None:
+        if _session_position(call_clock, exchange) == "AMC":
             return "AMC"
     return "uncertain"
 
@@ -246,6 +317,8 @@ def compute_earnings_reactions(
     events: list[dict[str, Any]],
     *,
     limit: int = 12,
+    exchange: str = "",
+    release_times: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], float | None]:
     """Compute BMO/AMC-aware 1D, 5D, and 30D post-earnings moves for past earnings events."""
     if not series or not events:
@@ -260,6 +333,11 @@ def compute_earnings_reactions(
         and str(ev.get("date") or "")
         and str(ev.get("date") or "") <= latest_bar_date
     ]
+    calls = {
+        (str(ev.get("issuer_key") or ""), str(ev.get("period") or "")): ev
+        for ev in events
+        if str(ev.get("type") or "") == "earnings-call"
+    }
     earnings_events.sort(key=lambda e: str(e.get("date") or ""), reverse=True)
 
     reactions: list[dict[str, Any]] = []
@@ -267,19 +345,25 @@ def compute_earnings_reactions(
 
     for ev in earnings_events[:limit]:
         ev_date = str(ev["date"])
-        timing = _classify_event_timing(ev)
+        venue_day = _venue_day(ev, exchange)
+        timing = _classify_event_timing(
+            ev,
+            exchange=exchange,
+            filed_at=str((release_times or {}).get(str(ev.get("id") or "")) or ""),
+            call=calls.get((str(ev.get("issuer_key") or ""), str(ev.get("period") or ""))),
+        )
 
-        # Find index of first trading session >= ev_date.
-        idx_on_or_after = bisect.bisect_left(dates, ev_date)
+        # Find index of first trading session on or after the release.
+        idx_on_or_after = bisect.bisect_left(dates, venue_day)
         if idx_on_or_after >= len(dates):
             continue
-        is_trading_day = dates[idx_on_or_after] == ev_date
+        is_trading_day = dates[idx_on_or_after] == venue_day
 
-        if timing == "BMO":
+        if timing in ("BMO", "DURING"):
             # Pre-close is strictly before ev_date; reaction close is first trading day >= ev_date.
             base_idx = idx_on_or_after - 1
             react_idx = idx_on_or_after
-            window_label = "BMO (T-1 → T)"
+            window_label = f"{timing} (T-1 → T)"
         elif timing == "AMC":
             if is_trading_day:
                 base_idx = idx_on_or_after
@@ -444,6 +528,7 @@ def build_market_payload(
     actions: list[dict[str, Any]],
     events: list[dict[str, Any]],
     range_key: str = "1y",
+    release_times: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build full JSON payload for `GET /api/companies/{source_key}/market`."""
     clean_range = range_key.strip().lower()
@@ -466,7 +551,13 @@ def build_market_payload(
 
     series = compute_adjusted_series(bars, actions)
     summary = build_market_summary(instrument, bars, actions)
-    reactions, avg_abs = compute_earnings_reactions(series, events, limit=12)
+    reactions, avg_abs = compute_earnings_reactions(
+        series,
+        events,
+        limit=12,
+        exchange=str((instrument or {}).get("market_exchange") or ""),
+        release_times=release_times,
+    )
 
     dates = [str(b["trade_date"]) for b in series]
     latest_date = date.fromisoformat(dates[-1])

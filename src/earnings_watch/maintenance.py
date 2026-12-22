@@ -27,6 +27,7 @@ from .model.sources import FetchStrategy
 from .model.urls import apex_domain
 from .providers.generic_ir import capture
 from .providers.base import BrowserReader
+from .engine.schedule import full_sweep_due
 from .settings import Settings
 from .store.database import Catalogue, backup
 from .transport import Transport
@@ -298,9 +299,11 @@ class Maintenance:
                 return {"state": "paused", "exit": 3}
             status = self.catalogue.status()
             last = status["last_sweep"]
+            nightly_due = full_sweep_due(status, datetime.now(timezone.utc))
             if (
                 not force
                 and not docs_only
+                and not nightly_due
                 and last
                 and last["kind"] == "sweep"
                 and last["exit"] == 0
@@ -343,7 +346,14 @@ class Maintenance:
                 )
             sources.sort(key=lambda s: (s.key not in (search or set()), s.key))
             retry_attempt = 0
-            if not docs_only and not force and not search and last and last.get("exit") != 0:
+            if (
+                not docs_only
+                and not force
+                and not search
+                and not nightly_due
+                and last
+                and last.get("exit") != 0
+            ):
                 last_doc = _parse_run_doc(last.get("doc"))
                 last_started_raw = last.get("started")
                 recent_failure = False
@@ -1142,6 +1152,8 @@ class Maintenance:
                 response["retry_attempt"] = retry_attempt
             if aborted:
                 response["aborted"] = True
+            if only:
+                response["partial"] = True
             if dry_run:
                 response["planned_events"] = planned
             else:

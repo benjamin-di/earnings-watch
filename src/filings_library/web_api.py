@@ -1174,9 +1174,9 @@ def build_web_routes(
             return err or _json({"error": "unauthorized"}, 401)
         source_key = request.path_params["source_key"]
         raw_stmt = (request.query_params.get("statement") or "pnl").strip().lower()
-        statement: Literal["pnl", "bs", "cf"] = (
-            "bs" if raw_stmt == "bs" else ("cf" if raw_stmt == "cf" else "pnl")
-        )
+        statement: Literal["pnl", "bs", "cf", "segments"] = "pnl"
+        if raw_stmt in ("bs", "cf", "segments"):
+            statement = raw_stmt  # type: ignore[assignment]
         raw_periodicity = (request.query_params.get("periodicity") or "annual").strip().lower()
         periodicity: Literal["annual", "quarterly", "interim"] = (
             "quarterly"

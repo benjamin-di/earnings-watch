@@ -19,13 +19,22 @@ __all__ = [
 ]
 
 
-def present(event, person, library, *, sources_by_key: dict[str, Any] | None = None):
+def present(
+    event,
+    person,
+    library,
+    *,
+    sources_by_key: dict[str, Any] | None = None,
+    documents: list[dict[str, Any]] | None = None,
+):
     data = dict(event)
     certainty = {
         "ir-confirmed": "Confirmed by the issuer",
         "secondary": "Reported",
         "expected": "Expected",
     }.get(event["status"], "Past")
+    if event["status"] == "ir-confirmed" and event.get("date_precision") == "tentative":
+        certainty = "Issuer date, not final"
     tz = profile(person.path, person.person)["timezone"]
     when = datetime.fromisoformat(event["date"]).strftime("%a %d %b")
     if event.get("release_time") and event.get("release_tz") and not event.get("timing_issue"):
@@ -72,7 +81,7 @@ def present(event, person, library, *, sources_by_key: dict[str, Any] | None = N
         ),
         documents=[
             {k: d.get(k) for k in ("title", "role", "url")}
-            for d in library.documents()
+            for d in (library.result_documents() if documents is None else documents)
             if d["event_id"] == event["id"] and d["verified"]
         ],
     )

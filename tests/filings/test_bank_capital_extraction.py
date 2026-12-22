@@ -272,13 +272,18 @@ def test_databook_capital_col_b_mixed_scales_mon_yy_footnotes_and_pct_ratios() -
     assert "AS T09 (Capital)" in mapping["sheets"]
     assert "Equity and Shares " in mapping["sheets"]
 
-    obs = extract_databook_observations(
-        xlsx_bytes,
-        source_key="synth-eu-bank",
-        mapping=mapping,
-        document_id="doc-cap-1",
-        filed_date="2026-11-05",
-    )
+    # Each sheet mimics a different bank's layout, so extract each as its own workbook would be.
+    obs = [
+        row
+        for name, cfg in mapping["sheets"].items()
+        for row in extract_databook_observations(
+            xlsx_bytes,
+            source_key="synth-eu-bank",
+            mapping={"sheets": {name: cfg}},
+            document_id="doc-cap-1",
+            filed_date="2026-11-05",
+        )
+    ]
 
     def _find(concept_substr: str, mkey: str, fp: str) -> float:
         for o in obs:

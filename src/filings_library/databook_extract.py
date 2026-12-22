@@ -6,13 +6,28 @@ import hashlib
 import io
 import math
 import re
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
 import openpyxl
 
+from filings_library.databook_layout import (
+    SheetScope,
+    classify_sheet_scope,
+    duration_from_context,
+    format_display_divisor,
+    format_is_percent,
+    is_change_header,
+    unit_in_text,
+)
 from filings_library.financials import BANK_SPEC_BY_KEY, sanitize_filed_date
-from filings_library.periods import iso_date_to_fiscal_period
+from filings_library.periods import iso_date_to_fiscal_period, normalize_fiscal_period
+
+# Bump whenever extraction output can change; stored rows from older versions are rebuilt on sync.
+DATABOOK_EXTRACTOR_VERSION = "databook-obs-5"
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
@@ -24,8 +39,25 @@ _MON_YY_RE = re.compile(
     r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[\s/_-]+(20\d{2}|[12]\d)\b",
     re.IGNORECASE,
 )
+_MON_NAME_RE = re.compile(
+    r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", re.IGNORECASE
+)
+_MON_DAY_RE = re.compile(
+    r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b(?!\s*\d)",
+    re.IGNORECASE,
+)
+_DAY_MON_RE = re.compile(
+    r"\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", re.IGNORECASE
+)
+_MONTH_NUMBER = {
+    name: idx
+    for idx, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
 _DOT_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(20\d{2})\b")
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
+_BARE_PERIOD_RE = re.compile(r"\b(Q[1-4]|[1-4]Q|H1|1H|6M|9M)\b", re.IGNORECASE)
 _FOOTNOTE_SUFFIX_RE = re.compile(r"(?:\s+\d+(?:\s*,\s*\d+)*|\s*\*+)\s*$")
 _PERIOD_SUFFIX_NOISE_RE = re.compile(r"\b(?:restated|pro[\s-]*forma)\b", re.IGNORECASE)
 
@@ -96,7 +128,6 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     "total operating income": ("operating_income", "Total Operating Income", "pnl", False),
     "total income": ("operating_income", "Total Operating Income", "pnl", False),
     "net banking income": ("operating_income", "Total Operating Income", "pnl", False),
-    "net operating income": ("operating_income", "Total Operating Income", "pnl", False),
     "total revenues": ("revenue", "Revenue", "pnl", False),
     "revenue": ("revenue", "Revenue", "pnl", False),
     "operating costs": ("operating_expenses", "Operating Expenses", "pnl", False),
@@ -371,11 +402,22 @@ _NORMALIZED_DEFAULT_ALIASES: dict[str, tuple[str, str, str, bool]] = {
 }
 
 
+# Only units and acronyms of the same name may be dropped: "(adjusted)" or "(average)" is a
+# different figure.
+_NEUTRAL_PARENS_RE = re.compile(
+    r"\s*\((?:[€£$]\s*(?:bn|mn|m|k)|(?:eur|gbp|usd)\s*(?:bn|mn|m|k)|rwas?|cet\s?1|nii|npls?|npes?"
+    r"|lcr|nsfr|llps?)\)"
+)
+
+
 def _lookup_default_alias(lbl: str) -> tuple[str, str, str, bool] | None:
-    hit = DEFAULT_DATABOOK_ROW_ALIASES.get(lbl)
-    if hit is not None:
-        return hit
-    return _NORMALIZED_DEFAULT_ALIASES.get(_normalize_alias_key(lbl))
+    for candidate in (lbl, _NEUTRAL_PARENS_RE.sub("", lbl).strip()):
+        hit = DEFAULT_DATABOOK_ROW_ALIASES.get(candidate) or _NORMALIZED_DEFAULT_ALIASES.get(
+            _normalize_alias_key(candidate)
+        )
+        if hit is not None:
+            return hit
+    return None
 
 
 def _extract_row_label(row: list[object] | tuple[object, ...]) -> str:
@@ -410,15 +452,39 @@ def _clean_period_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _max_allowed_period_end(filed_date: str = "") -> date:
+_CANONICAL_PERIOD_RE = re.compile(r"^(20\d{2})(FY|Q[1-4]|H[12])$")
+_PERIOD_ELAPSED_MONTHS = {"Q1": 3, "Q2": 6, "H1": 6, "Q3": 9, "Q4": 12, "H2": 12, "FY": 12}
+
+
+def _canonical_period_end(period: str, fy_end_month: int) -> date | None:
+    """Nominal end date of a canonical fiscal period such as `2026Q3`."""
+    match = _CANONICAL_PERIOD_RE.match(period.strip().upper())
+    if match is None:
+        return None
+    months_before_year_end = 12 - _PERIOD_ELAPSED_MONTHS[match.group(2)]
+    year, month = int(match.group(1)), fy_end_month - months_before_year_end
+    if month <= 0:
+        year, month = year - 1, month + 12
+    following = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    return following - timedelta(days=1)
+
+
+def _max_allowed_period_end(
+    filed_date: str = "", *, document_period: str = "", fy_end_month: int = 12
+) -> date:
+    """Latest period a document can report: never after today, its filing, or its own period."""
     cutoff = date.today()
     clean_fd = sanitize_filed_date(filed_date)
     if clean_fd:
         try:
-            cutoff = min(cutoff, date.fromisoformat(clean_fd))
+            # Allow nominal quarter ends for 52/53-week filers that report a few days early.
+            cutoff = min(cutoff, date.fromisoformat(clean_fd) + timedelta(days=5))
         except ValueError:
             pass
-    return cutoff + timedelta(days=15)
+    own_period = _canonical_period_end(document_period, fy_end_month)
+    if own_period is not None:
+        cutoff = min(cutoff, own_period + timedelta(days=7))
+    return cutoff
 
 
 def detect_sheet_scale_and_currency(grid: list[list[object]]) -> tuple[int, int | None, str]:
@@ -436,27 +502,29 @@ def detect_sheet_scale_and_currency(grid: list[list[object]]) -> tuple[int, int 
     elif "rmb" in header_text or "cny" in header_text:
         currency = "RMB"
 
-    if (
-        "million" in header_text
-        or "€m" in header_text
-        or "m€" in header_text
-        or "$m" in header_text
-        or "£m" in header_text
-        or "eur m" in header_text
-        or "in m" in header_text
-    ):
-        return 1_000_000, -6, currency
-    if (
-        "billion" in header_text
-        or "€bn" in header_text
-        or "$bn" in header_text
-        or "£bn" in header_text
-        or ", bn" in header_text
-    ):
-        return 1_000_000_000, -9, currency
-    if "thousand" in header_text or "€k" in header_text or "$k" in header_text:
-        return 1_000, -3, currency
+    scale = next(
+        (
+            found
+            for row in grid[:12]
+            for cell in row
+            if cell is not None and (found := unit_in_text(_norm_label(cell))) is not None
+        ),
+        None,
+    )
+    if scale is not None:
+        return scale, {1_000_000_000: -9, 1_000_000: -6, 1_000: -3}[scale], currency
     return 1, None, currency
+
+
+def _month_and_day(text: str) -> tuple[int, int] | None:
+    """Read "Jun 30," or "30 June"; never the year of "June 2026" as a day."""
+    match = _MON_DAY_RE.search(text)
+    if match is not None:
+        return _MONTH_NUMBER[match.group(1).lower()[:3]], int(match.group(2))
+    match = _DAY_MON_RE.search(text)
+    if match is not None:
+        return _MONTH_NUMBER[match.group(2).lower()[:3]], int(match.group(1))
+    return None
 
 
 def parse_period_column_header(
@@ -466,17 +534,70 @@ def parse_period_column_header(
     is_balance_sheet: bool = False,
     fy_end_month: int = 12,
     filed_date: str = "",
+    context: str = "",
+    max_period_end: date | None = None,
 ) -> tuple[int, str, str, str] | None:
-    """Parse `(fiscal_year, fiscal_period, duration, period_end)` from 1-2 header rows."""
+    """Parse `(fiscal_year, fiscal_period, duration, period_end)` from 1-2 header rows.
+
+    `context` is the caption printed above the column ("Three months ended June 30,").
+    """
     top = _clean_period_text(top_header)
     sub = _clean_period_text(sub_header)
     combined = f"{top} {sub}".strip()
-    if not combined or any(
-        tok in combined for tok in ("change", "chg.", "var.", "delta", "%", "yoy", "qoq", " vs ")
-    ):
+    if not combined or is_change_header(combined):
         return None
 
-    max_pe = _max_allowed_period_end(filed_date)
+    max_pe = max_period_end or _max_allowed_period_end(filed_date)
+    months = duration_from_context(f"{context} {combined}")
+
+    def _fiscal(fy: int, fp: str, dur: str) -> tuple[int, str, str, str] | None:
+        """An issuer's own "Q1 2026" ends relative to its fiscal year, not the calendar."""
+        end = _canonical_period_end(f"{fy}{fp}", fy_end_month)
+        if end is None:
+            return None
+        return _finish(fy, fp, "instant" if is_balance_sheet else dur, end.isoformat())
+
+    def _month_end(year: int, month: int, day: int) -> tuple[int, str, str, str] | None:
+        """ "Sep-25" is a calendar month; which fiscal quarter it closes depends on the issuer."""
+        iso_d = f"{year:04d}-{month:02d}-{day:02d}"
+        is_year_end = month == fy_end_month
+        canonical = iso_date_to_fiscal_period(
+            iso_d,
+            form_family="annual_report" if is_year_end else "quarterly_report",
+            fy_end_month=fy_end_month,
+        )
+        if not canonical:
+            return None
+        dur = "instant" if is_balance_sheet else "12M" if is_year_end else "3M"
+        return _finish(int(canonical[:4]), canonical[4:], dur, iso_d)
+
+    def _dated(iso_d: str, *, require_duration: bool) -> tuple[int, str, str, str] | None:
+        """Classify an explicit period-end date using the caption's duration when present."""
+        try:
+            parsed = date.fromisoformat(iso_d)
+        except ValueError:
+            return None
+        month = parsed.month if parsed.day > 7 else (parsed.month - 2) % 12 + 1
+        is_year_end = month == fy_end_month and months in (None, 12)
+        canonical = iso_date_to_fiscal_period(
+            iso_d,
+            form_family="annual_report" if is_year_end else "quarterly_report",
+            fy_end_month=fy_end_month,
+        )
+        if not canonical:
+            return None
+        fy, fp = int(canonical[:4]), canonical[4:]
+        if months not in (None, 3, _PERIOD_ELAPSED_MONTHS.get(fp)):
+            return None  # e.g. twelve months ending at a mid-year date is not a fiscal period
+        if is_balance_sheet:
+            dur = "instant"
+        elif months is not None:
+            dur = f"{months}M"
+        elif require_duration:
+            dur = "unknown"
+        else:
+            dur = {"FY": "12M", "Q1": "3M", "Q2": "6M", "Q3": "9M"}.get(fp, "3M")
+        return _finish(fy, fp, dur, iso_d)
 
     def _finish(fy: int, fp: str, dur: str, pe: str) -> tuple[int, str, str, str] | None:
         try:
@@ -491,43 +612,48 @@ def parse_period_column_header(
     if mq:
         q = mq.group(1) or mq.group(2)
         fy = _yr4(mq.group(3))
-        month = int(q) * 3
-        day = 31 if month in (3, 12) else 30
-        dur = "instant" if is_balance_sheet else "3M"
-        return _finish(fy, f"Q{q}", dur, f"{fy:04d}-{month:02d}-{day:02d}")
+        return _fiscal(fy, f"Q{q}", "3M")
+
+    # 2a. "FY2026" above "Q1", or "Q1 FY2026" in one cell: the narrower label names the column.
+    sub_key = re.sub(r"\s*-\s*", "-", sub)
+    narrow = _SUB_PERIOD_MAP.get(sub_key)
+    mfy = _FY_TOKEN_RE.search(top)
+    inside = _BARE_PERIOD_RE.search(_FY_TOKEN_RE.sub(" ", combined)) if mfy else None
+    if mfy and inside is not None:
+        narrow = _SUB_PERIOD_MAP.get(inside.group(1).lower())
+        sub_key = ""
+    if mfy and narrow is not None and narrow[0] != "FY" and not _MON_NAME_RE.fullmatch(sub_key):
+        return _fiscal(_yr4(mfy.group(1)), narrow[0], narrow[1])
 
     # 2. Explicit FY token like "FY2025", "FY25"
     mfy = _FY_TOKEN_RE.search(combined)
     if mfy:
         fy = _yr4(mfy.group(1))
-        dur = "instant" if is_balance_sheet else "12M"
-        return _finish(fy, "FY", dur, f"{fy:04d}-{fy_end_month:02d}-31")
+        return _fiscal(fy, "FY", "12M")
 
     # 3. Explicit H1/H2 token
     mh = _H_TOKEN_RE.search(combined)
     if mh:
         h = mh.group(1) or mh.group(2)
         fy = _yr4(mh.group(3))
-        dur = "instant" if is_balance_sheet else "6M"
-        return _finish(fy, f"H{h}", dur, f"{fy:04d}-{'06-30' if h == '1' else '12-31'}")
+        return _fiscal(fy, f"H{h}", "6M")
 
     # 3b. Explicit 9M / 6M token like "9M26", "9M 2026", "6M26", "6M 2026"
     mnm = _NM_TOKEN_RE.search(combined)
     if mnm:
-        months = mnm.group(1)
         fy = _yr4(mnm.group(2))
-        if months == "9":
-            return _finish(fy, "Q3", "instant" if is_balance_sheet else "9M", f"{fy:04d}-09-30")
-        return _finish(fy, "H1", "instant" if is_balance_sheet else "6M", f"{fy:04d}-06-30")
+        if mnm.group(1) == "9":
+            return _fiscal(fy, "Q3", "9M")
+        return _fiscal(fy, "H1", "6M")
 
     # 4. Two-row merged header: top has year ("2026"), sub has quarter/month/YTD token
     my = _YEAR_RE.search(top) or _YEAR_RE.search(sub)
-    sub_key = re.sub(r"\s*-\s*", "-", sub)
     if my and sub_key in _SUB_PERIOD_MAP:
         fy = int(my.group(1))
         fp, flow_dur, month, day = _SUB_PERIOD_MAP[sub_key]
-        dur = "instant" if is_balance_sheet else flow_dur
-        return _finish(fy, fp, dur, f"{fy:04d}-{month:02d}-{day:02d}")
+        if _MON_NAME_RE.fullmatch(sub_key) is None:
+            return _fiscal(fy, fp, flow_dur)
+        return _month_end(fy, month, day)
 
     # 5. Date header like "30.09.2026" or "2026-09-30"
     mdot = _DOT_DATE_RE.search(combined)
@@ -538,31 +664,16 @@ def parse_period_column_header(
     elif miso:
         iso_d = f"{miso.group(1)}-{miso.group(2)}-{miso.group(3)}"
     if iso_d:
-        try:
-            parsed = date.fromisoformat(iso_d)
-        except ValueError:
-            return None
-        form_family = "annual_report" if parsed.month == fy_end_month else "quarterly_report"
-        canonical = iso_date_to_fiscal_period(
-            iso_d, form_family=form_family, fy_end_month=fy_end_month
+        return _dated(iso_d, require_duration=False)
+
+    # 5a. "Jun 30," over "2025", or "Three months ended May 31," over "2026"
+    month_day = _month_and_day(combined) or _month_and_day(_clean_period_text(context))
+    myear = _YEAR_RE.search(combined)
+    if month_day and myear:
+        return _dated(
+            f"{int(myear.group(1)):04d}-{month_day[0]:02d}-{month_day[1]:02d}",
+            require_duration=True,
         )
-        if not canonical:
-            return None
-        fy = int(canonical[:4])
-        fp = canonical[4:]
-        if is_balance_sheet:
-            dur = "instant"
-        elif fp == "FY":
-            dur = "12M"
-        elif fp == "Q1":
-            dur = "3M"
-        elif fp == "Q2":
-            dur = "6M"
-        elif fp == "Q3":
-            dur = "9M"
-        else:
-            dur = "3M"
-        return _finish(fy, fp, dur, iso_d)
 
     # 5b. Month-Year token like "Sep-26", "Dec-25", "Jun-26"
     mmon = _MON_YY_RE.search(combined)
@@ -571,13 +682,22 @@ def parse_period_column_header(
         fy = _yr4(mmon.group(2))
         q_info = _MON_TO_QUARTER.get(mon)
         if q_info is not None:
-            fp, month, day = q_info
-            dur = "instant" if is_balance_sheet else ("12M" if fp == "FY" else "3M")
-            return _finish(fy, fp, dur, f"{fy:04d}-{month:02d}-{day:02d}")
+            _fp, month, day = q_info
+            return _month_end(fy, month, day)
 
     # 6. Plain 4-digit year column ("2024", "2025") — ONLY when sub-header is empty
     if not sub and re.fullmatch(r"20\d{2}", top):
         fy = int(top)
+        if months in (3, 6, 9) and "ytd" not in context:
+            return None  # "Three months ended" over a bare year does not say which quarter.
+        if months in (3, 6, 9):
+            # "Annually (ytd - 3M)" over "2026" is the year to date, not the year.
+            fp = {3: "Q1", 6: "H1", 9: "Q3"}[months]
+            end = _canonical_period_end(f"{fy}{fp}", fy_end_month)
+            dur = "instant" if is_balance_sheet else f"{months}M"
+            return _finish(fy, fp, dur, end.isoformat()) if end is not None else None
+        if _MON_NAME_RE.search(_clean_period_text(context)):
+            return None
         return _finish(fy, "FY", "instant" if is_balance_sheet else "12M", f"{fy:04d}-12-31")
 
     return None
@@ -644,11 +764,29 @@ def _read_sheet_grid_with_merged_fill(
     return grid
 
 
-def compute_databook_signature(xlsx_bytes: bytes) -> str:
-    """Compute a stable SHA-256 layout signature of sheet names and row labels."""
-    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
-    parts: list[str] = []
+def load_databook(xlsx_bytes: bytes) -> openpyxl.Workbook:
+    """Parse a workbook once; every function below also accepts the parsed workbook."""
+    return openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=False)
+
+
+@contextmanager
+def _opened(source: bytes | openpyxl.Workbook) -> Iterator[openpyxl.Workbook]:
+    """Yield a workbook, closing it only when it was opened here."""
+    if isinstance(source, openpyxl.Workbook):
+        yield source
+        return
+    wb = load_databook(source)
     try:
+        yield wb
+    finally:
+        wb.close()
+
+
+def compute_databook_signature(xlsx: bytes | openpyxl.Workbook) -> str:
+    """Compute a stable SHA-256 layout signature of sheet names and row labels."""
+    # A new extractor may map rows differently, so cached mappings never outlive their version.
+    parts: list[str] = [DATABOOK_EXTRACTOR_VERSION]
+    with _opened(xlsx) as wb:
         for name in wb.sheetnames:
             ws = wb[name]
             labels: list[str] = []
@@ -660,22 +798,21 @@ def compute_databook_signature(xlsx_bytes: bytes) -> str:
                     if lbl:
                         labels.append(lbl)
             parts.append(f"{name}:{'|'.join(labels)}")
-    finally:
-        wb.close()
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
-def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, Any]]:
+def infer_default_databook_mapping(
+    xlsx: bytes | openpyxl.Workbook,
+) -> tuple[str, dict[str, Any]]:
     """Build a declarative mapping dict for sheets matching known corporate/bank row aliases.
 
     When a workbook contains a dedicated consolidated sheet (e.g. `Group`), divisional/segment
     sheets (`CC`, `PSBC`, `mBank`, etc.) are excluded so segment revenues never collide with
     group-level standardized metrics.
     """
-    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=True)
     sheets_map: dict[str, dict[str, Any]] = {}
     bank_hits = 0
-    try:
+    with _opened(xlsx) as wb:
         has_consolidated = any(
             not _should_skip_sheet(_norm_label(name))
             and _norm_label(name) in _CONSOLIDATED_SHEET_NAMES
@@ -722,8 +859,6 @@ def infer_default_databook_mapping(xlsx_bytes: bytes) -> tuple[str, dict[str, An
                     "is_balance_sheet": is_bs_sheet,
                     "rows": row_map,
                 }
-    finally:
-        wb.close()
     template_kind = "bank" if bank_hits > 0 else "corporate"
     return template_kind, {"sheets": sheets_map}
 
@@ -735,8 +870,15 @@ def _parse_header_pair(
     max_cols: int,
     fy_end_month: int,
     filed_date: str,
+    captions: dict[int, str] | None = None,
+    max_period_end: date | None = None,
 ) -> dict[int, tuple[int, str, str, str]]:
     """Parse column->period tuples from a `(top_row, sub_row)` pair with flow durations."""
+    # Under a "Jun 30," row the years sit beside the unit caption, so an all-year row is a header.
+    sub_years = [c for c in sub_row[1:] if _is_year_int(c)] if sub_row else []
+    sub_is_year_row = len(sub_years) >= 2 and any(
+        _MON_DAY_RE.search(_clean_period_text(str(c))) for c in top_row[1:] if isinstance(c, str)
+    )
     # Reject numeric data rows that contain non-year numbers in data columns.
     if any(
         isinstance(c, (int, float)) and not isinstance(c, bool) and not _is_year_int(c)
@@ -756,7 +898,11 @@ def _parse_header_pair(
         if sub_cell is None or sub_has_non_year_nums:
             sub_val = ""
         elif isinstance(sub_cell, (int, float)) and not isinstance(sub_cell, bool):
-            sub_val = str(sub_cell) if (_is_year_int(sub_cell) and not sub_has_label) else ""
+            sub_val = (
+                str(sub_cell)
+                if (_is_year_int(sub_cell) and (sub_is_year_row or not sub_has_label))
+                else ""
+            )
         else:
             sub_val = str(sub_cell)
         parsed = parse_period_column_header(
@@ -765,6 +911,8 @@ def _parse_header_pair(
             is_balance_sheet=False,
             fy_end_month=fy_end_month,
             filed_date=filed_date,
+            context=(captions or {}).get(c_idx, ""),
+            max_period_end=max_period_end,
         )
         if parsed is not None:
             found[c_idx] = parsed
@@ -782,15 +930,6 @@ def _is_unit_or_period_label(norm_text: str) -> bool:
 
 
 _NON_REPORTED_SUBHEADER_TOKENS = (
-    "change",
-    "chng",
-    "chg.",
-    "var.",
-    "delta",
-    "%",
-    "yoy",
-    "qoq",
-    " vs ",
     "adjust",
     "non-gaap",
     "non gaap",
@@ -831,7 +970,10 @@ def _filter_non_reported_subcolumns(
         sub_txt = " ".join(
             _norm_label(r[c_idx]) for r in sub_rows if c_idx < len(r) and r[c_idx] is not None
         ).strip()
-        if sub_txt and any(tok in sub_txt for tok in _NON_REPORTED_SUBHEADER_TOKENS):
+        if sub_txt and (
+            is_change_header(sub_txt)
+            or any(tok in sub_txt for tok in _NON_REPORTED_SUBHEADER_TOKENS)
+        ):
             continue
         filtered[c_idx] = pinfo
     return filtered or col_periods
@@ -877,192 +1019,628 @@ def _scope_col_periods_to_group_block(
     return col_periods
 
 
+@dataclass
+class _Series:
+    """One metric row (within one header block) of one sheet."""
+
+    sheet: str
+    scope: SheetScope
+    order: tuple[int, int]
+    metric_key: str
+    label: str
+    row_label: str
+    statement: str
+    is_ratio: bool
+    unit_known: bool
+    unit: int = 1
+    values: dict[tuple[int, str, str], tuple[float, str]] = field(default_factory=dict)
+
+    @property
+    def magnitude(self) -> float:
+        return max((abs(v) for v, _pe in self.values.values()), default=0.0)
+
+
+def _column_captions(grid: list[list[object]], header_r_idx: int, max_cols: int) -> dict[int, str]:
+    """Join the captions printed above each header column (up to four rows up).
+
+    Issuers often type "Three months ended" once over several unmerged columns, so a duration
+    caption also applies to the blank cells to its right.
+    """
+    captions: dict[int, list[str]] = {}
+    for r_idx in range(max(0, header_r_idx - 4), header_r_idx):
+        row = grid[r_idx]
+        carried = ""
+        for c_idx in range(1, max_cols):
+            text = _norm_label(row[c_idx]) if c_idx < len(row) else ""
+            if text:
+                carried = text if duration_from_context(text) is not None else ""
+            if text or carried:
+                captions.setdefault(c_idx, []).append(text or carried)
+    return {c_idx: " ".join(parts) for c_idx, parts in captions.items()}
+
+
+def _first_unit(row: Sequence[object]) -> int | None:
+    units = (unit_in_text(_norm_label(c)) for c in row if isinstance(c, str))
+    return next((u for u in units if u is not None), None)
+
+
+def _workbook_unit(wb: openpyxl.Workbook, largest_value: float) -> int | None:
+    """Unit most sheets of the workbook state, when it makes `largest_value` a plausible size."""
+    votes: dict[int, int] = {}
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(max_row=30, values_only=True):
+            unit = _first_unit(row)
+            if unit is not None:
+                votes[unit] = votes.get(unit, 0) + 1
+                break
+    if not votes:
+        return None
+    unit = max(votes, key=lambda u: votes[u])
+    return unit if 1e8 <= largest_value * unit <= 1e13 else None
+
+
+def _largest_number(grid: list[list[object]]) -> float:
+    numbers = (abs(float(c)) for row in grid for c in row if isinstance(c, float | int))
+    return max((n for n in numbers if math.isfinite(n)), default=0.0)
+
+
+def sheet_scale(ws: Any, grid: list[list[object]]) -> int:
+    """Unit of the stored values of a one-table sheet: its caption, corrected for display scaling."""
+    caption, _decimals, _currency = detect_sheet_scale_and_currency(grid)
+    if caption == 1:
+        caption = _workbook_unit(ws.parent, _largest_number(grid)) or 1
+    divisors: dict[int, int] = {}
+    for r_idx, row in enumerate(grid):
+        for c_idx, value in enumerate(row):
+            if isinstance(value, float | int) and abs(value) >= 1_000 and not _is_year_int(value):
+                found = format_display_divisor(ws.cell(r_idx + 1, c_idx + 1).number_format)
+                divisors[found] = divisors.get(found, 0) + 1
+    usual = max(divisors, key=lambda d: divisors[d]) if divisors else 1
+    return max(1, caption // usual)
+
+
+def _row_scales(grid: list[list[object]]) -> list[int | None]:
+    """Resolve the monetary unit of every row from the nearest applicable unit caption.
+
+    A caption on a row without numbers ("Balance sheet, in € bn", or a row of "£bn" cells)
+    applies until the next one; a caption inside a data row's own label applies to that row.
+    """
+    active: int | None = None
+    for row in grid[:12]:
+        active = active or _first_unit(row)
+    scales: list[int | None] = []
+    for row in grid:
+        has_numbers = any(
+            isinstance(c, (int, float)) and not isinstance(c, bool) and not _is_year_int(c)
+            for c in row[1:]
+        )
+        own = _first_unit(row)
+        if own is not None and not has_numbers:
+            active = own
+        scales.append(own if own is not None and has_numbers else active)
+    return scales
+
+
+# Within one table, the line that states the metric best, whatever order the issuer prints it in.
+_PREFERRED_ROW_RE: dict[str, re.Pattern[str]] = {
+    "net_income": re.compile(r"attributable|^group net income"),
+}
+_TOTAL_ROW_RE = re.compile(r"^total\b")
+
+
+def _is_preferred_row(metric_key: str, row_label: str) -> bool:
+    return bool(_PREFERRED_ROW_RE.get(metric_key, _TOTAL_ROW_RE).search(row_label))
+
+
+_PERCENT_POINT_THRESHOLD: dict[str, float] = {
+    # Ratios that legitimately exceed 100%; stored either as 1.43 or as 143.
+    "lcr": 10.0,
+    "nsfr": 10.0,
+    "npl_coverage_ratio": 5.0,
+    "cost_to_income": 2.5,
+    # 0.85 can only be 0.85%: a bank with 85% bad loans does not publish a databook.
+    "npl_ratio": 0.35,
+    "cost_of_risk": 0.05,
+}
+# Below these values a ratio cannot be meant literally as percentage points.
+_SMALLEST_RATIO: dict[str, float] = {
+    "npl_ratio": 0.0002,
+    "cost_of_risk": 0.0001,
+    "cost_to_income": 0.05,
+    "cet1_ratio": 0.03,
+    "tier1_ratio": 0.03,
+    "total_capital_ratio": 0.03,
+    "lcr": 0.5,
+    "nsfr": 0.5,
+    "npl_coverage_ratio": 0.05,
+}
+
+
+def _ratio_gap(a: float, b: float) -> float:
+    return abs(math.log(a / b)) if a > 0 and b > 0 else math.inf
+
+
+def _normalize_ratio_row(
+    metric_key: str, row_label: str, cells: list[tuple[tuple[int, str, str, str], float, object]]
+) -> list[float]:
+    """Convert one ratio row to decimals, deciding the convention once for the whole row."""
+    values = [value for _period, value, _fmt in cells]
+    if not values:
+        return []
+    if "bps" in row_label or "basis point" in row_label:
+        return [v / 10_000.0 for v in values]
+    # Cells Excel displays as a percentage are decimals already; decide the rest together, so
+    # that 0.9 next to 1.3 in a percentage-point row is read as 0.9%, not 90%.
+    plain = [abs(v) for _period, v, fmt in cells if not format_is_percent(fmt)]
+    threshold = _PERCENT_POINT_THRESHOLD.get(metric_key, 1.0)
+    in_points = bool(plain) and (
+        max(plain) > threshold
+        or any('%"' in str(fmt) or "\\%" in str(fmt) for _period, _v, fmt in cells)
+    )
+    shown = [abs(v) for _period, v, fmt in cells if format_is_percent(fmt) and v]
+    if shown and any(plain):
+        # Neighbours that Excel shows as percentages settle what the plain cells mean.
+        usual = sorted(shown)[len(shown) // 2]
+        in_points = _ratio_gap(max(plain) / 100.0, usual) < _ratio_gap(max(plain), usual)
+    elif plain and not in_points and "%" in row_label:
+        # "(%)" on a plain number means points, unless that would be impossibly small.
+        in_points = max(plain) / 100.0 >= _SMALLEST_RATIO.get(metric_key, 0.01)
+    return [
+        v / 100.0 if in_points and not format_is_percent(fmt) else v for _period, v, fmt in cells
+    ]
+
+
+def _is_period_row(row: Sequence[object], periods: Mapping[int, Any]) -> bool:
+    """A single-period header: every filled cell beside the caption names a period."""
+    filled = [i for i, c in enumerate(row) if i > 0 and c is not None and _norm_label(c)]
+    return bool(filled) and all(i in periods for i in filled)
+
+
+# A separate column may qualify the line ("Net income" | "adjusted").
+_QUALIFIER_RE = re.compile(
+    r"\b(?:adjusted|underlying|average|pro[\s-]?forma|non-?gaap|normali[sz]ed|excluding|excl)\b"
+)
+
+
+def _is_qualified(row: Sequence[object], first_figure_col: int) -> bool:
+    texts = [_norm_label(c) for c in row[:first_figure_col] if isinstance(c, str)]
+    return any(_QUALIFIER_RE.search(t) for t in texts[1:])
+
+
+_AGREEMENT_TOLERANCE = 0.03
+
+
+def _agreement(
+    series: _Series, reference: Mapping[tuple[int, str, str], Sequence[float]]
+) -> tuple[int, int]:
+    """Return `(agreeing, compared)` slots between a series and reference values."""
+    agreeing = compared = 0
+    for slot, (value, _pe) in series.values.items():
+        refs = reference.get(slot)
+        if refs is None and slot[1] == "Q4" and slot[2] == "instant":
+            refs = reference.get((slot[0], "FY", "instant"))
+        if not refs:
+            continue
+        compared += 1
+        if any(
+            abs(abs(value) - abs(ref)) <= _AGREEMENT_TOLERANCE * max(abs(ref), 1e-9) for ref in refs
+        ):
+            agreeing += 1
+    return agreeing, compared
+
+
+def _typical_distance(
+    series: _Series, reference: Mapping[tuple[int, str, str], Sequence[float]]
+) -> float:
+    """Median multiplicative distance between a series and its reference values."""
+    distances = sorted(
+        min(max(abs(value / ref), abs(ref / value)) if value and ref else math.inf for ref in refs)
+        for slot, (value, _pe) in series.values.items()
+        if (refs := reference.get(slot))
+    )
+    return distances[len(distances) // 2] if distances else 1.0
+
+
+def _apply_anchor_unit(
+    series: list[_Series],
+    anchors: Mapping[str, Mapping[tuple[int, str, str], Sequence[float]]],
+) -> None:
+    """Resolve sheets without a unit caption from the size of the issuer's filed figures.
+
+    Candidate units are 1000x apart, so comparing annualized rows with filed annual figures
+    identifies at most one. At least two metrics must agree and none may contradict.
+    """
+    annual: dict[str, list[float]] = {}
+    for metric_key, slots in anchors.items():
+        sizes = [abs(v) for (_fy, fp, _d), vals in slots.items() if fp == "FY" for v in vals if v]
+        if sizes:
+            annual[metric_key] = sizes
+    by_sheet: dict[str, list[_Series]] = {}
+    for item in series:
+        if not item.unit_known and item.metric_key in annual:
+            by_sheet.setdefault(item.sheet, []).append(item)
+    for sheet, items in by_sheet.items():
+        votes: dict[int, set[str]] = {}
+        for item in items:
+            reference = sorted(annual[item.metric_key])[len(annual[item.metric_key]) // 2]
+            annualized = sorted(
+                abs(value) * {"3M": 4.0, "6M": 2.0, "9M": 4 / 3}.get(dur, 1.0)
+                for (_fy, _fp, dur), (value, _pe) in item.values.items()
+            )
+            typical = annualized[len(annualized) // 2]
+            for factor in (1, 1_000, 1_000_000, 1_000_000_000):
+                if typical and 0.05 <= typical * factor / reference <= 20.0:
+                    votes.setdefault(factor, set()).add(item.metric_key)
+        if len(votes) != 1:
+            continue
+        factor, metrics = next(iter(votes.items()))
+        if len(metrics) < 2:
+            continue
+        for item in series:
+            if item.sheet == sheet and not item.unit_known:
+                item.values = {k: (v * factor, pe) for k, (v, pe) in item.values.items()}
+                item.unit_known, item.unit = True, factor
+
+
+def _select_group_series(
+    candidates: list[_Series],
+    reference: Mapping[tuple[int, str, str], Sequence[float]],
+) -> list[_Series]:
+    """Order the series that describe the group for one metric; divisions are never returned.
+
+    A series that matches filed figures wins, then an explicitly group-level sheet, then the
+    largest one (a division cannot exceed its group). Further sheets may only add periods when
+    they agree with the chosen series, or are group-level and have nothing to compare.
+    """
+    eligible: list[tuple[tuple[int, int, float, int, int, int], _Series]] = []
+    for item in candidates:
+        if item.scope == "segment" or not item.values:
+            continue
+        agreeing, compared = _agreement(item, reference)
+        # An explicit group sheet may use its own definition; only a figure of another order of
+        # magnitude disqualifies it. A sheet that does not say what it covers gets no such credit.
+        if compared and not agreeing:
+            tolerated = item.scope == "group" and _typical_distance(item, reference) < 5.0
+            anchor_rank = 1 if tolerated else 0
+        else:
+            anchor_rank = 1
+        # One close year is no proof that a country sheet is the group, so agreement only
+        # decides between sheets that claim the same scope.
+        scope_rank = 2 * int(item.scope == "group") + int(bool(agreeing))
+        eligible.append(
+            (
+                (
+                    anchor_rank,
+                    scope_rank,
+                    0.0 if item.is_ratio or item.scope == "group" else item.magnitude,
+                    # A table in millions is more precise than a summary rounded to billions.
+                    -item.unit,
+                    -item.order[0],
+                    -item.order[1],
+                ),
+                item,
+            )
+        )
+    if not eligible:
+        return []
+    eligible.sort(key=lambda pair: pair[0], reverse=True)
+    chosen = [eligible[0][1]]
+    covered: dict[tuple[int, str, str], list[float]] = {
+        slot: [value] for slot, (value, _pe) in chosen[0].values.items()
+    }
+    for rank, item in eligible[1:]:
+        agreeing, compared = _agreement(item, covered)
+        if compared and agreeing * 2 < compared:
+            continue
+        if not compared and (rank[0] == 0 or item.scope != "group"):
+            continue
+        chosen.append(item)
+        for slot, (value, _pe) in item.values.items():
+            covered.setdefault(slot, []).append(value)
+    return chosen
+
+
+def _sheet_series(
+    ws: Any,
+    *,
+    sheet_order: int,
+    cfg: Mapping[str, Any],
+    fy_end_month: int,
+    filed_date: str,
+    max_period_end: date,
+) -> list[_Series]:
+    """Read every mapped metric row of one sheet into candidate series."""
+    rows_cfg = cfg.get("rows")
+    if not isinstance(rows_cfg, dict) or not rows_cfg:
+        return []
+    grid = _read_sheet_grid_with_merged_fill(ws)
+    if not grid:
+        return []
+    max_cols = max(len(r) for r in grid)
+    norm_rows_cfg = {_clean_row_label(k): v for k, v in rows_cfg.items() if isinstance(v, dict)}
+    tolerant_rows_cfg = {_normalize_alias_key(k): v for k, v in norm_rows_cfg.items()}
+
+    def _mapped_spec(row: list[object]) -> dict[str, Any] | None:
+        label = _extract_row_label(row)
+        return norm_rows_cfg.get(label) or tolerant_rows_cfg.get(_normalize_alias_key(label))
+
+    def _headers(r_idx: int) -> dict[int, tuple[int, str, str, str]]:
+        return _parse_header_pair(
+            grid[r_idx],
+            grid[r_idx + 1] if r_idx + 1 < len(grid) else [],
+            max_cols=max_cols,
+            fy_end_month=fy_end_month,
+            filed_date=filed_date,
+            captions=_column_captions(grid, r_idx, max_cols),
+            max_period_end=max_period_end,
+        )
+
+    col_periods: dict[int, tuple[int, str, str, str]] = {}
+    best_r_idx = 0
+    best_score = (0, 0, 0)
+    # The first table's header stands above its first figures; later tables bring their own.
+    first_figures = next(
+        (
+            idx
+            for idx, row in enumerate(grid)
+            if _mapped_spec(row) is not None
+            and any(isinstance(c, float | int) and not _is_year_int(c) for c in row[1:])
+        ),
+        len(grid),
+    )
+    header_limit = min(12, len(grid))
+    if first_figures > 0 and any(len(_headers(i)) for i in range(min(first_figures, header_limit))):
+        header_limit = min(first_figures, header_limit)
+    for r_idx in range(header_limit):
+        found = _headers(r_idx)
+        # Count distinct periods so a forward-filled year header ("2026", "2026")
+        # never outscores the actual (year, quarter) header pair below it.
+        distinct = set(found.values())
+        specific = sum(1 for _fy, fp, _d, _pe in distinct if fp != "FY")
+        score = (1 if specific > 0 else 0, len(distinct), specific)
+        if score > best_score:
+            col_periods, best_r_idx, best_score = found, r_idx, score
+    if not col_periods:
+        return []
+    col_periods = _scope_col_periods_to_group_block(grid, best_r_idx, col_periods)
+    col_periods = _filter_non_reported_subcolumns(grid, best_r_idx, col_periods)
+
+    scale_override = int(cfg.get("scale") or 0)
+    row_scales = _row_scales(grid)
+    title_rows = [_norm_label(row[c]) for row in grid[:5] for c in range(min(2, len(row)))]
+    scope = classify_sheet_scope(_norm_label(ws.title), title_rows)
+    has_total_equity = "total equity" in norm_rows_cfg and any(
+        _extract_row_label(r) == "total equity" for r in grid
+    )
+
+    out: list[_Series] = []
+    seen: dict[tuple[str, int], _Series] = {}
+    active, block, header_r_idx = col_periods, 0, best_r_idx
+    for r_idx, row in enumerate(grid):
+        row_lbl = _extract_row_label(row)
+        spec = _mapped_spec(row)
+        if spec is None:
+            # Stacked tables repeat the header with other periods (e.g. a second table below).
+            # The row right below a header is its second line, never a new table.
+            if r_idx > header_r_idx + 1:
+                stacked = _headers(r_idx)
+                if len(set(stacked.values())) >= 2 or _is_period_row(row, stacked):
+                    active = _filter_non_reported_subcolumns(
+                        grid, r_idx, _scope_col_periods_to_group_block(grid, r_idx, stacked)
+                    )
+                    block, header_r_idx = block + 1, r_idx
+            continue
+        if has_total_equity and row_lbl == "shareholders' equity":
+            continue
+        if _is_qualified(row, min(active)):
+            continue
+        metric_key = str(spec.get("metric_key") or "")
+        # The first row of a table is the group; later repeats break it down by division. Only a
+        # better-stated line ("Total operating expenses") replaces an earlier component.
+        earlier = seen.get((metric_key, block))
+        if not metric_key or (
+            earlier is not None
+            and (
+                _is_preferred_row(metric_key, earlier.row_label)
+                or not _is_preferred_row(metric_key, row_lbl)
+            )
+        ):
+            continue
+        cells: list[tuple[tuple[int, str, str, str], float, object]] = []
+        taken: set[tuple[int, str, str]] = set()
+        for c_idx, period in active.items():
+            value = row[c_idx] if c_idx < len(row) else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if not math.isfinite(float(value)) or period[:3] in taken:
+                continue
+            taken.add(period[:3])
+            fmt = ws.cell(row=r_idx + 1, column=c_idx + 1).number_format
+            cells.append((period, float(value), fmt))
+        if not cells:
+            continue
+        statement = str(spec.get("statement") or "pnl")
+        is_ratio = bool(spec.get("is_ratio"))
+        sign = float(spec.get("sign_multiplier") or 1.0)
+        scale: int | None = None
+        if is_ratio:
+            values = _normalize_ratio_row(metric_key, _norm_label(row[0] or row_lbl), cells)
+        else:
+            scale = scale_override or row_scales[r_idx]
+            values = [
+                v * (scale or 1) / (format_display_divisor(fmt) if scale else 1)
+                for _period, v, fmt in cells
+            ]
+        metric = BANK_SPEC_BY_KEY.get(metric_key)
+        is_flow = statement in ("pnl", "cf") or (
+            is_ratio and not (metric is not None and not metric.is_flow)
+        )
+        item = _Series(
+            sheet=str(ws.title),
+            scope=scope,
+            order=(sheet_order, r_idx),
+            metric_key=metric_key,
+            label=str(spec.get("label") or row_lbl or metric_key),
+            row_label=row_lbl,
+            statement=statement,
+            is_ratio=is_ratio,
+            unit_known=is_ratio or scale is not None,
+            unit=scale or 1,
+        )
+        for ((fy, fp, dur, pe), _raw, _fmt), value in zip(cells, values, strict=True):
+            if is_flow and dur == "unknown":
+                continue
+            keeps_duration = statement in ("pnl", "cf") or (
+                is_flow and not cfg.get("is_balance_sheet")
+            )
+            slot = (fy, fp, dur if keeps_duration else "instant")
+            item.values.setdefault(slot, (value * sign, pe))
+        if item.values:
+            if earlier is not None:
+                out.remove(earlier)
+            seen[(metric_key, block)] = item
+            out.append(item)
+    return out
+
+
 def extract_databook_observations(
-    xlsx_bytes: bytes,
+    xlsx: bytes | openpyxl.Workbook,
     *,
     source_key: str,
     mapping: dict[str, Any],
     document_id: str = "",
     filed_date: str = "",
     fy_end_month: int = 12,
+    document_period: str = "",
+    anchors: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """Deterministically read numeric cells from an `.xlsx` databook using a declarative mapping."""
+    """Read group-level figures from an `.xlsx` databook using a declarative mapping.
+
+    `anchors` are independently filed observations (XBRL) for the same issuer. They choose
+    between competing sheets and settle missing units; they never overwrite a value. Rows start
+    `unverified`: `databook_quality.qualify_observations` decides what has been corroborated.
+    """
     sheets_cfg = mapping.get("sheets")
     if not isinstance(sheets_cfg, dict) or not sheets_cfg:
         return []
 
-    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=False)
+    reference: dict[str, dict[tuple[int, str, str], list[float]]] = {}
+    for obs in anchors:
+        if int(obs.get("tier") or 3) != 1 or str(obs.get("basis") or "reported") != "reported":
+            continue
+        slot = (int(obs["fiscal_year"]), str(obs["fiscal_period"]), str(obs["duration"]))
+        reference.setdefault(str(obs["metric_key"]), {}).setdefault(slot, []).append(
+            float(obs["value"])
+        )
+
     clean_filed = sanitize_filed_date(filed_date)
-    observations: list[dict[str, Any]] = []
-
-    try:
-        # Detect a workbook-level fallback currency so sheets that omit 'EUR'/'€'
-        # in their top rows (e.g. a dedicated Capital/RWA tab) inherit it.
-        workbook_ccy = ""
-        for cand_name, cand_cfg in sheets_cfg.items():
-            if isinstance(cand_cfg, dict) and cand_cfg.get("currency"):
-                workbook_ccy = str(cand_cfg["currency"])
-                break
-            if cand_name in wb.sheetnames:
-                _, _, cand_ccy = detect_sheet_scale_and_currency(
-                    _read_sheet_grid_with_merged_fill(wb[cand_name])
-                )
-                if cand_ccy:
-                    workbook_ccy = cand_ccy
-                    break
-
-        for sheet_name, cfg in sheets_cfg.items():
+    max_period_end = _max_allowed_period_end(
+        clean_filed, document_period=document_period, fy_end_month=fy_end_month
+    )
+    series: list[_Series] = []
+    currencies: dict[str, str] = {}
+    workbook_ccy = ""
+    workbook_units: dict[str, int | None] = {}
+    with _opened(xlsx) as wb:
+        for sheet_order, (sheet_name, cfg) in enumerate(sheets_cfg.items()):
             if sheet_name not in wb.sheetnames or not isinstance(cfg, dict):
                 continue
-            rows_cfg = cfg.get("rows")
-            if not isinstance(rows_cfg, dict) or not rows_cfg:
-                continue
             ws = wb[sheet_name]
-            grid = _read_sheet_grid_with_merged_fill(ws)
-            if not grid:
-                continue
-
-            is_bs = bool(cfg.get("is_balance_sheet"))
-            auto_scale, auto_dec, auto_ccy = detect_sheet_scale_and_currency(grid)
-            scale = int(cfg.get("scale") or auto_scale)
-            decimals = cfg.get("decimals", auto_dec)
-            currency = str(cfg.get("currency") or auto_ccy or workbook_ccy)
-            locator = f"section:sheet-{_slugify(sheet_name)}"
-
-            # Locate column -> period mapping across header rows (top 12 rows)
-            col_periods: dict[int, tuple[int, str, str, str]] = {}
-            best_r_idx = 0
-            best_score = (0, 0, 0)
-            max_cols = max(len(r) for r in grid)
-            for r_idx in range(min(12, len(grid))):
-                top_row = grid[r_idx]
-                sub_row = grid[r_idx + 1] if r_idx + 1 < len(grid) else []
-                found_in_pair = _parse_header_pair(
-                    top_row,
-                    sub_row,
-                    max_cols=max_cols,
+            _scale, _dec, sheet_ccy = detect_sheet_scale_and_currency(
+                _read_sheet_grid_with_merged_fill(ws, max_rows=12)
+            )
+            currencies[sheet_name] = str(cfg.get("currency") or sheet_ccy)
+            workbook_ccy = workbook_ccy or currencies[sheet_name]
+            workbook_units[sheet_name] = _workbook_unit(
+                wb, _largest_number(_read_sheet_grid_with_merged_fill(ws))
+            )
+            series.extend(
+                _sheet_series(
+                    ws,
+                    sheet_order=sheet_order,
+                    cfg=cfg,
                     fy_end_month=fy_end_month,
                     filed_date=clean_filed,
+                    max_period_end=max_period_end,
                 )
-                # Count distinct periods so a forward-filled year header ("2026", "2026")
-                # never outscores the actual (year, quarter) header pair below it.
-                distinct_periods = set(found_in_pair.values())
-                specific_count = sum(1 for _fy, fp, _d, _pe in distinct_periods if fp != "FY")
-                cand_score = (1 if specific_count > 0 else 0, len(distinct_periods), specific_count)
-                if cand_score > best_score:
-                    col_periods = found_in_pair
-                    best_r_idx = r_idx
-                    best_score = cand_score
-
-            if not col_periods:
-                continue
-
-            col_periods = _scope_col_periods_to_group_block(grid, best_r_idx, col_periods)
-            col_periods = _filter_non_reported_subcolumns(grid, best_r_idx, col_periods)
-
-            # Extract mapped rows deterministically from raw numeric cells
-            norm_rows_cfg = {
-                _clean_row_label(k): v for k, v in rows_cfg.items() if isinstance(v, dict)
-            }
-            tolerant_rows_cfg = {_normalize_alias_key(k): v for k, v in norm_rows_cfg.items()}
-            has_total_equity = "total equity" in norm_rows_cfg and any(
-                _extract_row_label(r) == "total equity" for r in grid
             )
-            active_col_periods = col_periods
-            sheet_obs: list[dict[str, Any]] = []
-            for r_idx, row in enumerate(grid):
-                if not row:
+
+    _apply_anchor_unit(series, reference)
+    for item in series:
+        unit = workbook_units.get(item.sheet)
+        if not item.unit_known and unit is not None:
+            item.values = {k: (v * unit, pe) for k, (v, pe) in item.values.items()}
+            item.unit = unit
+    workbook_ccy = workbook_ccy or _usual_currency(anchors)
+    by_metric: dict[tuple[str, str], list[_Series]] = {}
+    for item in series:
+        by_metric.setdefault((item.statement, item.metric_key), []).append(item)
+
+    observations: list[dict[str, Any]] = []
+    for (statement, metric_key), candidates in by_metric.items():
+        taken: set[tuple[int, str, str]] = set()
+        for item in _select_group_series(candidates, reference.get(metric_key, {})):
+            for (fy, fp, dur), (value, period_end) in item.values.items():
+                if (fy, fp, dur) in taken:
                     continue
-                row_lbl = _extract_row_label(row)
-                spec = norm_rows_cfg.get(row_lbl) or tolerant_rows_cfg.get(
-                    _normalize_alias_key(row_lbl)
+                taken.add((fy, fp, dur))
+                observations.append(
+                    {
+                        "source_key": source_key,
+                        "statement": statement,
+                        "metric_key": metric_key,
+                        "label": item.label,
+                        "fiscal_year": fy,
+                        "fiscal_period": fp,
+                        "period_end": period_end,
+                        "duration": dur,
+                        "basis": "reported",
+                        "value": value,
+                        "currency": "ratio"
+                        if item.is_ratio
+                        else currencies.get(item.sheet) or workbook_ccy,
+                        "scale": 1,
+                        "decimals": None
+                        if item.is_ratio
+                        else {1_000_000_000: -9, 1_000_000: -6, 1_000: -3}.get(item.unit),
+                        "document_id": document_id,
+                        "locator": f"section:sheet-{_slugify(item.sheet)}",
+                        "tier": 2,
+                        "source_method": "databook_xlsx",
+                        "concept": f"databook:{item.sheet}:{item.row_label}",
+                        "verification_status": "unverified",
+                        "filed_date": clean_filed,
+                    }
                 )
-                if spec is None:
-                    # Vertical section re-headers (e.g. BAWAG BG T02 lower table with different columns)
-                    if r_idx > best_r_idx:
-                        next_row = grid[r_idx + 1] if r_idx + 1 < len(grid) else []
-                        cand_periods = _parse_header_pair(
-                            row,
-                            next_row,
-                            max_cols=max_cols,
-                            fy_end_month=fy_end_month,
-                            filed_date=clean_filed,
-                        )
-                        if len(set(cand_periods.values())) >= 2:
-                            active_col_periods = _filter_non_reported_subcolumns(
-                                grid,
-                                r_idx,
-                                _scope_col_periods_to_group_block(grid, r_idx, cand_periods),
-                            )
-                    continue
-                if has_total_equity and row_lbl == "shareholders' equity":
-                    continue
-                mkey = str(spec.get("metric_key") or "")
-                stmt = str(spec.get("statement") or "pnl")
-                mlabel = str(spec.get("label") or row_lbl or mkey)
-                is_ratio = bool(spec.get("is_ratio"))
-                sign_mult = float(spec.get("sign_multiplier") or 1.0)
-                if not mkey:
-                    continue
-                is_flow = stmt in ("pnl", "cf")
-
-                for c_idx, (fy, fp, dur, pe) in active_col_periods.items():
-                    if c_idx >= len(row):
-                        continue
-                    cell_val = row[c_idx]
-                    if isinstance(cell_val, bool) or not isinstance(cell_val, (int, float)):
-                        continue
-                    num = float(cell_val) * sign_mult
-                    if not math.isfinite(num):
-                        continue
-                    if is_ratio:
-                        # Normalize percentage-point ratios (e.g. 16.34 -> 0.1634) to decimal
-                        final_val = num / 100.0 if 1.0 < abs(num) <= 100.0 else num
-                    else:
-                        final_val = num * scale
-                    mspec = BANK_SPEC_BY_KEY.get(mkey)
-                    if is_flow:
-                        obs_dur = dur
-                    elif stmt == "bs" or (
-                        stmt == "capital"
-                        and (not is_ratio or (mspec is not None and not mspec.is_flow))
-                    ):
-                        obs_dur = "instant"
-                    else:
-                        obs_dur = "instant" if is_bs else dur
-                    sheet_obs.append(
-                        {
-                            "source_key": source_key,
-                            "statement": stmt,
-                            "metric_key": mkey,
-                            "label": mlabel,
-                            "fiscal_year": fy,
-                            "fiscal_period": fp,
-                            "period_end": pe,
-                            "duration": obs_dur,
-                            "basis": "reported",
-                            "value": final_val,
-                            "currency": "ratio" if is_ratio else currency,
-                            "scale": 1,
-                            "decimals": None if is_ratio else decimals,
-                            "document_id": document_id,
-                            "locator": locator,
-                            "tier": 2,
-                            "source_method": "databook_xlsx",
-                            "concept": f"databook:{sheet_name}:{row_lbl}",
-                            "verification_status": "verified",
-                            "filed_date": clean_filed,
-                        }
-                    )
-            _calibrate_capital_sheet_scales(sheet_obs, base_scale=scale)
-            observations.extend(sheet_obs)
-    finally:
-        wb.close()
-
+    # A wrong unit caption concerns one sheet; it says nothing about the others.
+    by_sheet: dict[str, list[dict[str, Any]]] = {}
+    for obs in observations:
+        # The concept carries the sheet's own name; locators collapse non-Latin names.
+        by_sheet.setdefault(str(obs["concept"]).rsplit(":", 1)[0], []).append(obs)
+    for sheet_obs in by_sheet.values():
+        _calibrate_capital_sheet_scales(sheet_obs)
     return observations
 
 
-def _calibrate_capital_sheet_scales(sheet_obs: list[dict[str, Any]], *, base_scale: int) -> None:
+def _usual_currency(anchors: Sequence[Mapping[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for obs in anchors:
+        currency = str(obs.get("currency") or "")
+        if re.fullmatch(r"[A-Z]{3}", currency):
+            counts[currency] = counts.get(currency, 0) + 1
+    return max(counts, key=lambda c: counts[c]) if counts else ""
+
+
+def databook_document_period(*, fiscal_period: str, title: str, fy_end_month: int = 12) -> str:
+    """Reporting period of a databook from its catalogue period, else from its title."""
+    if _CANONICAL_PERIOD_RE.match(fiscal_period.strip().upper()):
+        return fiscal_period.strip().upper()
+    return normalize_fiscal_period(title=title, fy_end_month=fy_end_month) or ""
+
+
+def _calibrate_capital_sheet_scales(
+    sheet_obs: list[dict[str, Any]], *, base_scale: int = 1_000
+) -> None:
     """Self-calibrate monetary scales on Balance Sheet, P&L, and Capital sheets.
 
     Handles European bank databooks that label a sheet 'Balance Sheet, bn' or 'Capital, bn'

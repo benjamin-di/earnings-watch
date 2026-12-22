@@ -388,7 +388,9 @@ async def test_worker_backfills_missing_sec_20f_guards_rule_309_and_caches(
     )
     assert res1.errors == []
     assert res1.facts_updated == 1
-    assert sorted(xml_fetches) == ["20f", "cover", "rule309"]
+    # Company facts read each report once; segment tables read the instance once more.
+    assert set(xml_fetches) == {"20f", "cover", "rule309"}
+    assert max(xml_fetches.count(name) for name in xml_fetches) <= 2
 
     meta = store.get_company_facts("nu-test")
     assert meta is not None

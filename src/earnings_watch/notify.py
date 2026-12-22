@@ -13,8 +13,10 @@ import smtplib
 import ssl
 import stat
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .engine.result_links import published_recently, result_documents
 from .errors import EarningsError
 from .model.events import canonicalize_tz
 from .render import render_email
@@ -294,6 +296,39 @@ def _upcoming_sort_key(ev: dict) -> tuple:
     )
 
 
+_TRACKING = ("utm_", "gclid", "fbclid", "mc_cid", "mc_eid")
+
+
+def _file_keys(doc: dict) -> set[tuple[str, str]]:
+    """What identifies one published file: its address without tracking, and its content."""
+    event = str(doc.get("event_id") or "")
+    parts = urlsplit(str(doc.get("url") or ""))
+    query = "&".join(
+        sorted(q for q in parts.query.split("&") if q and not q.lower().startswith(_TRACKING))
+    )
+    address = f"{(parts.hostname or '').removeprefix('www.')}{parts.path.rstrip('/')}?{query}"
+    keys = {(event, address)}
+    if doc.get("sha256"):
+        keys.add((event, str(doc["sha256"])))
+    return keys
+
+
+def _one_per_file(documents: list[dict]) -> list[dict]:
+    """Merge records of the same file; "release" is the role that decides about an alert."""
+    merged: list[tuple[set[tuple[str, str]], dict]] = []
+    for doc in documents:
+        keys = _file_keys(doc)
+        for known, first in merged:
+            if known & keys:
+                known |= keys
+                if doc.get("role") == "release":
+                    first["role"] = "release"
+                break
+        else:
+            merged.append((keys, dict(doc)))
+    return [doc for _keys, doc in merged]
+
+
 def notices(
     settings,
     person: str,
@@ -374,9 +409,16 @@ def notices(
         common_meta["manage_url"] = manage_url
     documents = [
         _enrich_doc(d)
-        for d in service.library.documents()
+        for d in (
+            service.library.documents()
+            + result_documents(
+                [e for e in events_by_id.values() if published_recently(e, today)],
+                service.library.ir_assets(),
+            )
+        )
         if d["verified"] and d["event_id"] in events_by_id
     ]
+    documents = _one_per_file(documents)
     with connect(settings.db) as db:
         metadata = dict(
             db.execute(
@@ -444,8 +486,8 @@ def notices(
                         )
                     continue
                 initial = json.loads(previous["payload"])
-                old_ids = {d["id"] for d in initial["documents"]}
-                if not any(d["id"] not in old_ids for d in docs):
+                known = set().union(*(_file_keys(d) for d in initial["documents"]))
+                if all(_file_keys(d) & known for d in docs):
                     continue
                 initial_sent_at = initial.get("sent_at")
                 if initial_sent_at:

@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.49.0] - 2026-12-22
+
+### Added
+- **Segments tab**: revenue and operating income by segment, product and region from SEC XBRL, nested and ordered as the issuer's own tables, with share, growth, margin and a tie-out to the reported total. Also included in `filings_statements` and `earnings_company_brief`.
+- `withheld` in financial statements lists figures that were left out on purpose, with a reason. See `docs/FINANCIALS.md`.
+- `earnings_status` reports `last_full_sweep`.
+- Results events show the issuer's own release, presentation, filing and databook, matched by fiscal period.
+
+### Fixed
+- **Wrong figures labelled `verified`**: spreadsheet figures could come from a division, a change column or the wrong unit. Group figures are now read from explicit layout signals, and `verified` is earned by matching filed XBRL or by arithmetic within the document.
+- **Nightly check**: one failing issuer site no longer stops the check of every other company, and a missed night is caught up.
+- **Dividends**: preferred-stock amounts and dates are no longer attributed to the common dividend, and an entry needs a quote that states an ex, record or payment date.
+- An annual report publication no longer moves or disputes the results date.
+- Re-reading the same facts no longer creates event revisions.
+- Price reactions use the session in which the market could react, from the release clock or the regulator's acceptance time, on the listing venue's calendar.
+- `earnings_get_events` accepts the dividend ids returned by `earnings_upcoming` and returns the events it found when others are unknown.
+- 6-K filings carry the title, type and period stated in their text; data supplements count as published results and periods before a listing are not overdue.
+- Assets and equity of issuers that file under US GAAP and IFRS are no longer mixed in one column.
+
+### Changed
+- MCP `filings_statements` no longer repeats every row under `statements`; use `rows`. The concise company brief moves `unit` from each cell to its row and leaves out per-cell provenance.
+- Tentative issuer dates are labelled "Issuer date, not final".
+
+### Upgrade
+- Action required: none. The filings worker rebuilds stored spreadsheet figures, dividends and 6-K titles once from retained originals; allow a few minutes on the first pass. SEC segment data fills in over the next passes.
+- Rollback: compatible with 0.48.3. No schema change; the older version reads the rebuilt rows.
+
 ## [0.48.3] - 2026-12-14
 
 ### Security

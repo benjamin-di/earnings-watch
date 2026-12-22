@@ -588,7 +588,10 @@ class FilingsService:
                     obs = {**obs, "document_id": matched_doc}
             filtered_stored.append(obs)
 
-        all_obs = [*filtered_stored, *sec_obs]
+        from filings_library.databook_quality import qualify_observations, summarize_withheld
+        from filings_library.segment_sync import read_segments
+
+        all_obs, withheld = qualify_observations([*filtered_stored, *sec_obs])
         if not all_obs:
             return {
                 "source_key": resolved,
@@ -728,7 +731,8 @@ class FilingsService:
                                 existing_pnl_slots.add(slot)
                                 fallback_obs.append(obs)
                     if fallback_obs:
-                        all_obs = [*all_obs, *fallback_obs]
+                        all_obs, rejected = qualify_observations([*all_obs, *fallback_obs])
+                        withheld.extend(rejected)
             except Exception:
                 bank_bs_bridge = None
 
@@ -749,6 +753,14 @@ class FilingsService:
             "periodicity": norm_periodicity,
             "has_facts": True,
             **stmts,
+            "withheld": summarize_withheld(withheld),
+            "segments": read_segments(
+                self._store,
+                self._cas,
+                resolved,
+                periodicity=norm_periodicity,
+                max_periods=bounded_periods,
+            ),
         }
 
     async def statements(
@@ -811,12 +823,13 @@ class FilingsService:
         person: str,
         source_key: str,
         *,
-        statement: Literal["pnl", "bs", "cf"] = "pnl",
+        statement: Literal["pnl", "bs", "cf", "segments"] = "pnl",
         periodicity: Literal["annual", "quarterly", "interim"] = "annual",
         cf_mode: Literal["ytd", "standalone"] = "ytd",
         max_periods: int = 8,
     ) -> dict[str, Any]:
         """Return multi-period As-Reported SEC financial statements with `_cal.xml` tie-outs."""
+        from filings_library.segment_sync import read_segments
         from filings_library.statement_stitcher import stitch_as_reported_statement
 
         allowed = await self._allowed_keys(person)
@@ -836,9 +849,16 @@ class FilingsService:
                         trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
                     except Exception:
                         continue
+            segments = read_segments(
+                self._store,
+                self._cas,
+                resolved,
+                periodicity=periodicity,
+                max_periods=bounded_periods,
+            )
             stitched = stitch_as_reported_statement(
                 trees,
-                statement=statement,
+                statement="pnl" if statement == "segments" else statement,
                 periodicity=periodicity,
                 cf_mode=cf_mode,
                 fy_end_month=company.fy_end_month if company else 12,
@@ -850,6 +870,8 @@ class FilingsService:
                 "ticker": company.ticker if company else "",
                 "name": company.name if company else resolved,
                 **stitched,
+                "has_segments": segments["available"],
+                **({"segments": segments} if statement == "segments" else {}),
             }
 
         return await self._run_db(_query)

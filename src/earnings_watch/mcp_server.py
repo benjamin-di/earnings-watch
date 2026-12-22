@@ -471,6 +471,11 @@ def create(settings: Settings) -> FastMCP:
                         adapters = sorted(adapters_set)
                         financials_snapshot: dict[str, Any] = {"has_facts": False}
                         if want_financials:
+                            from filings_library.compact import (
+                                compact_statements,
+                                without_duplicate_sections,
+                            )
+
                             fcas = ContentAddressedStore(settings.filings_data_dir, readonly=True)
                             fsvc = FilingsService(fstore, fcas, AllCompaniesScopeResolver(fstore))
                             try:
@@ -484,8 +489,13 @@ def create(settings: Settings) -> FastMCP:
                                     stmts.get("has_facts")
                                     and (stmts.get("rows") or stmts.get("periods"))
                                 )
+                                shaped = (
+                                    without_duplicate_sections(stmts)
+                                    if is_detailed
+                                    else compact_statements(stmts)
+                                )
                                 financials_snapshot = {
-                                    **stmts,
+                                    **shaped,
                                     "has_facts": has_financial_facts,
                                     "periodicity": periodicity,
                                 }
@@ -636,6 +646,7 @@ def create(settings: Settings) -> FastMCP:
                     bars=mkt_bars,
                     actions=mkt_acts,
                     events=mkt_events,
+                    release_times=_MktLibraryReader(settings.db).release_times(),
                     range_key="1y",
                 )
                 brief["market"] = {
@@ -669,9 +680,19 @@ def create(settings: Settings) -> FastMCP:
 
             mkt_up_div = read_upcoming_dividend(settings.market_db, source_key)
             if cap_divs or cap_buybacks or mkt_up_div:
+                shown = 12 if is_detailed else 4
+                hidden = {"evidence", "source_sha256", "extracted_at", "dedupe_date"}
+                if is_detailed:
+                    hidden = set()
                 brief["capital_returns"] = {
-                    "dividends": cap_divs[:12],
-                    "buybacks": cap_buybacks[:12],
+                    "dividends": [
+                        {k: v for k, v in row.items() if k not in hidden}
+                        for row in cap_divs[:shown]
+                    ],
+                    "buybacks": [
+                        {k: v for k, v in row.items() if k not in hidden}
+                        for row in cap_buybacks[:shown]
+                    ],
                     "active_buybacks": cap_active,
                     "upcoming_market_dividend": mkt_up_div,
                 }
@@ -716,6 +737,7 @@ def create(settings: Settings) -> FastMCP:
             bars=mkt_bars,
             actions=mkt_acts,
             events=mkt_events,
+            release_times=_MktLibraryReader(settings.db).release_times(),
             range_key=period,
         )
         # Keep MCP response compact while preserving full metrics and reactions.

@@ -294,8 +294,16 @@ class PersonService:
             ik = ev.get("issuer_key")
             if isinstance(ik, str):
                 all_events_by_key.setdefault(ik, []).append(ev)
+        documents = self.library.result_documents()
         selected = [
-            present(e, self.person, self.library, sources_by_key=sources_by_key) for e in selected
+            present(
+                e,
+                self.person,
+                self.library,
+                sources_by_key=sources_by_key,
+                documents=documents,
+            )
+            for e in selected
         ]
         for row in selected:
             if row.get("calendar_title"):
@@ -372,8 +380,16 @@ class PersonService:
         from .presentation import present
 
         sources_by_key = {s.key: s for s in self.library.sources()}
+        documents = self.library.result_documents()
         selected = [
-            present(e, self.person, self.library, sources_by_key=sources_by_key) for e in selected
+            present(
+                e,
+                self.person,
+                self.library,
+                sources_by_key=sources_by_key,
+                documents=documents,
+            )
+            for e in selected
         ]
         if not effective_holdings:
             for row in selected:
@@ -407,13 +423,21 @@ class PersonService:
     def get_events(self, ids: list[str]) -> dict[str, Any]:
         if not 1 <= len(ids) <= 20:
             raise EarningsError("invalid_argument", "provide 1 to 20 event ids")
-        by_id = {row["id"]: row for row in self.library.events()}
-        missing = set(ids) - by_id.keys()
-        if missing:
-            raise EarningsError("not_found", "event not found", ids=sorted(missing))
-        return {
-            "events": [by_id[key] | {"history": by_id[key].get("history", [])[-10:]} for key in ids]
+        # Dividend dates are projected at read time, so look them up the way upcoming() lists them.
+        by_id = {row["id"]: row for row in [*self._events("all"), *self.library.events()]}
+        missing = sorted(set(ids) - by_id.keys())
+        if len(missing) == len(set(ids)):
+            raise EarningsError("not_found", "event not found", ids=missing)
+        result: dict[str, Any] = {
+            "events": [
+                by_id[key] | {"history": by_id[key].get("history", [])[-10:]}
+                for key in ids
+                if key in by_id
+            ]
         }
+        if missing:
+            result["not_found"] = missing
+        return result
 
     def documents(
         self,
@@ -437,7 +461,7 @@ class PersonService:
         normalized_roles = {_DOC_ROLE_ALIASES.get(role, role) for role in roles} if roles else None
         docs = [
             row
-            for row in self.library.documents()
+            for row in self.library.result_documents()
             if row["event_id"] in events
             and (not tickers or events[row["event_id"]]["ticker"] in tickers)
             and (
@@ -733,8 +757,15 @@ class PersonService:
     def _freshness(self) -> dict[str, Any]:
         status = self.library.status()
         last = status.get("last_sweep") or {}
-        result: dict[str, Any] = {"as_of": last.get("ended")}
-        if not last or last.get("exit") != 0:
+        # A retry of one failing company must not make the whole catalogue look fresh.
+        checked_at = (status.get("last_full_sweep") or {}).get("ended")
+        result: dict[str, Any] = {"as_of": checked_at}
+        checked = datetime.fromisoformat(checked_at) if checked_at else None
+        if checked is not None and datetime.now(timezone.utc) - checked > timedelta(hours=30):
+            result["coverage_note"] = (
+                f"Company pages were last fully checked on {checked:%d %b %Y at %H:%M} UTC. Dates may have changed since."
+            )
+        elif not last or last.get("exit") != 0:
             result["coverage_note"] = (
                 "Some company information has not been checked successfully. Sources and certainty are shown for each event."
             )

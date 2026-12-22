@@ -168,7 +168,8 @@ _RECORD_DATE_PATTERNS = (
     re.compile(
         rf"(?:shareholders|stockholders|holders)\s+of\s+record\s+"
         rf"(?:as\s+of\s+(?:the\s+close\s+of\s+business\s+on\s+)?|"
-        rf"at\s+(?:the\s+)?close\s+of\s+business\s+on\s+|on\s+|as\s+at\s+)?{_DATE_PAT}",
+        rf"at\s+(?:the\s+)?close\s+of\s+business\s+on\s+|on\s+|as\s+at\s+"
+        rf"|for\s+each\b[^.;]{{0,90}}?\bas\s+of\s+)?{_DATE_PAT}",
         re.IGNORECASE,
     ),
 )
@@ -197,7 +198,8 @@ _DECL_DATE_PATTERNS = (
 )
 
 _STOCK_DIVIDEND_RE = re.compile(
-    r"\b(?:stock\s+dividend|scrip\s+dividend|share\s+dividend|"
+    # Not "common stock dividend": that is cash paid on the common stock.
+    r"\b(?:(?<!common\s)(?<!preferred\s)(?<!ordinary\s)stock\s+dividend|scrip\s+dividend|share\s+dividend|"
     r"class\s+[a-z]\s+share\s+distribution|distribution\s+in\s+specie|bonus\s+share)\b",
     re.IGNORECASE,
 )
@@ -403,6 +405,30 @@ def _build_paragraph_windows(markdown: str) -> list[str]:
     return windows
 
 
+_PREFERRED_RE = re.compile(r"\bpreferred\b|\bdepositary\s+shares?\b", re.IGNORECASE)
+_ORDINARY_RE = re.compile(
+    r"\b(?:common|ordinary)\s+(?:stock|shares?)\b|\bclass\s+[a-c]\b", re.IGNORECASE
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=[.;])\s+(?=[A-Z])"
+    r"|,?\s+and\s+(?=(?:a\s+(?:quarterly\s+)?(?:cash\s+)?dividend|(?:US)?\$\s?\d|t\s?he\s+(?:common|ordinary)\b))"
+)
+
+
+def _ordinary_share_text(text: str) -> str:
+    """Drop the clauses about preferred stock from a paragraph that declares both dividends.
+
+    "$1,625 per share of our Preferred Stock and $0.50 per share of our common stock" would
+    otherwise lend the preferred amount and dates to the common dividend.
+    """
+    if not _PREFERRED_RE.search(text):
+        return text
+    if not _ORDINARY_RE.search(text):
+        return ""
+    clauses = _CLAUSE_SPLIT_RE.split(text)
+    return " ".join(c for c in clauses if c and not _PREFERRED_RE.search(c))
+
+
 def _dividend_row_id(source_key: str, kind: str, dedupe_date: str) -> str:
     raw = f"div|{source_key}|{kind}|{dedupe_date}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
@@ -413,6 +439,12 @@ def _buyback_row_id(source_key: str, document_id: str, event_kind: str, dedupe_d
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+def _may_declare(doc: Mapping[str, Any]) -> bool:
+    """Announcements, plus any 6-K: foreign issuers put dividends inside their reports."""
+    family = str(doc.get("form_family") or "").strip().lower()
+    return family in ELIGIBLE_FORM_FAMILIES or str(doc.get("form_type") or "").startswith("6-K")
+
+
 def extract_dividend_declarations(
     doc: dict[str, Any],
     markdown: str,
@@ -420,8 +452,7 @@ def extract_dividend_declarations(
     is_us_issuer: bool = False,
 ) -> list[dict[str, Any]]:
     """Deterministically extract dividend declarations from a filing's markdown."""
-    form_family = str(doc.get("form_family") or "").strip().lower()
-    if form_family not in ELIGIBLE_FORM_FAMILIES:
+    if not _may_declare(doc):
         return []
     if not markdown or not _DIVIDEND_GATE_RE.search(markdown):
         return []
@@ -446,12 +477,8 @@ def extract_dividend_declarations(
             re.IGNORECASE,
         ):
             continue
-        # Skip preferred-stock-only dividend clauses (not common/ordinary equity).
-        if re.search(
-            r"\b(?:mandatory\s+convertible\s+)?preferred\s+(?:stock|shares)\b",
-            cleaned,
-            re.IGNORECASE,
-        ) and not re.search(r"\b(?:common|ordinary)\s+(?:stock|shares)\b", cleaned, re.IGNORECASE):
+        cleaned = _ordinary_share_text(cleaned)
+        if not cleaned:
             continue
 
         ex_date = _parse_first_date(cleaned, _EX_DATE_PATTERNS)
@@ -730,8 +757,7 @@ def extract_buyback_events(
     markdown: str,
 ) -> list[dict[str, Any]]:
     """Deterministically extract buyback program/tranche events from a filing's markdown."""
-    form_family = str(doc.get("form_family") or "").strip().lower()
-    if form_family not in ELIGIBLE_FORM_FAMILIES:
+    if not _may_declare(doc):
         return []
     if not markdown:
         return []
@@ -925,6 +951,39 @@ def derive_active_buybacks(
         )
     )
     return active
+
+
+# Bump whenever extraction rules change; stored rows of older versions are rebuilt on sync.
+CAPITAL_RETURNS_VERSION = "capital-returns-3"
+
+
+def sync_capital_returns_for_company(company: Any, store: FilingsStore) -> int:
+    """Rebuild an issuer's dividends and buybacks once per rule version."""
+    meta_key = f"capital_returns:{company.source_key}"
+    if store.get_meta(meta_key) == CAPITAL_RETURNS_VERSION:
+        return 0
+    docs = store.conn.execute(
+        """
+        SELECT document_id, source_key, form_type, form_family, title, filing_date,
+               source_url, source_sha256
+        FROM documents
+        WHERE source_key = ?
+          AND (form_family IN ('current_report', 'results_release') OR form_type LIKE '6-K%')
+        ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END, document_id
+        """,
+        (company.source_key,),
+    ).fetchall()
+    dividends: list[dict[str, Any]] = []
+    buybacks: list[dict[str, Any]] = []
+    for row in docs:
+        doc = dict(row)
+        markdown = "\n\n".join(s.markdown for s in store.get_sections(doc["document_id"]))
+        us_issuer = is_us_domestic_issuer(company, form_type=str(doc["form_type"] or ""))
+        dividends += extract_dividend_declarations(doc, markdown, is_us_issuer=us_issuer)
+        buybacks += extract_buyback_events(doc, markdown)
+    store.replace_capital_returns(company.source_key, dividends=dividends, buybacks=buybacks)
+    store.set_meta(meta_key, CAPITAL_RETURNS_VERSION)
+    return len(dividends) + len(buybacks)
 
 
 def extract_and_store_capital_returns(

@@ -32,6 +32,7 @@ from filings_library.models import (
     FormFamily,
     SourceAdapter,
 )
+from filings_library.six_k import SixK, is_generic_title, read_six_k
 from filings_library.store import DEFAULT_GLOBAL_CAP_BYTES, FilingsStore, canonicalize_source_url
 from filings_library.targets_client import LibraryTargetsClient
 from filings_library.tls_aia import build_aia_ssl_context, is_missing_issuer_ssl_error
@@ -293,6 +294,15 @@ def _enrich_sec_title(form_type: str, title: str, extracted: ExtractedDocument) 
         return title
 
     return title
+
+
+def _read_six_k(
+    extracted: ExtractedDocument, title: str, *, fy_end_month: int, period_scheme: str
+) -> tuple[str, SixK]:
+    """Return the filing's own heading when the index only says "6-K", plus its report type."""
+    found = read_six_k(extracted.markdown, fy_end_month=fy_end_month, period_scheme=period_scheme)
+    use_heading = bool(found.title) and is_generic_title(title)
+    return (_truncate_title(found.title) if use_heading else title), found
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1048,19 @@ async def sync_once(
             doc_title = cand.title
             if cand.adapter == SourceAdapter.SEC_EDGAR:
                 doc_title = _enrich_sec_title(cand.form_type, doc_title, extracted)
+                if cand.form_type.upper().startswith("6-K"):
+                    doc_title, six_k = _read_six_k(
+                        extracted,
+                        doc_title,
+                        fy_end_month=company.fy_end_month,
+                        period_scheme=company.period_scheme,
+                    )
+                    if six_k.form_family and cand.form_family == FormFamily.CURRENT_REPORT:
+                        cand = replace(
+                            cand,
+                            form_family=FormFamily(six_k.form_family),
+                            period_end=six_k.period_end or six_k.fiscal_period or cand.period_end,
+                        )
 
             md_bytes = extracted.markdown.encode("utf-8")
             md_quota = store.check_quota(
@@ -1134,43 +1157,11 @@ async def sync_once(
                 and "spreadsheetml" in (doc_record.source_mime or "").lower()
             ):
                 try:
-                    from filings_library.databook_extract import (
-                        compute_databook_signature,
-                        extract_databook_observations,
-                        infer_default_databook_mapping,
-                    )
+                    from filings_library.databook_sync import store_databook_observations
 
-                    sig = compute_databook_signature(raw_bytes)
-                    saved_map = store.get_financial_mapping(
-                        company.source_key, "databook_xlsx", signature=sig
+                    store_databook_observations(
+                        store, company, document_id=doc_id, xlsx_bytes=raw_bytes
                     )
-                    if saved_map is not None:
-                        mapping = saved_map["mapping"]
-                    else:
-                        tmpl_kind, mapping = infer_default_databook_mapping(raw_bytes)
-                        if mapping.get("sheets"):
-                            store.upsert_financial_mapping(
-                                company.source_key,
-                                "databook_xlsx",
-                                signature=sig,
-                                template_kind=tmpl_kind,
-                                mapping=mapping,
-                            )
-                    if mapping.get("sheets"):
-                        db_obs = extract_databook_observations(
-                            raw_bytes,
-                            source_key=company.source_key,
-                            mapping=mapping,
-                            document_id=doc_id,
-                            filed_date=cand.filing_date,
-                            fy_end_month=company.fy_end_month,
-                        )
-                        store.replace_financial_observations(
-                            company.source_key,
-                            document_id=doc_id,
-                            source_method="databook_xlsx",
-                            observations=db_obs,
-                        )
                 except Exception as exc:
                     result.errors.append(f"{company.source_key}/databook_extract: {exc}")
             result.documents_ingested += 1
@@ -1356,6 +1347,19 @@ async def sync_once(
                     )
                 except Exception as exc:
                     result.errors.append(f"{company.source_key}/sec_statements: {exc}")
+                try:
+                    from filings_library.segment_sync import sync_segments_for_company
+
+                    await sync_segments_for_company(
+                        company,
+                        store,
+                        cas,
+                        user_agent=cfg.sec_user_agent,
+                        transport=download_transport,
+                        resolver=url_resolver,
+                    )
+                except Exception as exc:
+                    result.errors.append(f"{company.source_key}/segments: {exc}")
 
         # Fetch ESEF OIM xBRL-JSON numeric facts for EU/UK LEI issuers (rate-limited, cached per fxo_id).
         if esef is not None and company.lei:
@@ -1414,6 +1418,30 @@ async def sync_once(
             sync_pdf_proof_artifacts_for_company(company, store, cas)
         except Exception as exc:
             result.errors.append(f"{company.source_key}/pdf_proof: {exc}")
+
+        # Read titles, types and periods of 6-K filings from their text
+        try:
+            from filings_library.six_k import sync_six_k_metadata_for_company
+
+            sync_six_k_metadata_for_company(company, store)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/six_k: {exc}")
+
+        # Rebuild dividends and buybacks after a rule change
+        try:
+            from filings_library.capital_returns import sync_capital_returns_for_company
+
+            sync_capital_returns_for_company(company, store)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/capital_returns: {exc}")
+
+        # Rebuild spreadsheet observations after an extractor upgrade or once XBRL is available
+        try:
+            from filings_library.databook_sync import sync_databook_observations_for_company
+
+            sync_databook_observations_for_company(company, store, cas)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/databook_observations: {exc}")
 
         # Deterministic HTML pipe-table statements (424B4/S-1/F-1/6-K) when XBRL trees are absent
         try:

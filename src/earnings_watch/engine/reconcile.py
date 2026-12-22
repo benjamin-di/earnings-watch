@@ -13,6 +13,7 @@ from earnings_watch.model.events import (
     TimingSelection,
 )
 from earnings_watch.model.sources import event_id, is_fixed_income_call, same_day_dedupe_key
+from .dividend_dates import states_dividend_date
 from .timing import (
     CALL_ONLY_RESULTS,
     clock_key,
@@ -325,6 +326,8 @@ def reconcile(
         if identifier in merged:
             continue
         if old.date < today - timedelta(days=PAST_RETIRE_DAYS) and identifier not in retain_ids:
+            continue
+        if old.type == EventType.DIVIDEND and not states_dividend_date(old.date, old.evidence):
             continue
         if old.date < today:
             if old.status == EventStatus.EXPECTED:

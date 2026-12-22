@@ -252,6 +252,12 @@ def _add_months_end(base_year: int, base_month: int, delta_months: int) -> date:
     return _month_end(yr, mo0 + 1)
 
 
+# European banks publish some quarters only as a data supplement; that is still the results.
+_RESULTS_FAMILIES = frozenset(
+    {"quarterly_report", "interim_report", "results_release", "financial_statements", "databook"}
+)
+
+
 def expected_periods(
     *,
     fy_end_month: int = 12,
@@ -259,6 +265,7 @@ def expected_periods(
     today: date | None = None,
     completed_fiscal_years: int = 2,
     earliest_filing_date: date | None = None,
+    listed_on: date | None = None,
 ) -> list[ExpectedPeriod]:
     """Generate expected accounting periods over the last N completed fiscal years + YTD."""
     ref = today or date.today()
@@ -280,7 +287,7 @@ def expected_periods(
                         period_end=h1_end,
                         kind="half_year",
                         due_date=h1_end + timedelta(days=90),
-                        required_families=frozenset({"interim_report", "results_release"}),
+                        required_families=_RESULTS_FAMILIES,
                     )
                 )
         else:
@@ -293,9 +300,7 @@ def expected_periods(
                             period_end=q_end,
                             kind="quarterly",
                             due_date=q_end + timedelta(days=60),
-                            required_families=frozenset(
-                                {"quarterly_report", "interim_report", "results_release"}
-                            ),
+                            required_families=_RESULTS_FAMILIES,
                         )
                     )
         if fy_end <= ref:
@@ -312,6 +317,10 @@ def expected_periods(
     if earliest_filing_date is not None:
         floor = earliest_filing_date - timedelta(days=400)
         periods = [p for p in periods if p.period_end >= floor]
+
+    if listed_on is not None:
+        # The prospectus covers everything before the listing; reporting duties start after it.
+        periods = [p for p in periods if p.period_end >= listed_on]
 
     periods.sort(key=lambda p: p.period_end, reverse=True)
     return periods
@@ -348,6 +357,8 @@ def reconcile_issuer_periods(
 
     fams_by_period: dict[str, set[str]] = {}
     earliest_date: date | None = None
+    offering_dates: list[date] = []
+    report_dates: list[date] = []
     unmatched_periodic = 0
 
     for doc in docs:
@@ -358,6 +369,10 @@ def reconcile_issuer_periods(
                 fd_dt = date.fromisoformat(fd_raw)
                 if earliest_date is None or fd_dt < earliest_date:
                     earliest_date = fd_dt
+                if fam == "offering":
+                    offering_dates.append(fd_dt)
+                elif fam in _RESULTS_FAMILIES or fam == "annual_report":
+                    report_dates.append(fd_dt)
             except ValueError:
                 pass
         fp = str(doc.get("fiscal_period") or "").strip() or normalize_fiscal_period(
@@ -383,7 +398,11 @@ def reconcile_issuer_periods(
         }:
             unmatched_periodic += 1
 
+    # An offering with no earlier periodic report is the IPO; later ones are follow-on issues.
+    first_offering = min(offering_dates, default=None)
+    newly_listed = first_offering is not None and not any(d < first_offering for d in report_dates)
     schedule = expected_periods(
+        listed_on=first_offering if newly_listed else None,
         fy_end_month=fy_end_month,
         period_scheme=period_scheme,
         today=ref,

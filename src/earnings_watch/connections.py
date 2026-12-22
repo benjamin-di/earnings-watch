@@ -2517,6 +2517,7 @@ def create_app(
                     bars=bars,
                     actions=actions,
                     events=events,
+                    release_times=LibraryReader(settings.db).release_times(),
                     range_key=range_key,
                 )
                 return mkt, instrument

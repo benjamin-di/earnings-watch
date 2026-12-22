@@ -35,7 +35,7 @@ class AuthenticatedApp:
             """Shared acquisition health only; no personal interests or receipts."""
             status = LibraryReader(settings.db).status()
             compact = {key: status[key] for key in ("sources", "events", "documents", "sequence")}
-            for key in ("last_run", "last_sweep"):
+            for key in ("last_run", "last_sweep", "last_full_sweep"):
                 row = status[key]
                 compact[key] = (
                     {k: row[k] for k in ("kind", "started", "ended", "exit")} if row else None

@@ -14,6 +14,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from earnings_watch.engine.dividend_dates import states_dividend_date
+from earnings_watch.engine.result_links import result_documents
 from earnings_watch.errors import EarningsError
 from earnings_watch.model.events import Event
 from earnings_watch.model.sources import Source
@@ -44,10 +46,32 @@ def digest(value: Any) -> str:
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+_BOOKKEEPING_FIELDS = frozenset(
+    {
+        "first_seen",
+        "last_verified",
+        "history",
+        # The quote and its timing receipts are re-read nightly and vary in whitespace or length.
+        # Whatever they prove (date, clock, status, dispute) is compared through its own field.
+        "evidence",
+        "timing",
+        "timing_disputes",
+    }
+)
+
+
 def event_fingerprint(doc: Row) -> str:
-    return digest(
-        {k: v for k, v in doc.items() if k not in {"first_seen", "last_verified", "history"}}
-    )
+    """Identity of what a reader sees; changes to it create a revision."""
+    visible = {k: v for k, v in doc.items() if k not in _BOOKKEEPING_FIELDS}
+    visible["timing"] = _timing_facts([doc["timing"]] if doc.get("timing") else [])
+    visible["timing_disputes"] = _timing_facts(doc.get("timing_disputes") or [])
+    return digest(visible)
+
+
+def _timing_facts(candidates: list[Row]) -> list[tuple[Any, ...]]:
+    """What each timing candidate claims, without its quote and the day it was re-read."""
+    keys = ("kind", "release_time", "release_tz", "withdrawn")
+    return sorted({tuple(c.get(k) for k in keys) for c in candidates}, key=repr)
 
 
 @contextmanager
@@ -244,6 +268,25 @@ class LibraryReader:
                 json.loads(row[0]) for row in db.execute("SELECT doc FROM documents ORDER BY id")
             ]
 
+    def release_times(self) -> dict[str, str]:
+        """When the regulator accepted each results filing, by event id."""
+        with connect(self.path) as db:
+            rows = db.execute("SELECT event_id,doc FROM release_watch").fetchall()
+        found: dict[str, str] = {}
+        for row in rows:
+            doc = json.loads(row["doc"])
+            at = doc.get("released_at") or doc.get("release_at")
+            if at:
+                found[row["event_id"]] = str(at)
+        return found
+
+    def result_documents(self) -> list[Row]:
+        """Verified documents plus issuer files that match a results event by fiscal period."""
+        documents = self.documents()
+        have = {(d["event_id"], d["url"]) for d in documents}
+        linked = result_documents(self.events(), self.ir_assets())
+        return documents + [d for d in linked if (d["event_id"], d["url"]) not in have]
+
     def ir_assets(self, source_key: str | None = None) -> list[Row]:
         with connect(self.path) as db:
             if not db.execute(
@@ -334,6 +377,24 @@ class LibraryReader:
                     if (
                         sweep := db.execute(
                             "SELECT * FROM runs WHERE kind='sweep' ORDER BY started DESC LIMIT 1"
+                        ).fetchone()
+                    )
+                    else None
+                ),
+                # The last completed check of every company. Retries cover only failed ones, and
+                # an aborted run stopped early, so neither says the catalogue is current.
+                "last_full_sweep": (
+                    dict(full)
+                    if (
+                        full := db.execute(
+                            """
+                            SELECT * FROM runs
+                            WHERE kind='sweep' AND ended IS NOT NULL
+                              AND coalesce(json_extract(doc,'$.retry_attempt'),0)=0
+                              AND coalesce(json_extract(doc,'$.aborted'),0)=0
+                              AND coalesce(json_extract(doc,'$.partial'),0)=0
+                            ORDER BY started DESC LIMIT 1
+                            """
                         ).fetchone()
                     )
                     else None
@@ -442,7 +503,16 @@ class Catalogue(LibraryReader):
                 if old[event_id]["date"] < today_iso
                 and json.loads(old[event_id]["doc"]).get("status") == "expected"
             }
-            if authoritative and len(missing - expired_expected) > removal_cap:
+            # Accepted before the rule existed: the quote never stated a dividend date.
+            unsupported = {
+                event_id
+                for event_id in missing
+                if (held := json.loads(old[event_id]["doc"])).get("type") == "dividend"
+                and not states_dividend_date(
+                    date.fromisoformat(old[event_id]["date"]), str(held.get("evidence") or "")
+                )
+            }
+            if authoritative and len(missing - expired_expected - unsupported) > removal_cap:
                 raise EarningsError("temporarily_unavailable", "automatic removal cap exceeded")
             for event in events:
                 if (
@@ -456,8 +526,12 @@ class Catalogue(LibraryReader):
                 # Verification freshness must not create a revision or calendar churn.
                 fingerprint = event_fingerprint(doc)
                 prior = old.get(event.id)
-                if prior and prior["fingerprint"] == fingerprint:
-                    db.execute("UPDATE events SET doc=? WHERE id=?", (encode(doc), event.id))
+                # Compare documents, not stored digests: those may predate the current field list.
+                if prior and event_fingerprint(json.loads(prior["doc"])) == fingerprint:
+                    db.execute(
+                        "UPDATE events SET doc=?,fingerprint=? WHERE id=?",
+                        (encode(doc), fingerprint, event.id),
+                    )
                     continue
                 rev = _next_revision(db, event.id, prior["rev"] if prior else 0)
                 change = (
@@ -492,7 +566,9 @@ class Catalogue(LibraryReader):
                 )
                 if old_key is not None and old_key in kept_non_earnings:
                     superseded_same_day.add(old_id)
-            to_remove = missing if authoritative else (expired_expected | superseded_same_day)
+            to_remove = (
+                missing if authoritative else expired_expected | superseded_same_day | unsupported
+            )
             for event_id in to_remove:
                 row = old[event_id]
                 db.execute(

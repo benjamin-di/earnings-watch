@@ -692,6 +692,16 @@ class FilingsStore:
                     updates,
                 )
 
+    def get_meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._tx():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES(?, ?)", (key, value)
+            )
+
     def schema_version(self) -> int:
         row = self._conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
@@ -2347,6 +2357,20 @@ class FilingsStore:
             (table_name,),
         ).fetchone()
         return row is not None
+
+    def replace_capital_returns(
+        self,
+        source_key: str,
+        *,
+        dividends: Sequence[dict[str, Any]],
+        buybacks: Sequence[dict[str, Any]],
+    ) -> None:
+        """Replace all extracted dividends and buybacks of one issuer in one transaction."""
+        with self._tx():
+            for table in ("dividend_declarations", "buyback_events"):
+                self._conn.execute(f"DELETE FROM {table} WHERE source_key = ?", (source_key,))
+            self.upsert_dividend_declarations(dividends)
+            self.upsert_buyback_events(buybacks)
 
     def upsert_dividend_declarations(self, rows: Sequence[dict[str, Any]]) -> int:
         """Idempotently upsert dividend declarations; returns count written."""

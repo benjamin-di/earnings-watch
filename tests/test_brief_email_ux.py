@@ -40,6 +40,7 @@ def _make_event(
     release_tz: str | None = None,
     verified_on: date = date(2026, 11, 28),
     evidence_text: str = "Issuer IR calendar",
+    source_url: str = "https://issuer.example/ir",
 ) -> Event:
     return Event(
         id=f"{ev_type.value}:{issuer_key}:{period}",
@@ -51,7 +52,7 @@ def _make_event(
         status=status,
         release_time=release_time,
         release_tz=release_tz,
-        source_url="https://issuer.example/ir",
+        source_url=source_url,
         evidence=evidence_text,
         first_seen=datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc),
         last_verified=datetime.combine(verified_on, datetime.min.time(), tzinfo=timezone.utc),
@@ -121,7 +122,7 @@ def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(se
 
     # Window revisions:
     # - past_ev gets re-verified (updated, past date -> must be dropped)
-    # - stable_ev gets evidence refresh twice (same timing_signature -> suppressed, counted once)
+    # - stable_ev moves to another source page (same timing_signature -> suppressed, counted once)
     # - redated_ev moves Jan 28 -> Jan 25 -> Jan 21 (coalesced to 1 redated entry with previous=Jan 28)
     cat.commit_issuer(
         "alpha",
@@ -132,7 +133,7 @@ def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(se
                 period="2026Q3",
                 ev_date=date(2026, 10, 28),
                 verified_on=date(2026, 11, 28),
-                evidence_text="Sweep 1",
+                source_url="https://issuer.example/sweep-1",
             ),
             _make_event(
                 "alpha",
@@ -140,7 +141,7 @@ def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(se
                 period="2027Q1",
                 ev_date=date(2027, 4, 20),
                 verified_on=date(2026, 11, 28),
-                evidence_text="Sweep 1",
+                source_url="https://issuer.example/sweep-1",
             ),
             _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2027, 1, 25)),
         ],
@@ -155,7 +156,7 @@ def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(se
                 period="2026Q3",
                 ev_date=date(2026, 10, 28),
                 verified_on=date(2026, 11, 29),
-                evidence_text="Sweep 2",
+                source_url="https://issuer.example/sweep-2",
             ),
             _make_event(
                 "alpha",
@@ -163,7 +164,7 @@ def test_brief_curates_dedupes_drops_past_and_suppresses_non_material_updates(se
                 period="2027Q1",
                 ev_date=date(2027, 4, 20),
                 verified_on=date(2026, 11, 29),
-                evidence_text="Sweep 2",
+                source_url="https://issuer.example/sweep-2",
             ),
             _make_event("alpha", "ALPHA", period="2026Q4", ev_date=date(2027, 1, 21)),
         ],

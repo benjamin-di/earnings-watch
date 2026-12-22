@@ -511,12 +511,16 @@ def create_mcp_server(
             if raw_p == "combined"
             else ("quarterly" if raw_p == "quarterly" else "annual")
         )
-        return await _call_service(
-            service.statements(
-                person,
-                source_key,
-                periodicity=norm_periodicity,
-                max_periods=max_periods,
+        from filings_library.compact import without_duplicate_sections
+
+        return without_duplicate_sections(
+            await _call_service(
+                service.statements(
+                    person,
+                    source_key,
+                    periodicity=norm_periodicity,
+                    max_periods=max_periods,
+                )
             )
         )
 

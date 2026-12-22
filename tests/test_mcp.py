@@ -233,4 +233,5 @@ async def test_company_brief_returns_financials_for_non_sec_issuer_from_observat
         assert "FY2025" in fin["periods"]
         rev_row = next(r for r in fin["rows"] if r["key"] == "revenue")
         assert rev_row["values"]["FY2025"]["val"] == 50_000_000.0
-        assert rev_row["values"]["FY2025"]["unit"] == "CNY"
+        assert rev_row["unit"] == "CNY"
+        assert "statements" not in fin

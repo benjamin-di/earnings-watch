@@ -306,6 +306,17 @@ def number_occurs_in_text(value: float, text: str, *, scale: int = 1) -> bool:
     return False
 
 
+_COST_METRICS = frozenset(
+    {
+        "cost_of_revenue",
+        "operating_expenses",
+        "sga_expense",
+        "rd_expense",
+        "interest_expense",
+        "capex",
+        "depreciation_amortization",
+    }
+)
 _FORM_FAMILY_RANK: dict[str, int] = {
     "annual_report": 4,
     "financial_statements": 4,
@@ -441,6 +452,15 @@ def derive_missing_observations(
             "filed_date": base.get("filed_date", ""),
         }
 
+    def _difference(
+        metric_key: str, longer: Mapping[str, Any], shorter: Mapping[str, Any]
+    ) -> float:
+        """Subtract year-to-date windows; costs may be printed negative in only one source."""
+        a, b = float(longer["value"]), float(shorter["value"])
+        if metric_key in _COST_METRICS and a * b < 0:
+            return abs(a) - abs(b)
+        return a - b
+
     # 1. Standalone Q2 (6M - 3M), Q3 (9M - 6M), and Q4 (FY 12M - 9M) for flow metrics
     flow_keys: set[tuple[str, str, int]] = {
         (stmt, mkey, fy)
@@ -473,7 +493,7 @@ def derive_missing_observations(
                 q2_6m,
                 fiscal_period="Q2",
                 duration="3M",
-                value=float(q2_6m["value"]) - float(q1_3m["value"]),
+                value=_difference(mkey, q2_6m, q1_3m),
             )
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q2", "3M")] = d_obs
@@ -489,7 +509,7 @@ def derive_missing_observations(
                 q3_9m,
                 fiscal_period="Q3",
                 duration="3M",
-                value=float(q3_9m["value"]) - float(q2_6m["value"]),
+                value=_difference(mkey, q3_9m, q2_6m),
             )
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q3", "3M")] = d_obs
@@ -505,7 +525,7 @@ def derive_missing_observations(
                 fy_12m,
                 fiscal_period="Q4",
                 duration="3M",
-                value=float(fy_12m["value"]) - float(q3_9m["value"]),
+                value=_difference(mkey, fy_12m, q3_9m),
             )
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q4", "3M")] = d_obs
@@ -3376,7 +3396,6 @@ def extract_bank_pnl_from_tree(
                 "total revenue",
                 "operating income",
                 "total income",
-                "net operating income",
                 "total net revenues",
                 "gross income",
                 "revenue",

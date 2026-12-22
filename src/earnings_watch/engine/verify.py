@@ -18,6 +18,7 @@ from earnings_watch.model.events import (
     TimingKind,
 )
 from earnings_watch.model.sources import Source, canonical_period, event_id, is_fixed_income_call
+from .dividend_dates import states_dividend_date
 from .timing import (
     CALL_ONLY_RESULTS,
     board_only,
@@ -106,7 +107,41 @@ _CONFERENCE_OR_CALL_RE = re.compile(
     "press\\s+conference|analyst\\s+call|investor\\s+call|webcast)\\b",
     re.IGNORECASE,
 )
+_ANNUAL_REPORT_RE = re.compile(
+    r"\b(?:annual\s+(?:financial\s+)?report|form\s+(?:20-F|10-K)|universal\s+registration)\b",
+    re.IGNORECASE,
+)
+_RESULTS_LINE_RE = re.compile(
+    r"\b(?:preliminary|full[- ]year|annual|FY\s?\d{0,4}|Q4|fourth[- ]quarter|year[- ]end)\b[^\n]*\bresults?\b"
+    r"|\bresults?\b[^\n]*\b(?:full[- ]year|FY\s?\d{0,4}|Q4|financial\s+year|fourth[- ]quarter)\b",
+    re.IGNORECASE,
+)
 _WEEK_OF_RE = re.compile("\\bweek\\s+of\\b", re.IGNORECASE)
+
+
+_INTERIM_RE = re.compile(
+    r"\bH[12]\b|\b[12]H\b|\bhalf[- ]year|\bQ[1-3]\b|\b[1-3]Q\b|\b9M\b|\binterim\b"
+    r"|\bnine[- ]month|\bsix[- ]month|\b(?:first|second|third)[- ]quarter",
+    re.IGNORECASE,
+)
+
+
+def annual_report_only(evidence: str, page_text: str, period: str) -> bool:
+    """True for "15 March | Annual Report" when the page dates that year's results elsewhere."""
+    if not _ANNUAL_REPORT_RE.search(evidence) or _SUBJECT_WORD_RE.search(evidence):
+        return False
+    year = period[:4]
+    for line in page_text.splitlines():
+        if not _RESULTS_LINE_RE.search(line) or _ANNUAL_REPORT_RE.search(line):
+            continue
+        if _INTERIM_RE.search(line):
+            continue  # Half-year results say nothing about when the full year is published.
+        text = _normalized_date_text(line)
+        for pattern, _format in _DATE_PATTERNS:
+            text = pattern.sub(" ", text)
+        if year in text:
+            return True
+    return False
 
 
 def _is_combined_results_and_call(evidence: str) -> bool:
@@ -659,6 +694,19 @@ def verify_claims(
                 RejectedClaim(
                     claim=claim,
                     reason="evidence is not a verbatim page substring with the claimed date",
+                )
+            )
+            continue
+        if claim.type == EventType.EARNINGS and annual_report_only(
+            claim.evidence, document_text, claim.period
+        ):
+            continue
+        if claim.type == EventType.DIVIDEND and not states_dividend_date(
+            claim.date, claim.evidence
+        ):
+            rejected.append(
+                RejectedClaim(
+                    claim=claim, reason="quoted date is not an ex, record or payment date"
                 )
             )
             continue

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import socket
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import httpx
 import pytest
 
 from earnings_watch import open as open_service
+from earnings_watch.engine.schedule import full_sweep_due
 from earnings_watch.llm.runner import AgentResult, AgentTask
 from earnings_watch.maintenance import Maintenance
 from earnings_watch.model.events import Event, EventStatus, EventType, ExtractClaim, ExtractResult
@@ -316,3 +319,113 @@ async def test_plain_source_auto_promotes_to_websearch_after_repeated_403_waf_bl
     assert next(s for s in cat.sources() if s.key == "wafco").fetch == FetchStrategy.PLAIN
     await maint.sweep(force=True)
     assert next(s for s in cat.sources() if s.key == "wafco").fetch == FetchStrategy.WEBSEARCH
+
+
+def _run_row(started: str, *, exit_code: int = 0, retry: int = 0, minutes: int = 2) -> dict:
+    begun = datetime.fromisoformat(started)
+    doc = {"retry_attempt": retry} if retry else {}
+    return {
+        "kind": "sweep",
+        "started": begun.isoformat(),
+        "ended": (begun + timedelta(minutes=minutes)).isoformat(),
+        "exit": exit_code,
+        "doc": json.dumps(doc),
+    }
+
+
+def test_nightly_check_runs_every_night_while_one_source_keeps_failing():
+    """Replay four days with one permanently broken company, ticking every ten minutes."""
+    now = datetime(2026, 12, 18, 23, 10, tzinfo=timezone.utc)
+    full: list[datetime] = []
+    retries = 0
+    status: dict = {}
+    for _tick in range(4 * 144):
+        if sweep_due(status, now):
+            is_full = full_sweep_due(status, now)
+            previous = json.loads((status.get("last_sweep") or {}).get("doc") or "{}")
+            attempt = 0 if is_full else int(previous.get("retry_attempt") or 0) + 1
+            row = _run_row(now.isoformat(), exit_code=3, retry=attempt)
+            status["last_sweep"] = row
+            if is_full:
+                status["last_full_sweep"] = row
+                full.append(now)
+            else:
+                retries += 1
+        now += timedelta(minutes=10)
+    assert [f"{f:%d %H:%M}" for f in full] == ["18 23:10", "19 23:10", "20 23:10", "21 23:10"]
+    assert 4 <= retries <= 4 * 7
+
+
+def test_missed_night_is_caught_up_after_a_restart():
+    status = {"last_sweep": _run_row("2026-12-18T23:10:00+00:00")}
+    status["last_full_sweep"] = status["last_sweep"]
+    morning = datetime(2026, 12, 20, 7, 0, tzinfo=timezone.utc)
+    assert sweep_due(status, morning)
+
+
+@pytest.mark.asyncio
+async def test_due_nightly_sweep_checks_all_companies_despite_a_recent_failed_retry(tmp_path: Path):
+    settings = Settings(data_dir=tmp_path, max_calls_per_run=10)
+    initialize(settings.db)
+    cat = Catalogue(settings.db)
+    add_person(settings.db, "owner")
+    store = PersonalStore(settings.db, "owner")
+    for key, ticker in (("alpha", "ALPH"), ("beta", "BETA")):
+        cat.put_source(_src(key, ticker))
+        store.watch(ticker, "XNYS")
+    now = datetime.now(timezone.utc)
+    failure = [{"source": "beta", "reason": "ConnectError"}]
+    with sqlite3.connect(settings.db) as db:
+        for run_id, age, doc in (
+            ("full", timedelta(days=3), {"errors": failure}),
+            ("retry", timedelta(hours=4), {"errors": failure, "retry_attempt": 9}),
+        ):
+            at = (now - age).isoformat()
+            db.execute(
+                "INSERT INTO runs(id,kind,started,ended,exit,doc) VALUES(?,?,?,?,?,?)",
+                (run_id, "sweep", at, at, 3, json.dumps(doc)),
+            )
+
+    prompts: list[str] = []
+
+    class Runner:
+        async def run(self, task: AgentTask, **kwargs) -> AgentResult:
+            prompts.append(task.prompt)
+            return AgentResult(ExtractResult(page_relevant=True, complete=True, events=[]), "fake")
+
+    class OfflineTransport:
+        async def get(self, url: str, **kwargs):
+            raise RuntimeError("offline")
+
+    before = cat.status()
+    assert before["last_full_sweep"]["id"] == "full"
+    await Maintenance(settings, runner=Runner(), transport=OfflineTransport()).sweep()
+    assert {k for k in ("alpha", "beta") if any(f'"key": "{k}"' in p for p in prompts)} == {
+        "alpha",
+        "beta",
+    }
+
+
+def test_status_reports_the_age_of_the_full_check_not_of_a_retry(tmp_path: Path):
+    settings = Settings(data_dir=tmp_path)
+    initialize(settings.db)
+    add_person(settings.db, "owner")
+    now = datetime.now(timezone.utc)
+    full_at, retry_at = now - timedelta(days=3), now - timedelta(hours=1)
+    with sqlite3.connect(settings.db) as db:
+        for run_id, at, doc in (("f", full_at, {}), ("r", retry_at, {"retry_attempt": 3})):
+            db.execute(
+                "INSERT INTO runs(id,kind,started,ended,exit,doc) VALUES(?,?,?,?,?,?)",
+                (run_id, "sweep", at.isoformat(), at.isoformat(), 3, json.dumps(doc)),
+            )
+    status = open_service(settings, person="owner").status()
+    assert status["as_of"] == full_at.isoformat()
+    assert "last fully checked" in status["coverage_note"]
+
+
+def test_a_partial_check_never_counts_as_the_nightly_one():
+    partial = _run_row("2026-12-20T23:10:00+00:00")
+    partial["doc"] = json.dumps({"partial": True})
+    status = {"last_sweep": partial, "last_full_sweep": None}
+    assert sweep_due(status, datetime(2026, 12, 20, 23, 20, tzinfo=timezone.utc))
+    assert sweep_due({"last_sweep": partial}, datetime(2026, 12, 20, 23, 20, tzinfo=timezone.utc))
