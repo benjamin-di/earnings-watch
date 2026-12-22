@@ -17,6 +17,7 @@ from earnings_watch.model.documents import (
 from filings_library.adapters import FilingCandidate
 from filings_library.models import CompanyTarget, FormFamily, SourceAdapter
 from filings_library.url_safety import (
+    remember_hosts,
     HostResolver,
     UnsafeUrlError,
     validate_public_https_url,
@@ -150,6 +151,7 @@ class EarningsWatchAdapter:
         self, company: CompanyTarget, *, today: date | None = None
     ) -> list[FilingCandidate]:
         ref_date = today or date.today()
+        resolve = remember_hosts(self._resolver)
         candidates: list[FilingCandidate] = []
         seen_urls: set[str] = set()
         ir_asset_id_by_url: dict[str, str] = {}
@@ -159,7 +161,7 @@ class EarningsWatchAdapter:
             if not raw_url or not asset_id:
                 continue
             try:
-                safe_url = validate_public_https_url(raw_url, resolver=self._resolver)
+                safe_url = validate_public_https_url(raw_url, resolver=resolve)
             except UnsafeUrlError:
                 continue
             ir_asset_id_by_url.setdefault(safe_url, asset_id)
@@ -173,7 +175,7 @@ class EarningsWatchAdapter:
             if not raw_url:
                 continue
             try:
-                safe_url = validate_public_https_url(raw_url, resolver=self._resolver)
+                safe_url = validate_public_https_url(raw_url, resolver=resolve)
             except UnsafeUrlError:
                 continue
             if safe_url in seen_urls:

@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from filings_library.esef_listing import fetch_esef_listing
 from filings_library.adapters.esef_xbrl import _detect_esef_language, _parse_esef_revision
 from filings_library.cas import ContentAddressedStore
 from filings_library.financials import sanitize_filed_date
@@ -21,7 +22,6 @@ from filings_library.store import FilingsStore
 from filings_library.url_safety import ESEF_ALLOWED_HOSTS, HostResolver, validate_public_https_url
 
 ESEF_API_BASE = "https://filings.xbrl.org"
-ESEF_FILINGS_URL = f"{ESEF_API_BASE}/api/filings"
 DEFAULT_MIN_INTERVAL_SECONDS = 1.5
 
 _CORE_OIM_DIMENSIONS = frozenset({"concept", "entity", "period", "unit"})
@@ -355,19 +355,7 @@ async def sync_esef_json_for_company(
     written_total = 0
     async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
         await _throttle()
-        resp = await client.get(
-            ESEF_FILINGS_URL,
-            params={"filter[entity.identifier]": lei},
-            headers={"Accept": "application/vnd.api+json, application/json"},
-        )
-        if resp.status_code == 429:
-            return 0
-        resp.raise_for_status()
-        listing = resp.json()
-
-        items = listing.get("data") or []
-        if not isinstance(items, list):
-            return 0
+        items = await fetch_esef_listing(client, lei, store)
 
         # Newest period_end first; deduplicate by period_end preferring English packages
         best_by_period: dict[str, tuple[tuple[int, str, int, str], tuple[str, str, str, str]]] = {}

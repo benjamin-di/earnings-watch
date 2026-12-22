@@ -43,6 +43,28 @@ def _default_resolve_host(host: str, port: int) -> list[str]:
     return ips
 
 
+def remember_hosts(resolver: HostResolver | None = None) -> HostResolver:
+    """Look each host up once, failures included, for one run over many links of few hosts.
+
+    Only for sorting links: whoever downloads from a host checks it again at that moment.
+    """
+    known: dict[tuple[str, int], Sequence[str] | UnsafeUrlError] = {}
+
+    def resolve(host: str, port: int) -> Sequence[str]:
+        key = (host, port)
+        if key not in known:
+            try:
+                known[key] = (resolver or _default_resolve_host)(host, port)
+            except UnsafeUrlError as exc:
+                known[key] = exc
+        found = known[key]
+        if isinstance(found, UnsafeUrlError):
+            raise found
+        return found
+
+    return resolve
+
+
 def _assert_public_ip(raw_ip: str, *, host: str) -> None:
     cleaned = raw_ip.split("%", 1)[0].strip()
     try:

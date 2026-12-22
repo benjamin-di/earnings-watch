@@ -714,6 +714,7 @@ async def sync_once(
         resolver=url_resolver,
     )
     esef = esef_adapter or EsefXbrlAdapter(
+        store=store,
         backfill_years=cfg.backfill_years,
         transport=download_transport,
         resolver=url_resolver,

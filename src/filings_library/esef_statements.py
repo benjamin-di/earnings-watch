@@ -23,10 +23,10 @@ from filings_library.adapters.esef_xbrl import _detect_esef_language
 from filings_library.esef_facts import (
     DEFAULT_MIN_INTERVAL_SECONDS,
     ESEF_API_BASE,
-    ESEF_FILINGS_URL,
     parse_oim_period,
     strip_oim_unit,
 )
+from filings_library.esef_listing import fetch_esef_listing
 from filings_library.financials import sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
 from filings_library.remote_zip import fetch_remote_zip_entries
@@ -773,15 +773,7 @@ async def sync_esef_statement_trees_for_company(
     written = 0
     async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
         await _throttle()
-        resp = await client.get(
-            ESEF_FILINGS_URL,
-            params={"filter[entity.identifier]": lei},
-            headers={"Accept": "application/vnd.api+json, application/json"},
-        )
-        if resp.status_code == 429:
-            return 0
-        resp.raise_for_status()
-        items = resp.json().get("data") or []
+        items = await fetch_esef_listing(client, lei, store)
 
         pkg_by_fxo: dict[str, str] = {}
         pkg_by_period: dict[str, str] = {}

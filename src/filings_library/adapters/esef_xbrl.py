@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 from datetime import date, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import httpx
 
 from filings_library.adapters import FilingCandidate
+from filings_library.esef_listing import fetch_esef_listing
 from filings_library.models import CompanyTarget, FormFamily, SourceAdapter
 from filings_library.url_safety import (
     ESEF_ALLOWED_HOSTS,
@@ -18,8 +19,10 @@ from filings_library.url_safety import (
     validate_public_https_url,
 )
 
+if TYPE_CHECKING:
+    from filings_library.store import FilingsStore
+
 ESEF_API_BASE = "https://filings.xbrl.org"
-ESEF_FILINGS_URL = f"{ESEF_API_BASE}/api/filings"
 
 _KNOWN_ESEF_LANGUAGES = frozenset(
     {
@@ -105,7 +108,9 @@ class EsefXbrlAdapter:
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
         resolver: HostResolver | None = None,
+        store: FilingsStore | None = None,
     ) -> None:
+        self._store = store
         self._backfill_years = max(1, backfill_years)
         self._timeout = timeout
         self._transport = transport
@@ -125,17 +130,7 @@ class EsefXbrlAdapter:
             transport=self._transport,
             timeout=self._timeout,
         ) as client:
-            resp = await client.get(
-                ESEF_FILINGS_URL,
-                params={"filter[entity.identifier]": lei},
-                headers={"Accept": "application/vnd.api+json, application/json"},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-
-        items = payload.get("data", [])
-        if not isinstance(items, list):
-            return []
+            items = await fetch_esef_listing(client, lei, self._store)
 
         best_by_key: dict[tuple[str, str], tuple[tuple[str, int, str], FilingCandidate]] = {}
         for item in items:

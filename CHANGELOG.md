@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.52.2] - 2026-12-22
+
+### Changed
+- A filings pass asks the ESEF index once a day per issuer instead of three times per pass, and leaves it alone for an hour when it does not answer. The last known list stays in use.
+- Links from the calendar are sorted with one address lookup per host. Downloads still check every address.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.52.1.
+
 ## [0.52.1] - 2026-12-22
 
 ### Changed
