@@ -2,14 +2,14 @@
 
 ## [0.53.0] - 2026-12-23
 
+### Changed
+- Bank Comps opens from lines the worker stores after each company instead of recomputing every company on each visit.
+- A dropped request to the ESEF index is repeated twice before the index counts as silent.
+
 ### Added
 - Peer groups: companies kept for comparison that nobody follows. `earnings-watch peers sync GROUP FILE` sets a group's members. Peers appear in Bank Comps, in their own list on the Companies page and in the filings tools when named; they never enter a watchlist, the Latest feed, alerts, calendars, transcription or the daily research sweep. See `docs/OPERATIONS.md`.
 - Bank Comps can be limited to followed banks. A bank whose newest balance sheet is over 16 months old shows no valuation.
 - `filings_list_companies` and `filings_search` take `include_peers`.
-
-### Changed
-- Bank Comps opens from lines the worker stores after each company instead of recomputing every company on each visit.
-- A dropped request to the ESEF index is repeated twice before the index counts as silent.
 
 ### Fixed
 - Reports without a publication date but with a known period are read; before, their statements were left out.
