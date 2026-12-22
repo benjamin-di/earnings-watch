@@ -235,3 +235,74 @@ async def test_company_brief_returns_financials_for_non_sec_issuer_from_observat
         assert rev_row["values"]["FY2025"]["val"] == 50_000_000.0
         assert rev_row["unit"] == "CNY"
         assert "statements" not in fin
+
+
+async def test_company_brief_leads_with_the_latest_result_against_the_year_before(seeded, tmp_path):
+    from earnings_watch import open as open_ew
+    from filings_library.models import CompanyTarget
+    from filings_library.store import FilingsStore
+
+    open_ew(seeded).watch("ALPHA")
+    filings_dir = tmp_path / "filings"
+    filings_dir.mkdir(parents=True, exist_ok=True)
+    fstore = FilingsStore(filings_dir / "filings.sqlite3")
+    observation = {
+        "source_key": "alpha",
+        "statement": "pnl",
+        "metric_key": "revenue",
+        "label": "Revenue",
+        "fiscal_period": "H1",
+        "duration": "6M",
+        "basis": "reported",
+        "currency": "CNY",
+        "scale": 1,
+        "decimals": 0,
+        "locator": "page:12",
+        "tier": 2,
+        "source_method": "pdf_tree",
+        "concept": "pdf:pnl:revenue",
+        "verification_status": "verified",
+        "filed_date": "2026-08-25",
+    }
+    try:
+        fstore.upsert_company(
+            CompanyTarget(
+                source_key="alpha",
+                ticker="ALPHA",
+                exchange="XHKG",
+                name="Example Components",
+                sec_cik=None,
+                fy_end_month=12,
+                period_scheme="half-year",
+            )
+        )
+        fstore.upsert_financial_observations(
+            [
+                observation
+                | {
+                    "fiscal_year": year,
+                    "period_end": f"{year}-06-30",
+                    "value": value,
+                    "document_id": f"doc-{year}",
+                }
+                for year, value in ((2025, 40_000_000.0), (2026, 50_000_000.0))
+            ]
+        )
+    finally:
+        fstore.close()
+
+    seeded.filings_data_dir = filings_dir
+    async with Client(create(seeded)) as client:
+        res = await client.call_tool("earnings_company_brief", {"company": "ALPHA"})
+        results = res.data["latest_results"]
+        assert (results["period"], results["compared_with"]) == ("2026-H1", "2025-H1")
+        (line,) = results["lines"]
+        assert (line["key"], line["change_pct"], line["document_id"]) == (
+            "revenue",
+            25.0,
+            "doc-2026",
+        )
+        calendar_only = await client.call_tool(
+            "earnings_company_brief", {"company": "ALPHA", "include": ["calendar"]}
+        )
+        assert "latest_results" not in calendar_only.data

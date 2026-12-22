@@ -32,3 +32,26 @@ number.
 
 Stored figures are rebuilt once from the retained original files after an extractor change. A
 file missing from storage stays pending until it is available again.
+
+## Latest results
+
+`latest_results` in `earnings_company_brief`, and the card above the financial statements, show
+the newest quarter or half year with its headline lines against the same period a year earlier.
+
+- Amounts change in percent, ratios and margins in percentage points. Where a percentage would
+  mislead, because a profit became a loss or the other way round, the change is given in words.
+- Nothing is compared across currencies, or when the two period ends are not a year apart.
+- A line is `unverified` when any value behind it is, including the parts of a margin or of a
+  calculated quarter.
+- `revenue_drivers` names the segments that moved revenue. It is only present when the segments
+  match the headline in both years, explain its change, and carry the same names.
+- `newer_report` appears when the issuer has published a later period whose figures are not in
+  the library yet. An estimated date that has passed is not taken as publication.
+
+## Operating measures
+
+Remaining performance obligations, deferred revenue, purchase commitments and inventory by stage
+come from the issuer's own SEC tags, under `kpi:` keys. Read them as the issuer defines them:
+remaining performance obligations often leave out contracts of a year or less, so they are not an
+order book. Only values dated at the period end count, and a change is only shown when both
+years use the same tag.

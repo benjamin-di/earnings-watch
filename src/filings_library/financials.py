@@ -410,6 +410,8 @@ def derive_missing_observations(
 
     Only emits derived rows when a reported standalone observation does not already exist.
     """
+    from filings_library.xbrl import same_period_end
+
     winners = select_winning_observations(observations)
     derived: list[dict[str, Any]] = []
 
@@ -428,7 +430,10 @@ def derive_missing_observations(
         fiscal_period: str | None = None,
         duration: str | None = None,
         value: float,
+        other: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        # A result is only as well checked as its weakest input.
+        statuses = [str(o.get("verification_status") or "verified") for o in (base, other) if o]
         return {
             "source_key": base.get("source_key", ""),
             "statement": statement or base["statement"],
@@ -448,7 +453,7 @@ def derive_missing_observations(
             "tier": int(base.get("tier") or 1),
             "source_method": "derived",
             "concept": f"derived:{metric_key or base['metric_key']}",
-            "verification_status": base.get("verification_status", "verified"),
+            "verification_status": next((s for s in statuses if s != "verified"), "verified"),
             "filed_date": base.get("filed_date", ""),
         }
 
@@ -494,6 +499,7 @@ def derive_missing_observations(
                 fiscal_period="Q2",
                 duration="3M",
                 value=_difference(mkey, q2_6m, q1_3m),
+                other=q1_3m,
             )
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q2", "3M")] = d_obs
@@ -510,6 +516,7 @@ def derive_missing_observations(
                 fiscal_period="Q3",
                 duration="3M",
                 value=_difference(mkey, q3_9m, q2_6m),
+                other=q2_6m,
             )
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q3", "3M")] = d_obs
@@ -526,9 +533,13 @@ def derive_missing_observations(
                 fiscal_period="Q4",
                 duration="3M",
                 value=_difference(mkey, fy_12m, q3_9m),
+                other=q3_9m,
             )
             derived.append(d_obs)
             by_slot[(stmt, mkey, fy, "Q4", "3M")] = d_obs
+
+    def _same_day(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+        return same_period_end(a.get("period_end"), b.get("period_end"))
 
     # 2. Cross-line derivations (Gross Profit, Free Cash Flow, Split D&A, Bank Pre-Provision Profit)
     period_slots: set[tuple[int, str, str]] = {
@@ -539,7 +550,10 @@ def derive_missing_observations(
         if ("cf", "depreciation_amortization", fy, fp, dur) not in by_slot:
             dep = by_slot.get(("cf", "depreciation", fy, fp, dur))
             amort = by_slot.get(("cf", "amortization_intangibles", fy, fp, dur))
-            if dep is not None and (amort is None or dep.get("currency") == amort.get("currency")):
+            if dep is not None and (
+                amort is None
+                or (dep.get("currency") == amort.get("currency") and _same_day(dep, amort))
+            ):
                 da_val = abs(float(dep["value"])) + (
                     abs(float(amort["value"])) if amort is not None else 0.0
                 )
@@ -549,6 +563,7 @@ def derive_missing_observations(
                     label="Depreciation & Amortization",
                     statement="cf",
                     value=da_val,
+                    other=amort,
                 )
                 derived.append(d_da)
                 by_slot[("cf", "depreciation_amortization", fy, fp, dur)] = d_da
@@ -559,7 +574,12 @@ def derive_missing_observations(
         if ("pnl", "gross_profit", fy, fp, dur) not in by_slot:
             rev = by_slot.get(("pnl", "revenue", fy, fp, dur))
             cogs = by_slot.get(("pnl", "cost_of_revenue", fy, fp, dur))
-            if rev is not None and cogs is not None and rev.get("currency") == cogs.get("currency"):
+            if (
+                rev is not None
+                and cogs is not None
+                and rev.get("currency") == cogs.get("currency")
+                and _same_day(rev, cogs)
+            ):
                 derived.append(
                     _make_derived(
                         rev,
@@ -567,6 +587,7 @@ def derive_missing_observations(
                         label="Gross Profit",
                         statement="pnl",
                         value=float(rev["value"]) - abs(float(cogs["value"])),
+                        other=cogs,
                     )
                 )
 
@@ -578,6 +599,7 @@ def derive_missing_observations(
                 ocf is not None
                 and capex is not None
                 and ocf.get("currency") == capex.get("currency")
+                and _same_day(ocf, capex)
             ):
                 derived.append(
                     _make_derived(
@@ -586,6 +608,7 @@ def derive_missing_observations(
                         label="Free Cash Flow",
                         statement="cf",
                         value=float(ocf["value"]) - abs(float(capex["value"])),
+                        other=capex,
                     )
                 )
 
@@ -597,6 +620,7 @@ def derive_missing_observations(
                 opinc is not None
                 and opex is not None
                 and opinc.get("currency") == opex.get("currency")
+                and _same_day(opinc, opex)
             ):
                 derived.append(
                     _make_derived(
@@ -605,6 +629,7 @@ def derive_missing_observations(
                         label="Pre-Provision Profit",
                         statement="pnl",
                         value=float(opinc["value"]) - abs(float(opex["value"])),
+                        other=opex,
                     )
                 )
 
@@ -917,14 +942,26 @@ def build_financial_statements(
     # any H1-only point-in-time (bs / non-flow capital) observations onto Q2. True semi-annual
     # reporters (no Q2 in that year) keep H1 untouched, and `winners` still retains H1 6M flows
     # for LTM computation.
-    q2_years = {fy for (_stmt, _mkey, fy, fp) in collapsed if fp == "Q2"}
+    # Operating measures at a date are extras: they follow the periods of the statements. Those
+    # covering a span, such as bookings, keep their own period.
+    def _follows(slot: tuple[str, str, int, str]) -> bool:
+        return slot[0] == "kpi" and str(collapsed[slot].get("duration") or "") == "instant"
+
+    # Only statement lines decide whether a year is reported in quarters or in halves.
+    q2_years = {fy for (stmt, _mkey, fy, fp) in collapsed if fp == "Q2" and stmt != "kpi"}
+    h1_years = {fy for (stmt, _mkey, fy, fp) in collapsed if fp == "H1" and stmt != "kpi"}
+    for slot in [s for s in collapsed if s[3] == "Q2" and _follows(s)]:
+        if slot[2] in h1_years - q2_years:
+            collapsed.setdefault((*slot[:3], "H1"), collapsed[slot])
+            del collapsed[slot]
     if q2_years:
         h1_slots = [slot for slot in collapsed if slot[3] == "H1" and slot[2] in q2_years]
         for slot in h1_slots:
             stmt, mkey, fy, _fp = slot
+            follows = _follows(slot)
             h1_obs = collapsed.pop(slot)
             spec = BANK_SPEC_BY_KEY.get(mkey) or CORPORATE_SPEC_BY_KEY.get(mkey)
-            is_point_in_time = stmt == "bs" or (
+            is_point_in_time = (stmt == "bs" or follows) or (
                 stmt == "capital" and (spec is None or not spec.is_flow)
             )
             if is_point_in_time and (stmt, mkey, fy, "Q2") not in collapsed:
@@ -934,7 +971,10 @@ def build_financial_statements(
     period_meta: dict[str, dict[str, str]] = {}
     annual_keys: set[str] = set()
     interim_keys: set[str] = set()
+    has_statements = any(not _follows(slot) for slot in collapsed)
     for (stmt, _mkey, fy, fp), obs in collapsed.items():
+        if has_statements and _follows((stmt, _mkey, fy, fp)):
+            continue
         if resolved_template == "bank" and stmt == "cf" and not include_bank_cf:
             continue
         pkey = format_period_key(fy, fp)
@@ -968,7 +1008,7 @@ def build_financial_statements(
             if (
                 fp == "FY"
                 and fy in interim_years
-                and stmt in ("bs", "capital")
+                and stmt in ("bs", "capital", "kpi")
                 and str(obs.get("duration") or "") == "instant"
                 and (stmt, mkey, fy, "Q4") not in collapsed
             ):

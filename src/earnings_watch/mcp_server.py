@@ -16,6 +16,7 @@ from pydantic import Field
 from . import diagnostics
 from .build_identity import BUILD
 from .composition import open_service
+from .engine.result_links import with_newer_report
 from .errors import EarningsError
 from .settings import Settings
 
@@ -352,7 +353,7 @@ def create(settings: Settings) -> FastMCP:
             ),
         ] = "concise",
     ) -> dict[str, Any]:
-        """Return one-call company context: corporate calendar, latest filings, financials, and news."""
+        """Return one-call company context: latest results against the year before, calendar, filings, financials, news."""
         brief = service().company_brief_calendar(company)
         source_key = brief["company"]["source_key"]
         requested = (
@@ -366,6 +367,7 @@ def create(settings: Settings) -> FastMCP:
         ir_asset_limit = 15 if is_detailed else 8
         max_periods = 5 if is_detailed else 4
 
+        reported = (brief.get("calendar") or {}).get("recent_past") or []
         if "calendar" not in requested:
             brief.pop("calendar", None)
         elif isinstance(brief.get("calendar"), dict):
@@ -470,6 +472,7 @@ def create(settings: Settings) -> FastMCP:
                                     bucket.append(_doc_summary(d))
                         adapters = sorted(adapters_set)
                         financials_snapshot: dict[str, Any] = {"has_facts": False}
+                        latest_results: dict[str, Any] | None = None
                         if want_financials:
                             from filings_library.compact import (
                                 compact_statements,
@@ -499,11 +502,14 @@ def create(settings: Settings) -> FastMCP:
                                     "has_facts": has_financial_facts,
                                     "periodicity": periodicity,
                                 }
+                                latest_results = fsvc.latest_results_sync({source_key}, source_key)
                             except DocumentNotFoundError:
                                 financials_snapshot = {"has_facts": False}
                     finally:
                         fstore.close()
 
+                    if latest_results is not None:
+                        brief["latest_results"] = with_newer_report(latest_results, reported)
                     if want_filings or want_financials:
                         full_period = reconcile_issuer_periods(
                             period_doc_rows,

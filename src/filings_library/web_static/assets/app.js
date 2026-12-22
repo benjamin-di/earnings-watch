@@ -2538,6 +2538,66 @@ export function renderSegmentsPaneHtml(segments, { order = "asc" } = {}) {
     .join("");
 }
 
+/** Plain change text for one line of the latest results: percent, points or words. */
+export function resultChangeText(line) {
+  if (line.change_pct !== undefined) {
+    if (line.change_pct >= 1000) return `${Math.round(line.change_pct / 100 + 1)}×`;
+    return `${line.change_pct > 0 ? "+" : ""}${line.change_pct.toFixed(1)}%`;
+  }
+  if (line.change_pp !== undefined) return `${line.change_pp > 0 ? "+" : ""}${line.change_pp.toFixed(1)} pts`;
+  return line.note || "";
+}
+
+// Rising costs are not good news, so these lines carry no colour.
+const RESULT_COST_KEYS = new Set(["loan_loss_provisions", "cost_to_income", "kpi:purchase_commitments"]);
+
+function resultChangeShade(line) {
+  if (RESULT_COST_KEYS.has(line.key)) return "";
+  const delta = line.change_pct ?? line.change_pp;
+  if (delta !== undefined) return delta > 0 ? "pos" : delta < 0 ? "neg" : "";
+  if (line.note === "turned positive" || line.note === "less negative") return "pos";
+  return line.note && line.note !== "break-even" ? "neg" : "";
+}
+
+function formatResultValue(val, unit) {
+  if (unit === "ratio") return `${(100 * val).toFixed(1)}%`;
+  if (unit === "%") return `${val.toFixed(1)}%`;
+  if (String(unit).includes("/")) return `${val < 0 ? "-" : ""}${currencyPrefix(String(unit).split("/")[0])}${Math.abs(val).toFixed(2)}`;
+  return formatCompactMoney(val, unit);
+}
+
+/** The newest interim result against the same period a year earlier. */
+export function renderLatestResultsHtml(results) {
+  const lines = Array.isArray(results?.lines) ? results.lines : [];
+  if (!lines.length) return "";
+  const prior = results.compared_with;
+  const tiles = lines
+    .map((line) => {
+      const change = resultChangeText(line);
+      const before = line.prior === undefined ? "" : esc(`${prior}: ${formatResultValue(line.prior, line.unit)}`);
+      const open =
+        line.verification_status === "unverified"
+          ? `<span class="result-open" title="Read from the issuer's own document; no second source confirms it yet">unconfirmed</span>`
+          : "";
+      const foot = [before, open].filter(Boolean).join(" · ");
+      return `<div class="result-tile"><dt>${esc(line.label)}</dt><dd><span class="result-value">${esc(formatResultValue(line.value, line.unit))}</span>${change ? ` <span class="result-change ${resultChangeShade(line)}">${esc(change)}</span>` : ""}${foot ? `<span class="result-prior">${foot}</span>` : ""}</dd></div>`;
+    })
+    .join("");
+  const drivers = results.revenue_drivers;
+  const signed = (val, unit) => `${val > 0 ? "+" : ""}${formatCompactMoney(val, unit)}`;
+  const driverHtml = drivers
+    ? `<p class="doc-sub">Revenue change ${esc(signed(drivers.total_change, drivers.unit))}: ${drivers.lines
+        .map((l) => `${esc(l.label)} ${esc(signed(l.change, drivers.unit))}`)
+        .join(" · ")}${drivers.more ? ` · ${drivers.more} more` : ""}</p>`
+    : "";
+  return `
+    <section class="latest-results" aria-label="Latest results">
+      <div class="seg-head"><h3>Latest results · ${esc(results.period)}${prior ? ` against ${esc(prior)}` : ""}</h3><span class="doc-sub">Period ended ${esc(results.period_end || "")}</span></div>
+      <dl class="result-tiles">${tiles}</dl>
+      ${driverHtml}
+    </section>`;
+}
+
 export function renderCompanyFinancialsPaneHtml({
   activeComp = null,
   selectedCompany = "",
@@ -2589,6 +2649,7 @@ export function renderCompanyFinancialsPaneHtml({
     valuation?.template === "bank";
   const showBankCf = !isBank || subtab === "cf" || availStmts.includes("cf");
   const subtabsHtml = `
+    ${renderLatestResultsHtml(ar?.latest_results || facts?.latest_results)}
     <div class="fin-subtabs" role="tablist" aria-label="Financial statement">
       ${
         hasAsReported

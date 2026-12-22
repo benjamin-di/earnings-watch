@@ -1125,6 +1125,7 @@ def build_web_routes(
                 periodicity=periodicity,
                 template=template,
                 max_periods=max_periods,
+                include_latest_results=True,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)
@@ -1199,6 +1200,7 @@ def build_web_routes(
                 periodicity=periodicity,
                 cf_mode=cf_mode,
                 max_periods=max_periods,
+                include_latest_results=True,
             )
         except DocumentNotFoundError:
             return _json({"error": "not_found"}, 404)

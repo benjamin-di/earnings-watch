@@ -10,6 +10,7 @@ from typing import Any
 
 from . import calendar, ics
 from .engine.coverage import confirmation_deadline_days
+from .engine.result_links import filed_result_documents
 from .errors import EarningsError
 from .store.accounts import effective_follows, profile as account_profile
 from .store.database import LibraryReader, PersonalStore, connect, database_id
@@ -61,6 +62,28 @@ class PersonService:
             )
         except Exception:
             return []
+
+    def _result_documents(self) -> list[dict[str, Any]]:
+        """Documents of every results event; the regulator's copy fills in what is missing."""
+        linked = self.library.result_documents()
+        if self.filings_db is None or not self.filings_db.is_file():
+            return linked
+        today = datetime.now(timezone.utc).date()
+        since = str(today - timedelta(days=400))
+        events = [
+            e
+            for e in self.library.events()
+            if e.get("type") == "earnings" and since <= str(e["date"]) <= str(today)
+        ]
+        try:
+            from filings_library.store import FilingsStore
+
+            filings = FilingsStore.read_result_filings_readonly(
+                self.filings_db, sorted({str(e["issuer_key"]) for e in events}), since=since
+            )
+        except Exception:
+            return linked
+        return linked + filed_result_documents(events, filings, linked)
 
     def _merged_dividend_events(
         self,
@@ -294,7 +317,7 @@ class PersonService:
             ik = ev.get("issuer_key")
             if isinstance(ik, str):
                 all_events_by_key.setdefault(ik, []).append(ev)
-        documents = self.library.result_documents()
+        documents = self._result_documents()
         selected = [
             present(
                 e,
@@ -380,7 +403,7 @@ class PersonService:
         from .presentation import present
 
         sources_by_key = {s.key: s for s in self.library.sources()}
-        documents = self.library.result_documents()
+        documents = self._result_documents()
         selected = [
             present(
                 e,
@@ -461,7 +484,7 @@ class PersonService:
         normalized_roles = {_DOC_ROLE_ALIASES.get(role, role) for role in roles} if roles else None
         docs = [
             row
-            for row in self.library.result_documents()
+            for row in self._result_documents()
             if row["event_id"] in events
             and (not tickers or events[row["event_id"]]["ticker"] in tickers)
             and (
@@ -801,8 +824,15 @@ class PersonService:
         from .presentation import present
 
         sources_by_key = {matched.key: matched}
+        documents = self._result_documents()
         issuer_events = [
-            present(e, self.person, self.library, sources_by_key=sources_by_key)
+            present(
+                e,
+                self.person,
+                self.library,
+                sources_by_key=sources_by_key,
+                documents=documents,
+            )
             for e in self.library.events()
             if e.get("issuer_key") == matched.key
         ]

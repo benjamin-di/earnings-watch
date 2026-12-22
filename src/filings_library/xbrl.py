@@ -7,7 +7,7 @@ import io
 import math
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any, Literal
 
@@ -351,6 +351,28 @@ def _prior_yoy_period(period: str, *, periodicity: Literal["annual", "quarterly"
     return None
 
 
+def same_period_end(first: object, second: object) -> bool:
+    """Two amounts combine only when they cover the same period, give or take a week."""
+    try:
+        ends = [date.fromisoformat(str(end)[:10]) for end in (first, second)]
+    except ValueError:
+        return True  # Nothing is known against it.
+    return abs((ends[0] - ends[1]).days) <= 7
+
+
+def _combinable(a: Mapping[str, Any] | None, b: Mapping[str, Any] | None) -> bool:
+    return bool(
+        a and b and a.get("unit") == b.get("unit") and same_period_end(a.get("end"), b.get("end"))
+    )
+
+
+def _doubt(*cells: Mapping[str, Any]) -> dict[str, str]:
+    """A calculated value is only as well checked as its weakest input."""
+    statuses = (str(c.get("verification_status") or "verified") for c in cells)
+    weakest = next((s for s in statuses if s != "verified"), None)
+    return {"verification_status": weakest} if weakest else {}
+
+
 def _build_derived_rows(
     rows: list[dict[str, Any]],
     sorted_periods: list[str],
@@ -378,10 +400,11 @@ def _build_derived_rows(
         for p in sorted_periods:
             rv = rev_row["values"].get(p)
             cv = cor_row["values"].get(p)
-            if rv and cv and rv.get("unit") == cv.get("unit"):
+            if rv and cv and _combinable(rv, cv):
                 gp_vals[p] = {
                     "val": round(float(rv["val"]) - abs(float(cv["val"])), 2),
                     "unit": rv["unit"],
+                    **_doubt(rv, cv),
                 }
         if gp_vals:
             effective_gp_vals = gp_vals
@@ -405,10 +428,11 @@ def _build_derived_rows(
         for p in sorted_periods:
             rv = rev_row["values"].get(p)
             nv = num_vals.get(p)
-            if rv and nv and rv.get("unit") == nv.get("unit") and float(rv["val"]) > 0:
+            if rv and nv and _combinable(rv, nv) and float(rv["val"]) > 0:
                 vals[p] = {
                     "val": round((float(nv["val"]) / float(rv["val"])) * 100.0, 2),
                     "unit": "%",
+                    **_doubt(rv, nv),
                 }
         if vals:
             derived.append(
@@ -441,10 +465,11 @@ def _build_derived_rows(
         for p in sorted_periods:
             ov = ocf_row["values"].get(p)
             cv = capex_row["values"].get(p)
-            if ov and cv and ov.get("unit") == cv.get("unit"):
+            if ov and cv and _combinable(ov, cv):
                 fcf_vals[p] = {
                     "val": round(float(ov["val"]) - abs(float(cv["val"])), 2),
                     "unit": ov["unit"],
+                    **_doubt(ov, cv),
                 }
         if fcf_vals:
             derived.append(
@@ -471,7 +496,7 @@ def _build_derived_rows(
             prv = all_vals.get(prev_p)
             if cur and prv and cur.get("unit") == prv.get("unit") and float(prv["val"]) != 0:
                 pct = ((float(cur["val"]) - float(prv["val"])) / abs(float(prv["val"]))) * 100.0
-                vals[p] = {"val": round(pct, 2), "unit": "%"}
+                vals[p] = {"val": round(pct, 2), "unit": "%", **_doubt(cur, prv)}
         if vals:
             derived.append(
                 {
@@ -1156,6 +1181,51 @@ EXPANDED_XBRL_METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "cf",
         ("PaymentsForRepurchaseOfCommonStock", "PurchaseOfTreasuryShares"),
     ),
+    # Operating measures: what is contracted, committed and in stock at the period end.
+    (
+        "kpi:remaining_performance_obligations",
+        "Remaining Performance Obligations",
+        "kpi",
+        ("RevenueRemainingPerformanceObligation",),
+    ),
+    (
+        "kpi:deferred_revenue",
+        "Deferred Revenue",
+        "kpi",
+        ("ContractWithCustomerLiability",),
+    ),
+    (
+        "kpi:inventory_finished_goods",
+        "Inventory: Finished Goods",
+        "kpi",
+        ("InventoryFinishedGoodsNetOfReserves", "InventoryFinishedGoods"),
+    ),
+    (
+        "kpi:inventory_raw_materials",
+        "Inventory: Raw Materials",
+        "kpi",
+        (
+            "InventoryRawMaterialsNetOfReserves",
+            "InventoryRawMaterialsAndSuppliesNetOfReserves",
+            "InventoryRawMaterials",
+        ),
+    ),
+    (
+        "kpi:inventory_work_in_process",
+        "Inventory: Work in Process",
+        "kpi",
+        ("InventoryWorkInProcessNetOfReserves", "InventoryWorkInProcess"),
+    ),
+    (
+        "kpi:purchase_commitments",
+        "Purchase Commitments",
+        "kpi",
+        (
+            "UnrecordedUnconditionalPurchaseObligationBalanceSheetAmount",
+            "PurchaseObligation",
+            "PurchaseCommitmentRemainingMinimumAmountCommitted",
+        ),
+    ),
 )
 
 _ALL_SEC_FORMS = _ANNUAL_FORMS | _QUARTERLY_FORMS
@@ -1212,6 +1282,14 @@ def extract_sec_observations(
 
     for metric_key, label, statement, concepts in EXPANDED_XBRL_METRICS:
         is_flow = statement in ("pnl", "cf")
+        # Notes tag operating measures at other dates too; a period's own value carries the
+        # date of its statements.
+        closing: dict[tuple[int, str], str] = {}
+        if statement == "kpi":
+            for o in observations:
+                if o["statement"] in ("pnl", "bs"):
+                    slot = (o["fiscal_year"], o["fiscal_period"])
+                    closing[slot] = max(closing.get(slot, ""), o["period_end"])
         # Collect per unit so we pick the dominant reporting unit per metric (avoiding HKD/USD hijacks)
         by_unit: dict[str, list[dict[str, Any]]] = {}
 
@@ -1240,6 +1318,8 @@ def extract_sec_observations(
                         if not end or not isinstance(val, (int, float)) or not math.isfinite(val):
                             continue
                         start = str(entry.get("start") or "").strip()[:10]
+                        if statement == "kpi" and start:
+                            continue
                         if is_flow:
                             duration = _classify_flow_duration(start, end)
                             if duration is None and not start:
@@ -1275,6 +1355,8 @@ def extract_sec_observations(
                         if parsed is None:
                             continue
                         fy, fp = parsed
+                        if statement == "kpi" and closing.get((fy, fp)) != end:
+                            continue
                         # Guard: 12M flows belong to FY; 3M/6M/9M flows belong to Q1..Q4/H1
                         if duration == "12M" and fp != "FY":
                             fp = "FY"

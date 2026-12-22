@@ -199,7 +199,7 @@ _DECL_DATE_PATTERNS = (
 
 _STOCK_DIVIDEND_RE = re.compile(
     # Not "common stock dividend": that is cash paid on the common stock.
-    r"\b(?:(?<!common\s)(?<!preferred\s)(?<!ordinary\s)stock\s+dividend|scrip\s+dividend|share\s+dividend|"
+    r"\b(?:(?<!common\s)(?<!preferred\s)(?<!ordinary\s)stock\s+dividend|scrip\s+dividend|(?<!per\s)share\s+dividend|"
     r"class\s+[a-z]\s+share\s+distribution|distribution\s+in\s+specie|bonus\s+share)\b",
     re.IGNORECASE,
 )
@@ -314,8 +314,87 @@ def _normalize_currency(raw: str) -> str:
     return _CURRENCY_ALIAS_MAP.get(upper, upper)
 
 
+# Words that may stand between "from the prior" and the amount it is compared with.
+_DIVIDEND_WORDS = (
+    r"(?:(?:the|a|an|its|our|last|previous|prior|preceding|earlier|current|year.?s|quarter.?s|"
+    r"quarterly|annual|interim|final|regular|cash|dividend|distribution|payment|rate|amount|of|"
+    r"paid|per|share|was|were|is|stood)\s+){0,10}\Z"
+)
+# "..., an increase of 15 percent from the prior quarterly dividend of $1.73 per share"
+_COMPARED_AMOUNT_RE = re.compile(
+    r"\b(?:from|compared\s+(?:to|with)|versus|vs\.?|than|previous|prior|preceding)\s+"
+    + _DIVIDEND_WORDS,
+    re.IGNORECASE,
+)
+# "an increase of $0.05", "raised by $0.05"; not "an increased dividend of $0.50"
+_STEP_AMOUNT_RE = re.compile(
+    r"\b(?:(?:increase|raise|rise|decrease|reduction|cut)\s+of"
+    r"|(?:increas|rais|ris|decreas|reduc|cut|up|down|higher|lower)\w*"
+    r"(?:\s+(?:in|its|the|our|quarterly|annual|regular|cash|dividend|rate))*\s+by)\s*\Z",
+    re.IGNORECASE,
+)
+# "a $0.10 per share increase"
+_STEP_AFTER_RE = re.compile(
+    r"\A\s*(?:per\s+(?:common\s+|ordinary\s+)?share\s+)?(?:increase|raise|rise|decrease|reduction|cut)\b",
+    re.IGNORECASE,
+)
+# "diluted earnings per share of $3.10", "par value of $0.01 per share"
+_OTHER_PER_SHARE_RE = re.compile(
+    r"\b(?:(?<!retained\s)(?:earnings|income|profit|loss)|eps|(?:par|book|nominal)\s+value)"
+    r"(?:\s+per\s+(?:(?:basic|diluted|common|ordinary)\s+)*share)?(?:\s*\([^)]{0,20}\))?"
+    r"(?:\s+(?:of|was|were|is|at|to|totaled))?\s*\Z",
+    re.IGNORECASE,
+)
+# "declared a dividend from net investment income of $0.50": the income only funds it.
+_DIVIDEND_OF_RE = re.compile(r"\b(?:dividend|distribution)\b[^.;$€£¥]{0,80}\Z", re.IGNORECASE)
+# "from the current level of $0.40 to $0.50 per share"
+_RAISED_FROM_RE = re.compile(
+    r"\A\s*(?:(?:per|a)\s+(?:common\s+|ordinary\s+)?share\s*)?,?\s*to\s+(?:(?:a|an|the|new|level|rate|"
+    r"of)\s+){0,5}(?:(?:US|HK|A|C|S|NZ)?[$€£¥]|(?:USD|EUR|GBP|HKD|RMB|CNY|AUD|CAD|CHF|JPY|SGD)\b|"
+    r"\d+(?:\.\d+)?\s*(?:pence|p\b))",
+    re.IGNORECASE,
+)
+# "equivalent to an annual dividend of $2.00 per share"
+_ANNUAL_LEAD_RE = re.compile(
+    r"\b(?:annuali[sz]ed|(?:indicated|equivalent\s+to|representing|or)\s+(?:an\s+)?annual)\s+"
+    + _DIVIDEND_WORDS,
+    re.IGNORECASE,
+)
+# "$0.50 per share, or $2.00 per share on an annual basis"
+_ANNUAL_AMOUNT_RE = re.compile(
+    r"\A\s*(?:per\s+(?:common\s+|ordinary\s+)?share\s*)?,?\s*"
+    r"(?:on\s+an\s+annual(?:i[sz]ed)?\s+basis|annually|annuali[sz]ed|per\s+(?:year|annum)|a\s+year)\b",
+    re.IGNORECASE,
+)
+# "There were 2,012 stockholders of record as of December 31" counts owners; it sets no record
+# date.
+_HOLDER_COUNT_RE = re.compile(
+    r"\b(?:were|was|had|has|have|by|approximately|about|over)\s+(?:approximately\s+|about\s+|over\s+)?"
+    r"\d[\d,]*\s+(?:registered\s+)?(?:shareholders|stockholders|holders)\s+of\s+record\b"
+    r"(?:\s+of\s+(?:our|the\s+company.?s)\s+[^.;,$€£¥]{0,60}?)?"
+    rf"(?:\s+(?:as\s+of|as\s+at|at|on)\s+{_DATE_ANON_PAT})?",
+    re.IGNORECASE,
+)
+_DECLARES_RE = re.compile(
+    r"\bdeclar(?:e|ed|es|ing)\b[^.;]{0,120}\bdividend\b|\bdividend\s+of\b", re.IGNORECASE
+)
+
+
+def _amount_rank(before: str, after: str) -> int:
+    """2 for a declared amount, 1 for an annual total, 0 for what is only mentioned with it."""
+    if (
+        _COMPARED_AMOUNT_RE.search(before)
+        or _STEP_AMOUNT_RE.search(before)
+        or _STEP_AFTER_RE.search(after)
+        or _RAISED_FROM_RE.search(after)
+        or (_OTHER_PER_SHARE_RE.search(before) and not _DIVIDEND_OF_RE.search(before))
+    ):
+        return 0
+    return 1 if _ANNUAL_LEAD_RE.search(before) or _ANNUAL_AMOUNT_RE.search(after) else 2
+
+
 def _extract_per_share_amount(text: str) -> tuple[float | None, str]:
-    candidates: list[tuple[int, float, str]] = []
+    candidates: list[tuple[int, int, float, str]] = []
     for match in _PER_SHARE_AMOUNT_RE.finditer(text):
         pence_val = match.group("pence_val")
         if pence_val is not None:
@@ -346,12 +425,14 @@ def _extract_per_share_amount(text: str) -> tuple[float | None, str]:
             continue
         if pence_val is None and val >= 100 and score < 3:
             continue
-        candidates.append((score, val, cur))
+        rank = _amount_rank(text[: match.start()], text[match.end() :])
+        candidates.append((rank, score, val, cur))
     if not candidates:
         return None, ""
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    _, best_val, best_cur = candidates[0]
-    return best_val, best_cur
+    candidates.sort(key=lambda item: item[:2], reverse=True)
+    rank, _, best_val, best_cur = candidates[0]
+    # "50 cents per share, up from $0.40": unknown is better than the amount it replaced.
+    return (best_val, best_cur) if rank else (None, "")
 
 
 def _classify_dividend_kind(text: str) -> str:
@@ -477,8 +558,8 @@ def extract_dividend_declarations(
             re.IGNORECASE,
         ):
             continue
-        cleaned = _ordinary_share_text(cleaned)
-        if not cleaned:
+        cleaned = _HOLDER_COUNT_RE.sub(" ", _ordinary_share_text(cleaned))
+        if not cleaned.strip():
             continue
 
         ex_date = _parse_first_date(cleaned, _EX_DATE_PATTERNS)
@@ -493,6 +574,15 @@ def extract_dividend_declarations(
             currency = ""
         else:
             amount, currency = _extract_per_share_amount(cleaned)
+
+        if (
+            is_us_issuer
+            and kind != "stock"
+            and amount is None
+            and not (ex_date or pay_date)
+            and (re.search(r"\bsplit\b", cleaned, re.I) or not _DECLARES_RE.search(cleaned))
+        ):
+            continue  # A record date alone also belongs to splits, votes and meetings.
 
         ex_date_basis = "stated"
         if ex_date is None and record_date is not None and kind != "stock" and is_us_issuer:
@@ -954,7 +1044,7 @@ def derive_active_buybacks(
 
 
 # Bump whenever extraction rules change; stored rows of older versions are rebuilt on sync.
-CAPITAL_RETURNS_VERSION = "capital-returns-3"
+CAPITAL_RETURNS_VERSION = "capital-returns-4"
 
 
 def sync_capital_returns_for_company(company: Any, store: FilingsStore) -> int:

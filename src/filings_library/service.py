@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date
@@ -18,6 +19,7 @@ from filings_library.financials import (
     build_financial_statements,
 )
 from filings_library.models import FormFamily
+from filings_library.results_summary import summarize_results
 from filings_library.search import (
     DocumentNotFoundError,
     compute_section_diff,
@@ -763,6 +765,19 @@ class FilingsService:
             ),
         }
 
+    def latest_results_sync(self, allowed: set[str], source_key: str) -> dict[str, Any] | None:
+        """Newest interim result against the year before; caller holds scope and DB lifecycle.
+
+        An extra on top of other answers: when it cannot be built, those answers still stand.
+        """
+        try:
+            return summarize_results(
+                self.statements_sync(allowed, source_key, periodicity="quarterly", max_periods=8)
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("latest results unavailable for %s", source_key)
+            return None
+
     async def statements(
         self,
         person: str,
@@ -772,11 +787,13 @@ class FilingsService:
         max_periods: int = 8,
         template: Literal["auto", "corporate", "bank"] = "auto",
         include_kpis: bool = True,
+        include_latest_results: bool = False,
     ) -> dict[str, Any]:
         """Return standardized multi-tier financial statements, KPIs, and tie-out checks for one issuer."""
         allowed = await self._allowed_keys(person)
-        return await self._run_db(
-            lambda: self.statements_sync(
+
+        def _query() -> dict[str, Any]:
+            payload = self.statements_sync(
                 allowed,
                 source_key,
                 periodicity=periodicity,
@@ -784,7 +801,11 @@ class FilingsService:
                 template=template,
                 include_kpis=include_kpis,
             )
-        )
+            if include_latest_results:
+                payload["latest_results"] = self.latest_results_sync(allowed, source_key)
+            return payload
+
+        return await self._run_db(_query)
 
     async def export_financials_xlsx(
         self,
@@ -827,6 +848,7 @@ class FilingsService:
         periodicity: Literal["annual", "quarterly", "interim"] = "annual",
         cf_mode: Literal["ytd", "standalone"] = "ytd",
         max_periods: int = 8,
+        include_latest_results: bool = False,
     ) -> dict[str, Any]:
         """Return multi-period As-Reported SEC financial statements with `_cal.xml` tie-outs."""
         from filings_library.segment_sync import read_segments
@@ -872,6 +894,11 @@ class FilingsService:
                 **stitched,
                 "has_segments": segments["available"],
                 **({"segments": segments} if statement == "segments" else {}),
+                **(
+                    {"latest_results": self.latest_results_sync(allowed, resolved)}
+                    if include_latest_results
+                    else {}
+                ),
             }
 
         return await self._run_db(_query)

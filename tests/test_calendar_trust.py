@@ -380,3 +380,105 @@ def test_a_clock_outranks_a_home_market_hint():
     event["time_hint"] = "BMO"
     (reaction,), _avg = compute_earnings_reactions(BARS, [event], exchange="XNYS")
     assert (reaction["timing"], reaction["move_1d_pct"]) == ("AMC", pytest.approx(10.0))
+
+
+def _filing(form: str, family: str, filed: str, covers: str | None = None, **more: str) -> dict:
+    return {
+        "document_id": f"{form}-{filed}",
+        "source_key": "acme",
+        "form_type": form,
+        "form_family": family,
+        "filing_date": filed,
+        "period_end": filed,
+        "covers": covers,
+        "source_url": f"https://example.com/{form}/{filed}",
+    } | more
+
+
+def _filed(event: dict, filings: list[dict], *linked: dict) -> list[tuple[str, str]]:
+    from earnings_watch.engine.result_links import filed_result_documents
+
+    base = {"id": "e", "issuer_key": "acme", "type": "earnings"}
+    return [(d["role"], d["id"]) for d in filed_result_documents([base | event], filings, linked)]
+
+
+def test_the_regulators_copy_fills_in_a_missing_release_and_report() -> None:
+    event = {"period": "2027FQ1", "date": "2026-11-02"}
+    filings = [
+        _filing("8-K EX-99.1", "results_release", "2026-11-02"),
+        _filing("8-K EX-99.2", "results_release", "2026-11-02"),
+        _filing("8-K EX-99.1", "results_release", "2026-08-11"),
+        _filing("10-Q", "quarterly_report", "2026-11-03", "2027Q1"),
+        _filing("10-Q", "quarterly_report", "2026-11-03", "2027Q1", source_key="other"),
+        _filing("10-Q", "quarterly_report", "undated"),
+    ]
+    release, report = ("release", "8-K EX-99.1-2026-11-02"), ("filing", "10-Q-2026-11-03")
+    assert _filed(event, filings) == [release, report]
+    known = {"event_id": "e", "role": "release", "url": "https://example.com/r", "verified": True}
+    assert _filed(event, filings, known) == [report]
+    # An unconfirmed link does not count as having the document.
+    assert _filed(event, filings, known | {"verified": False}) == [release, report]
+    assert not _filed(event | {"type": "agm"}, filings)
+
+
+def test_a_filed_document_must_cover_the_period_of_the_results() -> None:
+    late_year = [
+        _filing("10-K", "annual_report", "2026-04-15", "2025FY"),
+        _filing("10-Q", "quarterly_report", "2026-05-08", "2026Q1"),
+    ]
+    assert _filed({"period": "FY 2025", "date": "2026-04-14"}, late_year) == [
+        ("filing", "10-K-2026-04-15")
+    ]
+    assert not _filed({"period": "FY 2025", "date": "2026-04-14"}, late_year[1:])
+    same_day = [
+        _filing("6-K", "results_release", "2026-04-29", "2025FY"),
+        _filing("6-K", "results_release", "2026-04-30", "2026Q1"),
+    ]
+    quarter = {"period": "Q1 2026", "date": "2026-04-29"}
+    assert _filed(quarter, same_day) == [("release", "6-K-2026-04-30")]
+    assert not _filed(quarter, [_filing("6-K", "results_release", "2026-04-29")])
+
+
+def test_an_exhibit_that_could_belong_to_two_results_is_left_out() -> None:
+    from earnings_watch.engine.result_links import filed_result_documents
+
+    base = {"issuer_key": "acme", "type": "earnings"}
+    on_time = base | {"id": "q3", "period": "Q3 2026", "date": "2026-11-09"}
+    exhibits = [
+        _filing("8-K EX-99.1", "results_release", "2026-11-09"),
+        _filing("8-K EX-99.1", "results_release", "2026-11-10"),
+    ]
+    for day in ("2026-11-06", "2026-11-08"):  # Also across a weekend.
+        late = base | {"id": "q2", "period": "Q2 2026", "date": day}
+        assert not filed_result_documents([late, on_time], exhibits, [])
+    assert len(filed_result_documents([on_time], exhibits, [])) == 1
+
+
+def test_the_filed_period_comes_from_a_stated_period_end(tmp_path) -> None:
+    from filings_library.models import CompanyTarget
+    from filings_library.store import FilingsStore
+
+    path = tmp_path / "f.sqlite3"
+    store = FilingsStore(path)
+    store.upsert_company(
+        CompanyTarget(
+            source_key="acme",
+            ticker="ACME",
+            name="Acme",
+            fy_end_month=6,
+            period_scheme="fiscal-q",
+        )
+    )
+    for identifier, end in (("a", "2026-09-26"), ("b", "2026-11-03")):
+        store.conn.execute(
+            "INSERT INTO documents (document_id, source_key, adapter, external_id, form_type, "
+            "form_family, title, filing_date, period_end, source_url, source_sha256, "
+            "source_mime, source_bytes, created_at) VALUES "
+            "(?, 'acme', 'sec_edgar', ?, '10-Q', 'quarterly_report', '10-Q', '2026-11-03', ?, "
+            "'https://example.com/q', 'x', 'text/html', 1, '')",
+            (identifier, identifier, end),
+        )
+    store.conn.commit()
+    store.close()
+    rows = FilingsStore.read_result_filings_readonly(path, ["acme"], since="2026-01-01")
+    assert {r["document_id"]: r["covers"] for r in rows} == {"a": "2027Q1", "b": None}

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.50.0] - 2026-12-22
+
+### Changed
+- Update the locked `eod-market-data` in the worker image from 0.2.1 to 0.12.0. Stored prices and adjusted series are unchanged.
+
+### Added
+- **Latest results** at the top of the financials page and in `earnings_company_brief`: the newest quarter or half year against the same period a year earlier, with the segments that moved revenue and a note when a later report is already published. See `docs/FINANCIALS.md`.
+- Operating measures from the issuer's own SEC tags: remaining performance obligations, deferred revenue, purchase commitments and inventory by stage.
+- Results events link the SEC release and the periodic report of the same quarter when the issuer's site gave none.
+
+### Fixed
+- Calculated quarters, margins, free cash flow, gross profit and pre-provision profit are `verified` only when every input is. Free cash flow, margins and profits are no longer calculated from lines of different periods.
+- A dividend raised "from the prior quarterly dividend of $1.73" is stored with the declared amount, and a count of stockholders of record is no longer read as a dividend.
+- Add up a regular and a special dividend on the same ex-date instead of keeping only one, and reject conflicting same-day actions.
+- Fiscal labels such as `Q3FY2026` are read as the quarter, not the year.
+
+### Upgrade
+- Action required: none. The filings worker reads stored announcements for dividends again on its first pass.
+- Rollback: compatible with 0.49.0. The market database gains one table that 0.49.0 ignores.
+
 ## [0.49.0] - 2026-12-22
 
 ### Changed

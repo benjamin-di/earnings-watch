@@ -9,7 +9,7 @@ import sqlite3
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -2634,6 +2634,54 @@ class FilingsStore:
             return store.list_dividend_declarations(
                 source_keys, from_date=from_date, to_date=to_date, limit=limit
             )
+        finally:
+            store.close()
+
+    @classmethod
+    def read_result_filings_readonly(
+        cls, db_path: Path | str, source_keys: Sequence[str], *, since: str
+    ) -> list[dict[str, Any]]:
+        """Results releases and periodic reports filed with the SEC since a date.
+
+        `covers` is the fiscal period of the stated period end; without one it is None.
+        """
+        from filings_library.periods import iso_date_to_fiscal_period
+
+        path = Path(db_path)
+        if not path.is_file() or not source_keys:
+            return []
+        store = cls.open_readonly(path)
+        try:
+            marks = ",".join("?" * len(source_keys))
+            rows = store.conn.execute(
+                f"""
+                SELECT d.document_id, d.source_key, d.form_type, d.form_family, d.filing_date,
+                       d.period_end, d.source_url, c.fy_end_month, c.period_scheme
+                FROM documents d JOIN companies c ON c.source_key = d.source_key
+                WHERE d.source_key IN ({marks}) AND d.adapter = 'sec_edgar' AND d.filing_date >= ?
+                  AND d.filing_date <> 'undated' AND d.source_url <> ''
+                  AND d.form_family IN
+                      ('results_release', 'quarterly_report', 'interim_report', 'annual_report')
+                """,
+                (*source_keys, since),
+            ).fetchall()
+            found = []
+            for row in rows:
+                end, filed = str(row["period_end"] or "")[:10], str(row["filing_date"])[:10]
+                # Without a stated period, the index repeats the filing date as period end.
+                stated = end and end < str(date.fromisoformat(filed) - timedelta(days=7))
+                covers = (
+                    iso_date_to_fiscal_period(
+                        end,
+                        form_family=str(row["form_family"]),
+                        fy_end_month=int(row["fy_end_month"] or 12),
+                        period_scheme=str(row["period_scheme"] or "calendar-q"),
+                    )
+                    if stated
+                    else None
+                )
+                found.append(dict(row) | {"covers": covers})
+            return found
         finally:
             store.close()
 
