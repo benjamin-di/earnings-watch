@@ -375,7 +375,19 @@ TAGGED = [
 ]
 
 
-@pytest.mark.parametrize("lines", [PRINTED, TAGGED], ids=["printed", "tagged"])
+ITALIAN = [
+    *TAGGED[:4],
+    ("ext:AccontiSuiDividendi", "Acconti sui dividendi", -20.0),
+    *TAGGED[5:-1],
+    (
+        "ext:UtilePerditaDiPertinenzaDellaCapogruppo",
+        "Total Profit (loss), attributable to owners of parent",
+        100.0,
+    ),
+]
+
+
+@pytest.mark.parametrize("lines", [PRINTED, TAGGED, ITALIAN], ids=["printed", "tagged", "italian"])
 def test_equity_by_parts_counts_profit_and_deducts_dividends(lines) -> None:
     bridge = _by_parts(*lines)
     assert bridge["book_value"] == 620.0
@@ -447,6 +459,23 @@ def test_minority_interests_in_deficit_leave_the_parent_line_alone() -> None:
         ("ifrs-full:Equity", "Total equity", 980.0),
     )
     assert bridge["book_value"] == 1000.0
+
+
+def test_parts_without_the_years_result_give_no_book_value() -> None:
+    assert (
+        extract_bank_equity_bridge_from_bs_tree(
+            {
+                "has_as_reported": True,
+                "periods": ["FY2025"],
+                "unit": "EUR",
+                "rows": [
+                    {"concept": c, "label": label, "values": {"FY2025": {"val": value}}}
+                    for c, label, value in [*TAGGED[:-1], ("ext:Ergebnis", "Unrecognised", 100.0)]
+                ],
+            }
+        )
+        == {}
+    )
 
 
 def test_other_equity_instruments_are_not_ordinary_equity() -> None:

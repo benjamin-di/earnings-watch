@@ -3115,6 +3115,7 @@ _EQUITY_DEDUCTIONS = frozenset(
         "interimdividends",
         "advancedividends",
         "advanceddividends",
+        "accontisuidividendi",
     }
 )
 
@@ -3127,7 +3128,7 @@ _YEARS_RESULT_RE = re.compile(
 
 def _equity_part(
     concept: str, local: str, label: str, value: float
-) -> tuple[Literal["ordinary", "at1"], float] | None:
+) -> tuple[Literal["ordinary", "result", "at1"], float] | None:
     """What a balance sheet line adds to shareholders' equity in the layout of Italian banks.
 
     Workbooks and PDFs name the line in its label ("155. Interim dividend (-)"), XBRL in its
@@ -3140,13 +3141,16 @@ def _equity_part(
     if names & {"equityinstruments", "equityinstrument"} and ":assets:" not in concept:
         return "at1", abs(value)
     if (
-        names & _ORDINARY_EQUITY_PARTS
-        or "200_net_income" in concept
+        "200_net_income" in concept
         or "200_profit" in concept
         or _YEARS_RESULT_RE.fullmatch(plain)
-        or any(name.startswith("valuationreserve") for name in names)
-        or re.fullmatch(r"(?:total)?profit(?:and|or)?lossattributabletoownersofparent", local)
+        or any(
+            re.fullmatch(r"(?:total)?profit(?:and|or)?lossattributabletoownersofparent", name)
+            for name in names
+        )
     ):
+        return "result", value
+    if names & _ORDINARY_EQUITY_PARTS or any(name.startswith("valuationreserve") for name in names):
         return "ordinary", value
     return None
 
@@ -3208,6 +3212,7 @@ def extract_bank_equity_bridge_from_bs_tree(
         # Component sum fallback for Italian ESEF/PDF balance sheets without a top-level Total Equity line
         ord_components: list[float] = []
         part_at1: float | None = None
+        has_result = False
         other_income: list[float] = []
         ccy = default_ccy
 
@@ -3395,6 +3400,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                     part_at1 = amount if part_at1 is None else part_at1
                 else:
                     ord_components.append(amount)
+                    has_result = has_result or kind == "result"
 
         nci_val = nci if nci is not None else 0.0
         at1_val = at1 if at1 is not None else 0.0
@@ -3442,7 +3448,8 @@ def extract_bank_equity_bridge_from_bs_tree(
         elif parent_eq is not None:
             book_val = parent_eq
             total_eq = round(parent_eq + nci_val, 2)
-        elif ord_components:
+        elif ord_components and has_result:
+            # Without the year's result a name was not recognised, and the sum would be too low.
             at1_val = at1_val or part_at1 or 0.0
             book_val = round(sum(ord_components), 2)
             total_eq = round(book_val + at1_val + nci_val, 2)

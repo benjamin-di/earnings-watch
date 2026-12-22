@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.53.3] - 2026-12-23
+
+### Fixed
+- Shareholders' equity added up from its parts recognises Italian names for the year's profit and for interim dividends. If no line for the year's profit is found, no book value is shown instead of one that is too low.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.2.
+
 ## [0.53.2] - 2026-12-23
 
 ### Changed
