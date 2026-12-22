@@ -203,7 +203,11 @@ async def test_failed_sweep_retries_only_failed_sources_and_backs_off(tmp_path: 
 
     # Repeated failed sweeps back off to 4h in sweep_due()
     status = cat.status()
-    ended = datetime.fromisoformat(status["last_sweep"]["ended"])
+    # Midday: 90 minutes later is still before the nightly check, whatever the clock says now.
+    ended = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    midday = {"started": ended.isoformat(), "ended": ended.isoformat()}
+    for run in ("last_sweep", "last_full_sweep"):
+        status[run] = {**status[run], **midday}
     assert not sweep_due(status, ended + timedelta(minutes=90))
     assert sweep_due(status, ended + timedelta(minutes=245))
 

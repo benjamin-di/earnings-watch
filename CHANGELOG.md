@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.53.6] - 2026-12-23
+
+### Security
+- A crafted PDF of 100 KB from an issuer's site could take over 1 GB of memory while its text was read (GHSA-vxwm-8m4v-3m2w). `pypdf` 7.2 or later is now required.
+- `lxml` 6.1 or later is now required, and `dnspython`, `soupsieve` and `opentelemetry-api` are updated in the lock.
+
+### Fixed
+- Text read from a PDF no longer has stray spaces inside words and dates, which hid some dates or cut off their first digit.
+- Quotation marks, dashes and bullets in older HTML filings are read as such instead of as control characters. Filings already stored keep their text.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.5.
+
 ## [0.53.5] - 2026-12-23
 
 ### Fixed
