@@ -801,7 +801,10 @@ async def sync_once(
         if sec is not None:
             adapter_list.append(("sec_edgar", sec))
         adapter_list.append(("hkexnews", hkex))
-        adapter_list.append(("esef_xbrl", esef))
+        # Companies on US annual and quarterly forms do not file with the ESEF index.
+        asks_esef = not (company.sec_cik and store.files_us_reports(company.source_key))
+        if asks_esef:
+            adapter_list.append(("esef_xbrl", esef))
         adapter_list.append(("asx", asx))
 
         for adapter_name, adapter in adapter_list:
@@ -1440,7 +1443,7 @@ async def sync_once(
                     result.errors.append(f"{company.source_key}/segments: {exc}")
 
         # Fetch ESEF OIM xBRL-JSON numeric facts for EU/UK LEI issuers (rate-limited, cached per fxo_id).
-        if esef is not None and company.lei:
+        if asks_esef and company.lei:
             try:
                 from filings_library.esef_facts import sync_esef_json_for_company
 

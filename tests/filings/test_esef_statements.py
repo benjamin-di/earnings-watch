@@ -845,3 +845,88 @@ def test_sync_esef_says_which_statements_did_not_arrive(tmp_path: Path) -> None:
         )
     assert len(asked) == 2
     store.close()
+
+
+def test_stored_reports_are_read_again_while_the_index_is_silent(tmp_path: Path) -> None:
+    """A changed rule reaches the figures without the index, and siblings no longer compete."""
+    from filings_library.esef_facts import sync_esef_json_for_company
+    from filings_library.esef_listing import EsefIndexUnavailableError
+
+    store = FilingsStore(tmp_path / "filings.sqlite")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    comp = CompanyTarget(source_key="bank", ticker="B", name="B", lei="JU1U6S0PRUNE00000000")
+    store.upsert_company(comp)
+    year = "2025-01-01T00:00:00/2026-01-01T00:00:00"
+    facts = [
+        {"concept": f"ifrs-full:{name}", "period": year, "unit": "EUR", "value": v, "decimals": -6}
+        for name, v in (("ProfitLoss", 70.0), ("ProfitLossAttributableToOwnersOfParent", 60.0))
+    ]
+    sha = cas.put_bytes(json.dumps(facts).encode())
+    fxo = "JU1U6S0PRUNE00000000-2025-12-31-ESEF-FR-0"
+    store.upsert_esef_json_cache(
+        fxo, "bank", period_end="2025-12-31", facts_sha256=sha, fact_count=2
+    )
+    for doc, external, period in (
+        ("report", fxo, "2025-12-31"),
+        ("other-language", "x", "2025-12-31"),
+        ("year-before", "y", "2024-12-31"),
+    ):
+        store.upsert_document(
+            DocumentRecord(
+                document_id=doc,
+                source_key="bank",
+                adapter=SourceAdapter.ESEF_XBRL,
+                external_id=external,
+                form_type="ESEF",
+                form_family=FormFamily.ANNUAL_REPORT,
+                title="Annual Report",
+                filing_date="2026-03-18",
+                period_end=period,
+                language="fr",
+                source_url=f"https://filings.xbrl.org/test/{doc}.xhtml",
+                source_sha256=sha,
+                source_mime="application/xhtml+xml",
+                source_bytes=10,
+            )
+        )
+    earlier = {
+        "source_key": "bank",
+        "statement": "pnl",
+        "metric_key": "net_income",
+        "label": "Net Income",
+        "fiscal_year": 2025,
+        "fiscal_period": "FY",
+        "period_end": "2025-12-31",
+        "duration": "12M",
+        "basis": "reported",
+        "value": 70.0,
+        "currency": "EUR",
+        "tier": 1,
+        "source_method": "esef_json",
+        "concept": "ifrs-full:ProfitLoss",
+    }
+    store.upsert_financial_observations(
+        [{**earlier, "document_id": doc} for doc in ("", "report", "other-language")]
+        + [{**earlier, "document_id": "year-before", "fiscal_year": 2024, "value": 50.0}]
+    )
+
+    def silent(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("closed", request=request)
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(EsefIndexUnavailableError):
+        patch.setattr("filings_library.esef_listing._WAITS_BEFORE_REPEATING", ())
+        asyncio.run(
+            sync_esef_json_for_company(
+                comp,
+                store,
+                cas,
+                transport=httpx.MockTransport(silent),
+                min_interval_seconds=0.0,
+            )
+        )
+    left = {
+        (o["document_id"], o["fiscal_year"], o["value"])
+        for o in store.list_financial_observations("bank")
+    }
+    assert left == {("report", 2025, 60.0), ("year-before", 2024, 50.0)}
+    store.close()

@@ -59,19 +59,37 @@ async def test_the_index_is_asked_once_a_day_per_issuer(tmp_path) -> None:
     store.close()
 
 
-async def test_a_silent_index_is_left_alone_for_an_hour(tmp_path) -> None:
+async def test_an_index_silent_for_three_issuers_is_left_alone_until_the_next_pass(
+    tmp_path,
+) -> None:
     store, index = FilingsStore(tmp_path / "f.sqlite3"), _Index()
     known = await _ask(index, store, "A", NOW)
     index.up = False
     later = NOW + timedelta(days=2)
     # The last known list stays in use; an issuer without one says so.
     assert await _ask(index, store, "A", later) == known
-    for lei in ("B", "C", "D"):
+    for lei in ("B", "C", "D", "E"):
         with pytest.raises(EsefIndexUnavailableError):
-            await _ask(index, store, lei, later + timedelta(minutes=5))
-    assert index.asked == ["A", "A", "A", "A"]  # one answer, then three tries before resting
+            await _ask(index, store, lei, later + timedelta(minutes=1))
+    assert index.asked == ["A"] + ["A"] * 3 + ["B"] * 3 + ["C"] * 3
     index.up = True
-    assert await _ask(index, store, "B", later + timedelta(minutes=61))
+    # The next pass starts half an hour after the last one and must not find the door still shut.
+    for lei in ("B", "C"):
+        assert await _ask(index, store, lei, later + timedelta(minutes=30))
+    index.up = False
+    with pytest.raises(EsefIndexUnavailableError):
+        await _ask(index, store, "D", later + timedelta(minutes=30))
+    index.up = True
+    assert await _ask(index, store, "D", later + timedelta(minutes=31)), "one failure is no silence"
+    store.close()
+
+
+async def test_one_unlucky_issuer_does_not_cost_the_others(tmp_path) -> None:
+    store, index = FilingsStore(tmp_path / "f.sqlite3"), _Index()
+    index.drops = 3
+    with pytest.raises(EsefIndexUnavailableError):
+        await _ask(index, store, "A", NOW)
+    assert await _ask(index, store, "B", NOW)
     store.close()
 
 

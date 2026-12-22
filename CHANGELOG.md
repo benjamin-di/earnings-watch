@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.53.2] - 2026-12-23
+
+### Changed
+- Companies on US annual and quarterly forms are no longer looked up in the ESEF index, which does not hold them.
+
+### Fixed
+- One failed request no longer keeps the ESEF index unasked for an hour, which could last from pass to pass, so that no company got its list. The index is left alone for 15 minutes after three companies in a row got no answer.
+- Annual figures read before are read again by the present rules while the index is silent, and copies from another language version of the same report no longer compete with them.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.1.
+
 ## [0.53.1] - 2026-12-23
 
 ### Fixed

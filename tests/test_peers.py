@@ -392,6 +392,53 @@ async def test_a_peer_whose_source_was_silent_is_asked_again_within_the_hour(
     store.close()
 
 
+async def test_a_company_on_us_forms_is_not_looked_up_in_the_european_index(tmp_path) -> None:
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.models import DocumentRecord, FormFamily, SourceAdapter
+
+    store, index, nothing = FilingsStore(tmp_path / "f.sqlite3"), _Asked(), _Asked()
+    companies = [
+        {**_company(key, True), "sec_cik": cik, "lei": f"{key.upper():0<18}00"}
+        for key, cik in (("us", 1), ("foreign", 2), ("euro", None))
+    ]
+    for key, form in (("us", "10-K"), ("foreign", "20-F")):
+        store.upsert_company(CompanyTarget(source_key=key, ticker=key, name=key))
+        store.upsert_document(
+            DocumentRecord(
+                document_id=key,
+                source_key=key,
+                adapter=SourceAdapter.SEC_EDGAR,
+                external_id=key,
+                form_type=form,
+                form_family=FormFamily.ANNUAL_REPORT,
+                title="Annual report",
+                filing_date="2026-02-01",
+                language="en",
+                source_url=f"https://www.sec.gov/{key}.htm",
+                source_sha256="a" * 64,
+                source_mime="text/html",
+                source_bytes=1,
+                converter_id="html",
+                converter_version="1",
+                markdown_sha256="b" * 64,
+            )
+        )
+    await sync_once(
+        store=store,
+        cas=ContentAddressedStore(tmp_path / "cas"),
+        targets_client=_Hub(*companies),  # type: ignore[arg-type]
+        extractor_client=None,  # type: ignore[arg-type]
+        earnings_watch_adapter=nothing,  # type: ignore[arg-type]
+        hkex_adapter=nothing,  # type: ignore[arg-type]
+        esef_adapter=index,  # type: ignore[arg-type]
+        asx_adapter=nothing,  # type: ignore[arg-type]
+        download_transport=httpx.MockTransport(lambda _request: httpx.Response(404)),
+        url_resolver=lambda host, port: ["93.184.216.34"],
+    )
+    assert index.keys == ["foreign", "euro"]
+    store.close()
+
+
 async def test_a_recording_queued_before_an_unfollow_is_not_transcribed(tmp_path) -> None:
     from filings_library.cas import ContentAddressedStore
 

@@ -2,8 +2,9 @@
 
 Three steps of a pass need it: finding reports, reading their figures and reading their
 statements. The index is slow, drops single requests and at times does not answer at all. So its
-answer is kept, a dropped request is repeated, and only an index that keeps silent is left alone
-for a while. Meanwhile the last known list stays in use: annual reports do not change by the hour.
+answer is kept, a dropped request is repeated, and only an index that stays silent for several
+issuers in a row is left alone for a while. Meanwhile the last known list stays in use: annual
+reports do not change by the hour.
 """
 
 from __future__ import annotations
@@ -20,9 +21,11 @@ if TYPE_CHECKING:
 
 ESEF_FILINGS_URL = "https://filings.xbrl.org/api/filings"
 _FRESH = timedelta(hours=24)
-_REST_AFTER_FAILURE = timedelta(hours=1)
+# Shorter than the time between two passes, so that a silent spell never costs the next pass too.
+_REST_AFTER_FAILURES = timedelta(minutes=15)
+_FAILURES_BEFORE_REST = 3
 _WAITS_BEFORE_REPEATING = (2.0, 5.0)
-_FAILED_KEY = "esef_listing_failed_at"
+_FAILED_KEY = "esef_listing_failures"
 _KEPT_ATTRIBUTES = (
     "report_url",
     "json_url",
@@ -46,6 +49,12 @@ def _within(moment: str | None, span: timedelta, now: datetime) -> bool:
         return moment is not None and now - datetime.fromisoformat(moment) < span
     except ValueError:
         return False
+
+
+def _failures(store: FilingsStore) -> tuple[int, str | None]:
+    """How many issuers in a row got no answer, and when the last one did not."""
+    count, _, moment = (store.get_meta(_FAILED_KEY) or "").partition(" ")
+    return (int(count), moment) if count.isdigit() else (0, None)
 
 
 async def _ask(client: httpx.AsyncClient, lei: str) -> list[Any]:
@@ -80,15 +89,16 @@ async def fetch_esef_listing(
     known = json.loads(store.get_meta(key) or "null") if store is not None else None
     if known and _within(known["at"], _FRESH, at):
         return list(known["items"])
-    if store is not None and _within(store.get_meta(_FAILED_KEY), _REST_AFTER_FAILURE, at):
+    failures, last_failure = _failures(store) if store is not None else (0, None)
+    if failures >= _FAILURES_BEFORE_REST and _within(last_failure, _REST_AFTER_FAILURES, at):
         if known:
             return list(known["items"])
-        raise EsefIndexUnavailableError("the ESEF index did not answer within the last hour")
+        raise EsefIndexUnavailableError("the ESEF index is silent and left alone for now")
     try:
         data = await _ask(client, lei)
     except (httpx.HTTPError, ValueError) as exc:
         if store is not None:
-            store.set_meta(_FAILED_KEY, at.isoformat())
+            store.set_meta(_FAILED_KEY, f"{failures + 1} {at.isoformat()}")
         if known:
             return list(known["items"])
         raise EsefIndexUnavailableError(
@@ -106,4 +116,6 @@ async def fetch_esef_listing(
     ]
     if store is not None:
         store.set_meta(key, json.dumps({"at": at.isoformat(), "items": items}))
+        if failures:
+            store.set_meta(_FAILED_KEY, "0")
     return items

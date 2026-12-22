@@ -2331,6 +2331,54 @@ class FilingsStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def list_esef_json_cache(self, source_key: str) -> list[tuple[str, str, str, str]]:
+        """Stored ESEF reports as `(period_end, fxo_id, "", filing date)`, one per period."""
+        rows = self._conn.execute(
+            """
+            SELECT c.period_end, c.fxo_id, COALESCE(d.filing_date, '') AS filed
+            FROM esef_json_cache c
+            LEFT JOIN documents d
+              ON d.source_key = c.source_key AND d.external_id = c.fxo_id
+            WHERE c.source_key = ?
+            ORDER BY c.fetched_at
+            """,
+            (source_key,),
+        ).fetchall()
+        newest = {str(r["period_end"] or ""): r for r in rows}
+        return [
+            (period, str(r["fxo_id"]), "", "" if r["filed"] == "undated" else str(r["filed"]))
+            for period, r in newest.items()
+        ]
+
+    def delete_sibling_esef_observations(
+        self, source_key: str, document_ids: Collection[str], period_ends: Collection[str]
+    ) -> None:
+        """Drop ESEF figures of other documents on the same `period_ends`, or of no document."""
+        kept = sorted(set(document_ids) - {""})
+        periods = sorted(period_ends)
+        if not kept or not periods:
+            return
+        with self._tx():
+            self._conn.execute(
+                f"""
+                DELETE FROM financial_observations
+                WHERE source_key = ? AND source_method = 'esef_json'
+                  AND document_id NOT IN ({", ".join("?" for _ in kept)})
+                  AND (document_id = '' OR document_id IN (
+                      SELECT document_id FROM documents
+                      WHERE source_key = ? AND period_end IN ({", ".join("?" for _ in periods)})
+                  ))
+                """,
+                (source_key, *kept, source_key, *periods),
+            )
+
+    def files_us_reports(self, source_key: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM documents WHERE source_key = ? AND form_type IN ('10-K', '10-Q') LIMIT 1",
+            (source_key,),
+        ).fetchone()
+        return row is not None
+
     def set_document_warnings(self, document_id: str, warnings: Sequence[str]) -> None:
         """Persist extractor warnings on a document so truncations are never silent."""
         payload = json.dumps([str(w) for w in warnings if str(w).strip()])

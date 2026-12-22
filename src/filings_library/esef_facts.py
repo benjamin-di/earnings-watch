@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from filings_library.esef_listing import fetch_esef_listing
+from filings_library.esef_listing import EsefIndexUnavailableError, fetch_esef_listing
 from filings_library.adapters.esef_xbrl import _detect_esef_language, _parse_esef_revision
 from filings_library.cas import ContentAddressedStore
 from filings_library.financials import sanitize_filed_date
@@ -366,9 +366,15 @@ async def sync_esef_json_for_company(
         ts_box[0] = time.monotonic()
 
     written_total = 0
+    written_docs: set[str] = set()
+    written_periods: set[str] = set()
+    silent: EsefIndexUnavailableError | None = None
     async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
         await _throttle()
-        items = await fetch_esef_listing(client, lei, store)
+        try:
+            items = await fetch_esef_listing(client, lei, store)
+        except EsefIndexUnavailableError as exc:
+            items, silent = [], exc
 
         # Newest period_end first; deduplicate by period_end preferring English packages
         best_by_period: dict[str, tuple[tuple[int, str, int, str], tuple[str, str, str, str]]] = {}
@@ -401,6 +407,9 @@ async def sync_esef_json_for_company(
                 best_by_period[period_end] = (rank, (period_end, fxo_id, full_url, filed))
 
         candidates = [pair[1] for pair in best_by_period.values()]
+        if silent is not None:
+            # The reports read before are at hand; today's rules apply to them all the same.
+            candidates = store.list_esef_json_cache(company.source_key)
         candidates.sort(key=lambda c: c[0], reverse=True)
         for period_end, fxo_id, full_url, filed in candidates[:max_filings]:
             cached = store.get_esef_json_cache(fxo_id)
@@ -409,6 +418,8 @@ async def sync_esef_json_for_company(
                 compact_facts = json.loads(
                     cas.get_bytes(str(cached["facts_sha256"])).decode("utf-8")
                 )
+            elif not full_url:
+                continue
             else:
                 safe_url = validate_public_https_url(
                     full_url, allowed_hosts=ESEF_ALLOWED_HOSTS, resolver=resolver
@@ -461,5 +472,12 @@ async def sync_esef_json_for_company(
                 period_scheme=company.period_scheme,
             )
             written_total += store.upsert_financial_observations(obs)
+            written_docs.add(matched_doc_id)
+            written_periods.add(period_end)
 
+    # The same report in another language or an earlier edition was read by earlier rules, and its
+    # figures would go on competing with these.
+    store.delete_sibling_esef_observations(company.source_key, written_docs, written_periods)
+    if silent is not None:
+        raise silent
     return written_total
