@@ -148,7 +148,10 @@ def _arithmetic_receipts(
 
 
 def qualify_observations(
-    observations: Sequence[Mapping[str, Any]], *, today: date | None = None
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    today: date | None = None,
+    receipts: Mapping[tuple[str, str, str, str], Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return `(usable, withheld)` observations with an evidence-based verification status."""
     cutoff = ((today or date.today()) + timedelta(days=7)).isoformat()
@@ -212,8 +215,24 @@ def qualify_observations(
             row["verification_status"] = (
                 "mismatch" if str(obs.get("verification_status")) == "mismatch" else "unverified"
             )
+        receipt = (receipts or {}).get(_receipt_key(obs))
+        if receipt and receipt["value"] == value and row["verification_status"] != "verified":
+            # Evidence for the reader, not a verification: see release_receipts.
+            row["release_match"] = {k: receipt[k] for k in ("document_id", "quote")}
         usable.append(row)
     return usable, withheld
+
+
+def _receipt_key(obs: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Only standalone quarters and dates are compared with releases, never year-to-date sums."""
+    if obs.get("source_method") != "databook_xlsx" or obs.get("duration") not in ("3M", "instant"):
+        return ("", "", "", "")
+    return (
+        str(obs.get("document_id") or ""),
+        str(obs.get("concept") or ""),
+        str(obs.get("metric_key") or ""),
+        f"{obs.get('fiscal_year')}{obs.get('fiscal_period')}",
+    )
 
 
 def _series(obs: Mapping[str, Any]) -> tuple[str, str, str]:

@@ -151,12 +151,40 @@ def test_a_heading_never_turns_another_number_into_guidance(heading: str, text: 
 
 
 @pytest.mark.parametrize(
-    "between", ["Full Year 2026 Outlook", "Cloud segment", "Fiscal 2027 guidance"]
+    "heading",
+    [
+        "Fourth Quarter 2025 Outlook",
+        "Fourth Quarter 2026 Cloud Segment Outlook",
+        "Fourth Quarter 2026 Non-GAAP Outlook:",
+    ],
+)
+def test_a_heading_for_another_year_or_part_is_no_heading(heading: str) -> None:
+    statement = "Revenue is expected to be $49 billion to $51 billion."
+    assert next_quarter_revenue(f"{heading}\n{statement}", 3, years={2026}) is None
+
+
+def test_a_quarter_named_after_the_amount_counts() -> None:
+    text = (
+        "Fourth Quarter 2026 Outlook\nRevenue of $49 billion to $51 billion in the first quarter."
+    )
+    assert next_quarter_revenue(text, 3, years={2026}) is None
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        "Financial Services Division",
+        "Full Year 2026 Outlook",
+        "Cloud segment",
+        "Cloud segment:",
+        "Fiscal 2027 guidance",
+    ],
 )
 def test_a_heading_only_covers_its_own_section(between: str) -> None:
     statement = "Revenue is expected to be $49 billion to $51 billion."
     heading = "Fourth Quarter 2026 Outlook"
     assert next_quarter_revenue(f"{heading}\n{statement}", 3) is not None
+    assert next_quarter_revenue(f"{heading}\nConsolidated Results:\n{statement}", 3) is not None
     assert next_quarter_revenue(f"{heading}\n{between}\n{statement}", 3) is None
 
 

@@ -592,9 +592,11 @@ class FilingsService:
             filtered_stored.append(obs)
 
         from filings_library.databook_quality import qualify_observations, summarize_withheld
+        from filings_library.release_receipts import read_receipts
         from filings_library.segment_sync import read_segments
 
-        all_obs, withheld = qualify_observations([*filtered_stored, *sec_obs])
+        receipts = read_receipts(self._store, resolved)
+        all_obs, withheld = qualify_observations([*filtered_stored, *sec_obs], receipts=receipts)
         if not all_obs:
             return {
                 "source_key": resolved,
@@ -734,7 +736,9 @@ class FilingsService:
                                 existing_pnl_slots.add(slot)
                                 fallback_obs.append(obs)
                     if fallback_obs:
-                        all_obs, rejected = qualify_observations([*all_obs, *fallback_obs])
+                        all_obs, rejected = qualify_observations(
+                            [*all_obs, *fallback_obs], receipts=receipts
+                        )
                         withheld.extend(rejected)
             except Exception:
                 bank_bs_bridge = None

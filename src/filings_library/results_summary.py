@@ -242,6 +242,8 @@ def summarize_results(statements: Mapping[str, Any]) -> dict[str, Any] | None:
             cells += cells_before
         if (status := _status(cells)) is not None:
             line["verification_status"] = status
+            if cell.get("release_match"):
+                line["release_match"] = cell["release_match"]
         if cell.get("document_id"):
             line["document_id"] = cell["document_id"]
         lines.append(line)

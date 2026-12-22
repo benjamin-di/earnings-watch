@@ -1124,6 +1124,7 @@ def build_financial_statements(
             "source_method": str(obs.get("source_method") or ""),
             "basis": str(obs.get("basis") or "reported"),
             "verification_status": str(obs.get("verification_status") or "verified"),
+            **({"release_match": obs["release_match"]} if obs.get("release_match") else {}),
         }
 
     statements_grouped: dict[str, list[dict[str, Any]]] = {}

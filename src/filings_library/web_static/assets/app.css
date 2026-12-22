@@ -2081,3 +2081,5 @@ mark.proof-hit {
 .result-change.neg { color: var(--bad); }
 .result-prior { display: block; font-size: 11px; color: var(--ink-3); }
 .result-open { font-size: 10px; color: var(--warn, var(--ink-3)); }
+.result-release { padding: 0; border: 0; background: none; font: inherit; font-size: 10px; color: var(--ink-3); text-decoration: underline dotted; cursor: pointer; }
+.result-release:hover, .result-release:focus-visible { color: var(--ink); }

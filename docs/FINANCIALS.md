@@ -15,6 +15,13 @@ A tier 2 figure is `verified` only when one of these holds:
 Everything else is `unverified`. That includes figures an issuer defines differently from the
 filing, such as net instead of gross fee income.
 
+An unverified quarterly figure from a workbook can carry `release_match`: the line of the issuer's
+own results release for that quarter that prints the same number, to at least three digits, next
+to the same label. It is evidence to read, not a verification, because plain text does not say
+which column, entity or basis a number belongs to. A sheet only gets such lines when several of
+its figures are new in their own quarter while the releases of the quarter and the year before
+are known, which makes a sheet read in the wrong columns unlikely.
+
 ## What is withheld
 
 Figures that cannot be true are left out and listed under `withheld` with a reason: a ratio

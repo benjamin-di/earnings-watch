@@ -15,6 +15,8 @@ def compact_cell(cell: Mapping[str, Any]) -> dict[str, Any]:
         out["basis"] = cell["basis"]
     if cell.get("verification_status") not in (None, "", "verified"):
         out["verification_status"] = cell["verification_status"]
+        if cell.get("release_match"):
+            out["in_release"] = cell["release_match"]["document_id"]
     return out
 
 

@@ -153,6 +153,40 @@ def iso_date_to_fiscal_period(
     return f"{fiscal_year}Q{quarter}"
 
 
+# Bump when a rule changes: stored documents are then labelled again.
+FISCAL_PERIOD_RULES = "2"
+_NOT_A_PERIOD_RESULT_RE = re.compile(
+    r"\bstress\s+test|\bmonthly\b|\btender\b|\bauction\b|\bbuy-?back", re.I
+)
+
+
+_ORDINAL_QUARTER_RE = re.compile(
+    r"\b(?:(first|second|third|fourth)|([1-4])(?:st|nd|rd|th))[\s-]+(?:fiscal[\s-]+)?quarter\b\s*(?:of\s+)?"
+    r"(?:fiscal\s+(?:year\s+)?)?",
+    re.I,
+)
+
+
+def _quarter_number(match: re.Match[str]) -> int:
+    word = (match.group(1) or "").lower()
+    return ("first", "second", "third", "fourth").index(word) + 1 if word else int(match.group(2))
+
+
+def _repeats_filing_date(period_end: str, filing_date: str | None) -> bool:
+    try:
+        gap = date.fromisoformat((filing_date or "")[:10]) - date.fromisoformat(period_end[:10])
+    except ValueError:
+        return False
+    return abs(gap.days) <= 1
+
+
+def _last_closed_quarter(filing_date: str, fy_end_month: int) -> date:
+    """The newest fiscal quarter-end that a release of this day can report on."""
+    latest = date.fromisoformat(filing_date[:10]) - timedelta(days=1)
+    ends = (_add_months_end(latest.year, latest.month, -back) for back in range(4))
+    return next(e for e in ends if e <= latest and (e.month - fy_end_month) % 3 == 0)
+
+
 def normalize_fiscal_period(
     *,
     period_end: str | None = None,
@@ -162,9 +196,32 @@ def normalize_fiscal_period(
     fy_end_month: int = 12,
     period_scheme: str = "calendar-q",
 ) -> str | None:
-    """Deterministically normalize a document's period into `YYYYFY`, `YYYYQ1..4`, or `YYYYH1..2`."""
-    del filing_date
+    """Deterministically normalize a document's period into `YYYYFY`, `YYYYQ1..4`, or `YYYYH1..2`.
+
+    The SEC index repeats the filing date when a filing states no period. A results release of
+    that day reports on the period its title states, or else on the quarter closed before it, not
+    on the running one.
+    """
     raw_pe = (period_end or "").strip()
+    if form_family == "results_release" and _repeats_filing_date(raw_pe, filing_date):
+        if _NOT_A_PERIOD_RESULT_RE.search(title or ""):
+            return None
+        ordinal = _ORDINAL_QUARTER_RE.search(title or "")
+        named = _ORDINAL_QUARTER_RE.sub(lambda m: f"Q{_quarter_number(m)} ", title or "")
+        stated = normalize_fiscal_period(
+            title=named, fy_end_month=fy_end_month, period_scheme=period_scheme
+        )
+        # "Third quarter ... FY2026" names a quarter even where only the year could be read.
+        if stated is not None and not (ordinal and stated.endswith("FY")):
+            quarterly = period_scheme != "half-year"
+            return re.sub(r"H1\Z", "Q2", stated) if quarterly else stated
+        closed = _last_closed_quarter(str(filing_date), fy_end_month)
+        return iso_date_to_fiscal_period(
+            closed.isoformat(),
+            form_family=form_family,
+            fy_end_month=fy_end_month,
+            period_scheme=period_scheme,
+        )
     if is_valid_canonical_period(raw_pe):
         return raw_pe
 

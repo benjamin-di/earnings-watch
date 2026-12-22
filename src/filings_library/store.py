@@ -662,8 +662,20 @@ class FilingsStore:
             }
             if "fiscal_period" not in doc_cols:
                 self._conn.execute("ALTER TABLE documents ADD COLUMN fiscal_period TEXT")
-            from filings_library.periods import normalize_fiscal_period
+            from filings_library.periods import FISCAL_PERIOD_RULES, normalize_fiscal_period
 
+            if self.get_meta("fiscal_period_rules") != FISCAL_PERIOD_RULES:
+                # Releases labelled by their filing date are labelled again below.
+                self._conn.execute(
+                    """
+                    UPDATE documents SET fiscal_period = NULL
+                    WHERE form_family = 'results_release' AND period_end = filing_date
+                    """
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES(?, ?)",
+                    ("fiscal_period_rules", FISCAL_PERIOD_RULES),
+                )
             unfilled = self._conn.execute(
                 """
                 SELECT d.document_id, d.form_family, d.filing_date, d.period_end, d.title,

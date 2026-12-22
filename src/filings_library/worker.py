@@ -1453,6 +1453,14 @@ async def sync_once(
         except Exception as exc:
             result.errors.append(f"{company.source_key}/html_statements: {exc}")
 
+        # Confirm workbook figures with the issuer's own results releases
+        try:
+            from filings_library.release_receipts import sync_release_receipts_for_company
+
+            sync_release_receipts_for_company(company.source_key, store)
+        except Exception as exc:
+            result.errors.append(f"{company.source_key}/release_receipts: {exc}")
+
         # Quarters of foreign issuers, who tag only their annual reports
         try:
             from filings_library.interim_tables import sync_interim_tables_for_company

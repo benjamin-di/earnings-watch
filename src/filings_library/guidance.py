@@ -166,7 +166,14 @@ def _is_own_column(lines: Sequence[str], index: int, start: int, target: int) ->
     return True
 
 
-def _heading_quarter(lines: Sequence[str], index: int) -> int | None:
+_PART_RE = re.compile(
+    r"\b(?:segments?|divisions?|business\s+units?|cloud|services|products?|advertising|"
+    r"data\s+cent(?:er|re))\b",
+    re.I,
+)
+
+
+def _heading_quarter(lines: Sequence[str], index: int, years: Collection[int]) -> int | None:
     """The quarter named by the nearest line above that introduces an outlook.
 
     A heading for another period or for a part of the company ends the search.
@@ -175,11 +182,26 @@ def _heading_quarter(lines: Sequence[str], index: int) -> int | None:
         introduces = bool(_OUTLOOK_RE.search(line))
         quarters = _quarters(line)
         if introduces and quarters:
+            named = {int(y) for y in re.findall(r"\b20\d{2}\b", line)}
+            # A table may offer a GAAP and a non-GAAP column; a heading speaks for all below it.
+            other_basis = "|" not in line and re.search(r"\bnon[\s-]gaap\b", line, re.I)
+            if (
+                other_basis
+                or _PART_RE.search(line.split("$")[0])
+                or (years and not named <= set(years))
+            ):
+                return None
             both = re.search(r"\bfull[\s-]year\b|\band\s+(?:fiscal|annual)\b", line, re.I)
             return None if both or len(set(quarters)) > 1 else quarters[-1]
         if introduces and _WHOLE_YEAR_RE.search(line):
             return None
-        if re.match(r"[A-Z][^|.:;$%]{2,70}\Z", line) and not introduces:
+        whole = re.fullmatch(
+            r"(?:(?:total\s+)?company|consolidated|group|gaap)?\s*(?:financial\s+)?"
+            r"(?:results|highlights|summary|metrics|targets)?\s*:?",
+            line,
+            re.I,
+        )
+        if re.match(r"[A-Z][^|.:;$%]{2,70}:?\Z", line) and not introduces and not whole:
             return None
     return None
 
@@ -223,14 +245,15 @@ def next_quarter_revenue(
                 changes = bool(re.search(r"\b(?:grow|growth|increase)\b", lead, re.I))
                 if basis == "amount" and changes:
                     continue  # "growth of $200 million" is a step, not a level.
-                if basis == "growth" and set(_quarters(tail)) - {target}:
+                clause = re.split(r"[.;|(]|,\s", tail, maxsplit=1)[0] if basis == "amount" else tail
+                if set(_quarters(clause)) - {target}:
                     continue
                 own = _quarters(lead)
                 if own:
                     fits = set(own) == {target} and bool(_OUTLOOK_RE.search(sentence))
                 else:
                     # "2027 revenue" is the year, whatever the heading says.
-                    fits = not named_years and _heading_quarter(lines, index) == target
+                    fits = not named_years and _heading_quarter(lines, index, years) == target
                 if fits:
                     found.append(Guidance(round(low), round(high), sentence[:400], basis))
                     break

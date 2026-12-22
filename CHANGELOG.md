@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.52.0] - 2026-12-22
+
+### Added
+- Unverified quarterly bank figures show the line of the bank's own results release that prints the same number (`release_match`). They stay unverified. See `docs/FINANCIALS.md`.
+
+### Fixed
+- Results releases whose SEC index entry repeats the filing date are labelled with the quarter they report on, not the running one.
+- Guidance under a heading for another year, a segment or a non-GAAP measure is not read as the company's revenue guidance.
+
+### Upgrade
+- Action required: none. Stored releases are labelled again once at start, and workbooks are compared with releases on the first pass.
+- Rollback: compatible with 0.51.0.
+
 ## [0.51.0] - 2026-12-22
 
 ### Added

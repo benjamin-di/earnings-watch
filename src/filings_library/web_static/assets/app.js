@@ -2577,7 +2577,9 @@ export function renderLatestResultsHtml(results) {
       const before = line.prior === undefined ? "" : esc(`${prior}: ${formatResultValue(line.prior, line.unit)}`);
       const open =
         line.verification_status === "unverified"
-          ? `<span class="result-open" title="Read from the issuer's own document; no second source confirms it yet">unconfirmed</span>`
+          ? line.release_match
+            ? `<button type="button" class="result-release" data-jump-doc="${esc(line.release_match.document_id)}" title="The company's release prints the same number: ${esc(line.release_match.quote)}">also in release</button>`
+            : `<span class="result-open" title="Read from the issuer's own document; no second source confirms it yet">unconfirmed</span>`
           : "";
       const foot = [before, open].filter(Boolean).join(" · ");
       return `<div class="result-tile"><dt>${esc(line.label)}</dt><dd><span class="result-value">${esc(formatResultValue(line.value, line.unit))}</span>${change ? ` <span class="result-change ${resultChangeShade(line)}">${esc(change)}</span>` : ""}${foot ? `<span class="result-prior">${foot}</span>` : ""}</dd></div>`;
