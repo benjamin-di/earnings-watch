@@ -118,6 +118,7 @@ BANK_METRICS: tuple[MetricSpec, ...] = (
     MetricSpec("debt_securities_issued", "Debt Securities Issued", "bs", is_flow=False),
     MetricSpec("total_liabilities", "Total Liabilities", "bs", is_flow=False),
     MetricSpec("stockholders_equity", "Total Equity", "bs", is_flow=False),
+    MetricSpec("perpetual_capital", "Perpetual Capital (AT1) in Equity", "bs", is_flow=False),
     MetricSpec("tangible_equity", "Tangible Equity", "bs", is_flow=False),
     # Capital & Asset Quality
     MetricSpec("rwa", "Risk-Weighted Assets (RWA)", "capital", is_flow=False),
@@ -3591,6 +3592,7 @@ def extract_bank_equity_bridge_from_bs_tree(
         nci: float | None = None
         nci_signed = 0.0
         at1: float | None = None
+        spanish_at1: float | None = None
         intang_combined: float | None = None
         goodwill_only: float | None = None
         other_intang: float | None = None
@@ -3700,6 +3702,11 @@ def extract_bank_equity_bridge_from_bs_tree(
                 continue
 
             # 5. AT1 / Other equity instruments in equity
+            if "instrumentosdepatrimonioemitidosdistintosdelcapital" in local:
+                # Spanish banks have a line for exactly that. What they tag as other equity
+                # interest is share-based pay, and stays.
+                spanish_at1 = abs(val) if spanish_at1 is None else spanish_at1
+                continue
             if (
                 local
                 in (
@@ -3707,6 +3714,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                     "otherequityowners",
                     "additionalequitycomponent",
                     "additionalequityinstruments",
+                    "otherequityinstruments",
                     "otherequityinstrumentsissued",
                     "strumentidicapitale",
                 )
@@ -3800,6 +3808,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                     has_result = has_result or kind == "result"
 
         nci_val = nci if nci is not None else 0.0
+        at1 = at1 if spanish_at1 is None else spanish_at1
         at1_val = at1 if at1 is not None else 0.0
         at1_in_parent: bool | None = None
         book_val: float | None = None
@@ -3885,6 +3894,36 @@ def extract_bank_equity_bridge_from_bs_tree(
             ),
         }
     return out
+
+
+def take_out_perpetual_capital(
+    bridge: dict[str, dict[str, Any]], perpetual: Mapping[str, float]
+) -> None:
+    """Take AT1 out of book values whose balance sheet has no line for it.
+
+    `perpetual` holds the amounts by period end from the statement of changes in equity; zero
+    says that nothing is outstanding. They count only where nothing but minority interests was
+    taken out of total equity before, and never on a line for ordinary shareholders alone.
+    """
+    for period, row in bridge.items():
+        amount = perpetual.get(str(row.get("period_end") or ""))
+        total, book = row.get("total_equity"), float(row["book_value"])
+        if amount is None or row.get("at1_equity") or total is None or not 0 <= amount < book:
+            continue
+        if row.get("ordinary_equity_independent"):
+            continue
+        if abs(float(total) - float(row.get("nci") or 0.0) - book) > 0.005 * float(total):
+            continue
+        tangible = row.get("tangible_book_value")
+        bridge[period] = {
+            **row,
+            "at1_equity": round(amount, 2),
+            "at1_in_parent_equity": True,
+            "book_value": round(book - amount, 2),
+            "tangible_book_value": round(float(tangible) - amount, 2)
+            if tangible is not None
+            else None,
+        }
 
 
 def extract_bank_pnl_from_tree(
@@ -4559,4 +4598,5 @@ __all__ = [
     "number_occurs_in_text",
     "sanitize_filed_date",
     "select_winning_observations",
+    "take_out_perpetual_capital",
 ]

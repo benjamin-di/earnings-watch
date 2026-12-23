@@ -105,6 +105,7 @@ a:hover { color: var(--accent-hover); text-decoration: underline; }
 
 .app-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   height: 100vh;
   overflow: hidden;
@@ -2053,7 +2054,7 @@ mark.proof-hit {
 
 /* ==================== BANK PEER COMPS ==================== */
 .bank-comps-card { margin-bottom: 14px; }
-.bank-comps-scatter-svg { width: 100%; height: auto; max-height: 280px; display: block; }
+.bank-comps-scatter-svg { width: 100%; height: auto; display: block; }
 .bank-scatter-pt { cursor: pointer; }
 .bank-scatter-pt:hover circle { r: 6.5; }
 .bank-comps-table th { white-space: nowrap; }

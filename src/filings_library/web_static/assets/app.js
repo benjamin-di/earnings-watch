@@ -1361,7 +1361,48 @@ async function loadBankComps({ replaceUrl = false, bypassCache = false } = {}) {
   }
 }
 
-export function renderBankCompsScatterSvg(banks) {
+/**
+ * Where the names of chart points go: beside the point where there is room, so that no name covers
+ * another name or point. Points marked `first` choose before the others. Points without room stay
+ * unnamed; their tooltip and the table have the name.
+ */
+export function placeScatterLabels(points, { left, right, top, bottom, radius = 5, charW = 7, lineH = 11 }) {
+  const boxes = points.map((p) => ({ x1: p.cx - radius, x2: p.cx + radius, y1: p.cy - radius, y2: p.cy + radius }));
+  const near = radius + 3;
+  const far = near + lineH;
+  const crowding = (p) => points.filter((o) => Math.hypot(o.cx - p.cx, o.cy - p.cy) < 60).length;
+  const order = points.map((p, i) => ({ p, i, c: crowding(p) }))
+    .sort((a, b) => Number(Boolean(b.p.first)) - Number(Boolean(a.p.first)) || a.c - b.c || a.i - b.i);
+  const placed = new Array(points.length).fill(null);
+  for (const { p, i } of order) {
+    const w = String(p.label).length * charW;
+    // [x, baseline y, anchor]
+    const spots = [
+      [p.cx + near, p.cy + 4, "start"],
+      [p.cx - near, p.cy + 4, "end"],
+      [p.cx, p.cy - near, "middle"],
+      [p.cx, p.cy + near + lineH - 3, "middle"],
+      [p.cx + 4, p.cy - near, "start"],
+      [p.cx + 4, p.cy + near + lineH - 3, "start"],
+      [p.cx - 4, p.cy - near, "end"],
+      [p.cx - 4, p.cy + near + lineH - 3, "end"],
+      [p.cx, p.cy - far, "middle"],
+      [p.cx, p.cy + far + lineH - 3, "middle"],
+    ];
+    for (const [x, y, anchor] of spots) {
+      const x1 = anchor === "start" ? x : anchor === "end" ? x - w : x - w / 2;
+      const box = { x1, x2: x1 + w, y1: y - lineH + 2, y2: y + 2 };
+      if (box.x1 < left || box.x2 > right || box.y1 < top || box.y2 > bottom) continue;
+      if (boxes.some((b, k) => k !== i && b.x1 < box.x2 && b.x2 > box.x1 && b.y1 < box.y2 && b.y2 > box.y1)) continue;
+      boxes.push(box);
+      placed[i] = { x, y, anchor };
+      break;
+    }
+  }
+  return placed;
+}
+
+export function renderBankCompsScatterSvg(banks, width = 680) {
   const pts = (Array.isArray(banks) ? banks : []).filter(
     (b) =>
       b &&
@@ -1372,8 +1413,8 @@ export function renderBankCompsScatterSvg(banks) {
       b.p_to_tbv > 0
   );
   if (pts.length < 2) return "";
-  const W = 680;
-  const H = 260;
+  const W = Math.round(Math.max(300, Math.min(1400, Number(width) || 680)));
+  const H = 320;
   const padL = 52;
   const padR = 26;
   const padT = 18;
@@ -1421,18 +1462,26 @@ export function renderBankCompsScatterSvg(banks) {
     ),
     ...xTicks.map(
       (xv) =>
-        `<text x="${xFor(xv).toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="var(--ink-3)" font-size="10">${xv.toFixed(0)}%</text>`
+        `<text x="${xFor(xv).toFixed(1)}" y="${H - 16}" text-anchor="middle" fill="var(--ink-3)" font-size="10">${xv.toFixed(0)}%</text>`
     ),
   ].join("");
 
+  const spots = placeScatterLabels(
+    pts.map((p) => ({ cx: xFor(p.rotbv_pct), cy: yFor(p.p_to_tbv), label: p.ticker || p.source_key, first: p.followed === true })),
+    { left: padL, right: W - 2, top: 2, bottom: H - padB + 6 }
+  );
   const dotsHtml = pts
-    .map((p) => {
+    .map((p, i) => {
       const cx = xFor(p.rotbv_pct);
       const cy = yFor(p.p_to_tbv);
+      const spot = spots[i];
+      const name = spot
+        ? `<text x="${spot.x.toFixed(1)}" y="${spot.y.toFixed(1)}" text-anchor="${spot.anchor}" fill="var(--ink)" font-size="10.5" font-weight="600">${esc(p.ticker || p.source_key)}</text>`
+        : "";
       const tip = `${p.name} (${p.ticker}): P/TBV ${p.p_to_tbv.toFixed(2)}x · RoTBV ${p.rotbv_pct.toFixed(1)}%${p.implied_coe_pct != null ? ` · Implied CoE ${p.implied_coe_pct.toFixed(1)}%` : ""}`;
       return `<g class="bank-scatter-pt" data-comps-open="${esc(p.source_key)}">
         <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="var(--accent)"><title>${esc(tip)}</title></circle>
-        <text x="${(cx + 8).toFixed(1)}" y="${(cy + 3).toFixed(1)}" fill="var(--ink)" font-size="10.5" font-weight="600">${esc(p.ticker || p.source_key)}</text>
+        ${name}
       </g>`;
     })
     .join("");
@@ -1447,7 +1496,7 @@ export function renderBankCompsScatterSvg(banks) {
         ${gridHtml}
         ${trendHtml}
         ${dotsHtml}
-        <text x="${(padL + W - padR) / 2}" y="${H - 1}" text-anchor="middle" fill="var(--ink-3)" font-size="10">Return on Tangible Book Value (RoTBV %)</text>
+        <text x="${(padL + W - padR) / 2}" y="${H - 3}" text-anchor="middle" fill="var(--ink-3)" font-size="10">Return on Tangible Book Value (RoTBV %)</text>
       </svg>
     </div>
   `;
@@ -1468,6 +1517,7 @@ export function renderBankCompsPaneHtml({
   error = null,
   sort = { key: "p_to_tbv", dir: "asc" },
   scope = "all",
+  chartWidth = 680,
 } = {}) {
   if (loading) {
     return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">Loading bank valuation &amp; KPI peer table…</div>`;
@@ -1598,7 +1648,7 @@ export function renderBankCompsPaneHtml({
         <a class="btn btn-sm" href="/api/banks/comps/export/xlsx" download="bank-peer-comps.xlsx">Export .xlsx</a>
       </div>
     </div>
-    ${renderBankCompsScatterSvg(banks)}
+    ${renderBankCompsScatterSvg(banks, chartWidth)}
     <div class="table-card">
       <div class="table-scroll">
         <table class="fin-table bank-comps-table">
@@ -3841,7 +3891,11 @@ function renderCompaniesView({ resetMatrixScroll = false } = {}) {
 
   let rightPaneHtml = "";
   if (state.bankCompsActive) {
+    const paneWidth =
+      main.querySelector(".matrix-pane")?.clientWidth ||
+      (main.clientWidth > 860 ? main.clientWidth - 310 : main.clientWidth);
     rightPaneHtml = renderBankCompsPaneHtml({
+      chartWidth: paneWidth - (paneWidth > 600 ? 82 : 58),
       data: state.bankComps,
       loading: state.bankCompsLoading,
       error: state.bankCompsError,

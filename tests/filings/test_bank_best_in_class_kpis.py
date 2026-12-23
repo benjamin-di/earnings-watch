@@ -353,6 +353,29 @@ const compsHtml = app.renderBankCompsPaneHtml({{
 assert.ok(compsHtml.includes("P / TBV vs. RoTBV Regression (2 Banks)"), "Scatter plot should render for >=2 banks");
 assert.ok(compsHtml.includes("bank-comps-scatter-svg"), "Scatter SVG should be present");
 assert.ok(compsHtml.includes("Median (2)"), "Median footer row should render");
+
+// 4. Names in a crowded chart cover neither each other nor a point; followed banks come first
+const crowd = Array.from({{ length: 40 }}, (_, i) => ({{
+  cx: 200 + ((i * 37) % 160), cy: 100 + ((i * 53) % 90), label: `BANK${{i}}`, first: i >= 34,
+}}));
+const area = {{ left: 40, right: 600, top: 0, bottom: 300 }};
+const spots = app.placeScatterLabels(crowd, area);
+const boxes = spots.map((s, i) => {{
+  if (!s) return null;
+  const w = crowd[i].label.length * 7;
+  const x1 = s.anchor === "start" ? s.x : s.anchor === "end" ? s.x - w : s.x - w / 2;
+  return {{ i, x1, x2: x1 + w, y1: s.y - 9, y2: s.y + 2 }};
+}}).filter(Boolean);
+const meet = (a, b) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+for (const a of boxes) {{
+  assert.ok(a.x1 >= area.left && a.x2 <= area.right && a.y1 >= area.top && a.y2 <= area.bottom);
+  for (const b of boxes) assert.ok(a === b || !meet(a, b), `names ${{a.i}} and ${{b.i}} overlap`);
+  crowd.forEach((p, i) => assert.ok(i === a.i || !meet(a, {{ x1: p.cx - 5, x2: p.cx + 5, y1: p.cy - 5, y2: p.cy + 5 }})));
+}}
+assert.ok(boxes.length > 12 && boxes.length < 40, `${{boxes.length}} names`);
+assert.ok([34, 35, 36, 37].every((i) => spots[i]), "followed banks keep their names");
+assert.deepEqual(app.placeScatterLabels([{{ cx: 100, cy: 100, label: "A" }}], area), [{{ x: 108, y: 104, anchor: "start" }}]);
+assert.ok(app.renderBankCompsScatterSvg([{{ source_key: "a", p_to_tbv: 1, rotbv_pct: 9 }}, {{ source_key: "b", p_to_tbv: 2, rotbv_pct: 15 }}], 1208).includes('viewBox="0 0 1208 '));
 assert.ok(compsHtml.includes("+3.1 pp"), "Jaws column should render in pp");
 """
     _run_node(script)

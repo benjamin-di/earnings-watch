@@ -481,6 +481,32 @@ def test_other_comprehensive_income_counts_when_it_is_twice_the_minorities() -> 
     assert bridge["book_value"] == 1000.0
 
 
+def test_other_equity_instruments_inside_the_owners_equity_are_taken_out() -> None:
+    bridge = _by_parts(
+        ("ext:OtherEquityInstruments", "Other equity instruments", 70.0),
+        ("ifrs-full:RetainedEarnings", "Retained earnings", 300.0),
+        ("ifrs-full:EquityAttributableToOwnersOfParent", "Equity of owners", 880.0),
+        ("ifrs-full:NoncontrollingInterests", "Non-controlling interests", 2.0),
+        ("ifrs-full:Equity", "Total equity", 882.0),
+    )
+    assert (bridge["book_value"], bridge["at1_equity"]) == (810.0, 70.0)
+
+
+@pytest.mark.parametrize("issued", [0.0, 55.0])
+def test_spanish_banks_name_their_perpetual_bonds_on_a_line_of_their_own(issued) -> None:
+    bridge = _by_parts(
+        (
+            "ext:InstrumentosDePatrimonioEmitidosDistintosDelCapital",
+            "Instrumentos emitidos",
+            issued,
+        ),
+        ("ifrs-full:OtherEquityInterest", "Other equity interest", 3.0),
+        ("ifrs-full:NoncontrollingInterests", "Non-controlling interests", 2.0),
+        ("ifrs-full:Equity", "Total equity", 700.0),
+    )
+    assert (bridge["book_value"], bridge["at1_equity"]) == (698.0 - issued, issued)
+
+
 def test_minority_interests_in_deficit_leave_the_parent_line_alone() -> None:
     bridge = _by_parts(
         ("ifrs-full:EquityAttributableToOwnersOfParent", "Equity of owners", 1000.0),

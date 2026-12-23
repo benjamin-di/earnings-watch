@@ -94,7 +94,8 @@ def test_esef_oim_exclusive_end_date_unit_stripping_and_bank_nii() -> None:
     }
 
     compact = extract_compact_esef_numeric_facts(oim_payload)
-    assert len(compact) == 4  # f_text and f_seg dropped
+    kept = [f for f in compact if f["concept"] != "kept-facts:rules"]
+    assert len(kept) == 4  # f_text and f_seg dropped
 
     obs = parse_esef_xbrl_json(
         compact, source_key="synth-eu-bank", fxo_id="fxo-999", filed_date="2026-03-20"

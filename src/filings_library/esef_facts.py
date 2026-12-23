@@ -16,7 +16,7 @@ from filings_library.esef_http import ask_index
 from filings_library.esef_listing import EsefIndexUnavailableError, fetch_esef_listing
 from filings_library.adapters.esef_xbrl import _detect_esef_language, _parse_esef_revision
 from filings_library.cas import ContentAddressedStore
-from filings_library.financials import sanitize_filed_date
+from filings_library.financials import BANK_SIGNAL_METRICS, sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
 from filings_library.periods import iso_date_to_fiscal_period
 from filings_library.store import FilingsStore
@@ -83,6 +83,7 @@ ESEF_IFRS_CONCEPT_MAP: dict[str, tuple[str, str, str]] = {
     "CurrentLiabilities": ("current_liabilities", "Current Liabilities", "bs"),
     "Equity": ("stockholders_equity", "Stockholders' Equity", "bs"),
     "EquityAttributableToOwnersOfParent": ("stockholders_equity", "Stockholders' Equity", "bs"),
+    "perpetual_capital": ("perpetual_capital", "Perpetual Capital (AT1) in Equity", "bs"),
     # Cash Flow
     "CashFlowsFromUsedInOperatingActivities": (
         "operating_cash_flow",
@@ -156,20 +157,69 @@ def parse_oim_period(raw_period: str) -> tuple[str | None, str | None, str | Non
     return None, end_iso, "instant"
 
 
+_EQUITY_AXIS = "ifrs-full:ComponentsOfEquityAxis"
+# "Other equity interest" is missing on purpose: Spanish banks tag share-based pay with it.
+# From the start of the name on: a total "before other equity instruments" is the opposite.
+_PERPETUAL_MEMBER = re.compile(
+    r"[^:]+:(?:undated|perpetual|deeplysubordinated|supersubordinated|additionaltier1"
+    r"|otherequitysecurities|otherequityinstruments)",
+    re.IGNORECASE,
+)
+_PERPETUAL_CONCEPT = "equity-part:perpetual_capital"
+# Among the kept facts, one that names the rules they were chosen by. Reports kept before have none.
+_RULES_CONCEPT = "kept-facts:rules"
+_RULES = 2
+
+
+def _keeps_equity_parts(compact_facts: list[dict[str, Any]]) -> bool:
+    return any(
+        f.get("concept") == _RULES_CONCEPT and float(f.get("value") or 0) >= _RULES
+        for f in compact_facts
+    )
+
+
+def _one_per_date(parts: dict[tuple[str, str], dict[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The perpetual capital of each date, from the columns that hold it.
+
+    A bank can show each series in a column of its own, with or without their total beside them.
+    A column that equals all others together is that total, give or take rounding when it has
+    several parts; so is one of two equal columns.
+    """
+    facts = []
+    for columns in parts.values():
+        values = [float(fact["value"]) for fact in columns.values()]
+        everything = sum(values)
+        slack = 0.001 if len(values) > 2 else 0.0
+        total = next((v for v in values if v and abs(2 * v - everything) <= slack * abs(v)), None)
+        value = everything if total is None else total
+        facts.append({**next(iter(columns.values())), "value": value})
+    return facts
+
+
 def extract_compact_esef_numeric_facts(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Filter a raw 26-62MB OIM xBRL-JSON down to compact undimensioned numeric facts only."""
+    """Filter a raw 26-62MB OIM xBRL-JSON down to compact numeric facts.
+
+    Kept are the facts without a breakdown, and one part of equity: the perpetual capital that
+    French banks print inside shareholders' equity and show only in the statement of its changes.
+    """
     facts = payload.get("facts")
     if not isinstance(facts, dict):
         return []
     compact: list[dict[str, Any]] = []
+    parts: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     for fact in facts.values():
         if not isinstance(fact, dict):
             continue
         dims = fact.get("dimensions")
         if not isinstance(dims, dict):
             continue
-        # Only undimensioned facts (ignore segment/axis/member breakdowns)
-        if not set(dims.keys()).issubset(_CORE_OIM_DIMENSIONS):
+        breakdown = set(dims) - _CORE_OIM_DIMENSIONS
+        perpetual = (
+            breakdown == {_EQUITY_AXIS}
+            and dims.get("concept") == "ifrs-full:Equity"
+            and _PERPETUAL_MEMBER.match(str(dims[_EQUITY_AXIS])) is not None
+        )
+        if breakdown and not perpetual:
             continue
         raw_val = fact.get("value")
         if raw_val is None or isinstance(raw_val, bool):
@@ -188,7 +238,7 @@ def extract_compact_esef_numeric_facts(payload: dict[str, Any]) -> list[dict[str
             continue
         if not math.isfinite(num_val):
             continue
-        concept = str(dims.get("concept") or "").strip()
+        concept = _PERPETUAL_CONCEPT if perpetual else str(dims.get("concept") or "").strip()
         period = str(dims.get("period") or "").strip()
         if not concept or not period:
             continue
@@ -198,15 +248,22 @@ def extract_compact_esef_numeric_facts(payload: dict[str, Any]) -> list[dict[str
             decimals = raw_dec
         elif isinstance(raw_dec, str) and raw_dec.lstrip("-").isdigit():
             decimals = int(raw_dec)
-        compact.append(
-            {
-                "concept": concept,
-                "period": period,
-                "unit": strip_oim_unit(str(dims.get("unit") or "")),
-                "value": num_val,
-                "decimals": decimals,
-            }
-        )
+        unit = strip_oim_unit(str(dims.get("unit") or ""))
+        kept = {
+            "concept": concept,
+            "period": period,
+            "unit": unit,
+            "value": num_val,
+            "decimals": decimals,
+        }
+        if perpetual:
+            parts.setdefault((period, unit), {})[str(dims[_EQUITY_AXIS])] = kept
+        else:
+            compact.append(kept)
+    compact.extend(_one_per_date(parts))
+    compact.append(
+        {"concept": _RULES_CONCEPT, "period": "", "unit": "", "value": _RULES, "decimals": None}
+    )
     return compact
 
 
@@ -411,43 +468,61 @@ async def sync_esef_json_for_company(
             # The reports read before are at hand; today's rules apply to them all the same.
             candidates = store.list_esef_json_cache(company.source_key)
         candidates.sort(key=lambda c: c[0], reverse=True)
-        for period_end, fxo_id, full_url, filed in candidates[:max_filings]:
+        for number, (period_end, fxo_id, full_url, filed) in enumerate(candidates[:max_filings]):
             cached = store.get_esef_json_cache(fxo_id)
-            compact_facts: list[dict[str, Any]]
+            compact_facts: list[dict[str, Any]] | None = None
             if cached is not None and cas.has(str(cached["facts_sha256"])):
                 compact_facts = json.loads(
                     cas.get_bytes(str(cached["facts_sha256"])).decode("utf-8")
                 )
-            elif not full_url:
-                continue
-            else:
+            # A bank's newest report, kept before the parts of equity were, is read once more.
+            outdated = (
+                compact_facts is not None
+                and number == 0
+                and not _keeps_equity_parts(compact_facts)
+                and store.has_any_metric(company.source_key, BANK_SIGNAL_METRICS)
+            )
+            if full_url and (compact_facts is None or outdated):
                 safe_url = validate_public_https_url(
                     full_url, allowed_hosts=ESEF_ALLOWED_HOSTS, resolver=resolver
                 )
                 await _throttle()
-                jresp = await ask_index(client, safe_url, headers={"Accept": "application/json"})
-                if jresp.status_code == 429:
-                    break
-                jresp.raise_for_status()
-                raw_json = jresp.json()
-                compact_facts = extract_compact_esef_numeric_facts(raw_json)
-                compact_bytes = json.dumps(compact_facts, separators=(",", ":")).encode("utf-8")
-                sha = cas.put_bytes(compact_bytes)
-                store.put_artifact(
-                    source_sha256=sha,
-                    kind=ArtifactKind.FACTS_JSON,
-                    converter_id="esef-xbrl-json",
-                    converter_version="1.0.0",
-                    artifact_sha256=sha,
-                    byte_size=len(compact_bytes),
-                )
-                store.upsert_esef_json_cache(
-                    fxo_id,
-                    company.source_key,
-                    period_end=period_end,
-                    facts_sha256=sha,
-                    fact_count=len(compact_facts),
-                )
+                fresh: list[dict[str, Any]] | None = None
+                try:
+                    jresp = await ask_index(
+                        client, safe_url, headers={"Accept": "application/json"}
+                    )
+                    if jresp.status_code == 429 and not outdated:
+                        break
+                    jresp.raise_for_status()
+                    answer = jresp.json()
+                    # An answer without the report is neither kept nor in the way of older ones.
+                    if isinstance(answer, dict) and answer.get("facts"):
+                        fresh = extract_compact_esef_numeric_facts(answer)
+                except (httpx.HTTPError, ValueError):
+                    if not outdated:
+                        raise
+                if fresh is not None:
+                    compact_facts = fresh
+                    compact_bytes = json.dumps(fresh, separators=(",", ":")).encode("utf-8")
+                    sha = cas.put_bytes(compact_bytes)
+                    store.put_artifact(
+                        source_sha256=sha,
+                        kind=ArtifactKind.FACTS_JSON,
+                        converter_id="esef-xbrl-json",
+                        converter_version="1.0.0",
+                        artifact_sha256=sha,
+                        byte_size=len(compact_bytes),
+                    )
+                    store.upsert_esef_json_cache(
+                        fxo_id,
+                        company.source_key,
+                        period_end=period_end,
+                        facts_sha256=sha,
+                        fact_count=len(fresh),
+                    )
+            if compact_facts is None:
+                continue
 
             doc_row = store.conn.execute(
                 """

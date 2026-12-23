@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.54.3] - 2026-12-23
+
+### Added
+- A bank's balance sheet shows perpetual capital (AT1) that the bank tags inside its equity.
+
+### Fixed
+- Perpetual capital that a bank prints inside shareholders' equity, as French banks do, is taken out of its book value. It comes from the statement of changes in equity of the annual report. A bank's newest report is read once more for it.
+- Names in the bank chart no longer cover each other, and the chart uses the full width. Where there is no room, followed banks keep their names and the others show theirs on hover.
+- The bank comparison no longer widens the whole page on a phone; only its table scrolls.
+- Perpetual capital is also recognised under the name "Other equity instruments", as Greek banks use it, and on the Spanish line for equity instruments other than capital.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.54.2.
+
 ## [0.54.2] - 2026-12-23
 
 ### Changed

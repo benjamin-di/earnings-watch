@@ -2400,6 +2400,34 @@ class FilingsStore:
         ).fetchall()
         return {str(r["period_end"]): float(r["value"]) for r in rows}
 
+    def tagged_perpetual_capital(self, source_key: str) -> dict[str, float]:
+        """AT1 inside equity by period end, as tagged in the statement of changes in equity.
+
+        Zero is an answer too: the bank has a column for it and nothing outstanding.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT period_end, value FROM financial_observations
+            WHERE source_key = ? AND metric_key = 'perpetual_capital' AND value >= 0
+              AND source_method = 'esef_json'
+            ORDER BY filed_date, id
+            """,
+            (source_key,),
+        ).fetchall()
+        return {str(r["period_end"]): float(r["value"]) for r in rows}
+
+    def has_any_metric(self, source_key: str, metric_keys: Collection[str]) -> bool:
+        keys = sorted(metric_keys)
+        row = self._conn.execute(
+            f"""
+            SELECT 1 FROM financial_observations
+            WHERE source_key = ? AND metric_key IN ({", ".join("?" for _ in keys)})
+            LIMIT 1
+            """,
+            (source_key, *keys),
+        ).fetchone()
+        return row is not None
+
     def files_us_reports(self, source_key: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM documents WHERE source_key = ? AND form_type IN ('10-K', '10-Q') LIMIT 1",

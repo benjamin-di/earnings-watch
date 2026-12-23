@@ -652,6 +652,7 @@ class FilingsService:
         from filings_library.financials import (
             detect_template_kind,
             extract_bank_equity_bridge_from_bs_tree,
+            take_out_perpetual_capital,
             extract_bank_pnl_from_tree,
             restore_annual_equity_breakdown,
         )
@@ -729,6 +730,9 @@ class FilingsService:
                         if (total := assets.get(str(bval.get("period_end") or ""), largest)) is None
                         or 0.001 * total < float(bval["book_value"]) < total
                     }
+                    take_out_perpetual_capital(
+                        bank_bs_bridge, self._store.tagged_perpetual_capital(resolved)
+                    )
                     # Filter out mislabelled bank EBIT rows (e.g. ProfitLossFromOperatingActivities
                     # or databook 'operating result') from operating_income so true Revenue / NBI wins.
                     _bogus_bank_opinc_tokens = (
