@@ -347,6 +347,8 @@ def test_verified_is_earned_from_filings_or_arithmetic() -> None:
     instant = {**q3, "statement": "bs", "duration": "instant"}
     rows = [
         _filed("net_interest_income", 15.7e9),
+        # Independent currency-compatible filed size anchor establishing monetary scale.
+        _filed("total_assets", 1440e9, statement="bs", duration="instant"),
         _parsed("net_interest_income", 15.69e9),
         _parsed("net_interest_income", 4.27e9, **{**q3, "duration": "3M"}),
         _parsed("net_fee_income", 2.6e9, **{**q3, "duration": "3M"}),
@@ -695,3 +697,192 @@ def test_every_header_style_follows_the_fiscal_year(header: list[list[object]]) 
     raw = _book({"Group": [*header, ["Total assets", 100, 110]]})
     got = _extract(raw, fy_end_month=6, filed_date="2026-01-28", document_period="2026Q2")
     assert {k[1:3]: v for k, v in got.items()} == {(2026, "Q1"): 100e6, (2026, "Q2"): 110e6}
+
+
+# Release C qualification hardening: persisted flags, unknown methods, currency/date/basis, 1000x.
+
+
+@pytest.mark.parametrize(
+    "method", ["pdf_tree", "html_tree", "pdf_layout", "pnl_tree", "llm_pdf", "unknown_parser"]
+)
+def test_ungrounded_persisted_verified_flag_is_requalified_on_read(method: str) -> None:
+    row = _parsed(
+        "revenue",
+        420e6,
+        source_method=method,
+        tier=3 if method == "llm_pdf" else 2,
+        verification_status="verified",
+        verified_by="stale",
+    )
+    usable, withheld = _statement([row])
+    assert withheld == []
+    assert len(usable) == 1
+    assert usable[0]["verification_status"] == "unverified"
+    assert "verified_by" not in usable[0]
+
+
+def test_unknown_parser_method_cannot_bypass_qualification_or_withholding() -> None:
+    impossible_ratio = _parsed(
+        "cet1_ratio",
+        14.0,
+        statement="capital",
+        duration="instant",
+        currency="ratio",
+        source_method="unknown_pdf_parser",
+        tier=2,
+        verification_status="verified",
+    )
+    valid_tier3 = _parsed(
+        "cet1_ratio",
+        0.14,
+        statement="capital",
+        duration="instant",
+        currency="ratio",
+        source_method="unknown_llm_v9",
+        tier=3,
+        verification_status="verified",
+    )
+    usable, withheld = _statement([impossible_ratio, valid_tier3])
+    assert [(w["source_method"], w["withheld_reason"]) for w in withheld] == [
+        ("unknown_pdf_parser", "ratio outside possible range")
+    ]
+    assert len(usable) == 1
+    assert usable[0]["source_method"] == "unknown_llm_v9"
+    assert usable[0]["verification_status"] == "unverified"
+
+
+def test_filed_xbrl_and_html_interim_proof_paths_are_preserved() -> None:
+    filed_sec = _filed("revenue", 100e9, source_method="sec_xbrl")
+    filed_esef = _filed("net_income", 12e9, source_method="esef_json")
+    interim = _parsed(
+        "revenue",
+        25e9,
+        fiscal_year=2026,
+        fiscal_period="Q1",
+        period_end="2026-03-31",
+        duration="3M",
+        source_method="html_interim",
+        verification_status="verified",
+    )
+    usable, withheld = _statement([filed_sec, filed_esef, interim])
+    assert withheld == []
+    assert [u["verification_status"] for u in usable] == ["verified", "verified", "verified"]
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"period_end": "2025-09-30"},
+        {"currency": "USD"},
+        {"basis": "adjusted"},
+    ],
+)
+def test_filed_match_requires_same_date_currency_and_basis(mismatch: dict[str, Any]) -> None:
+    filed = _filed("revenue", 100e9, period_end="2025-12-31", currency="EUR", basis="reported")
+    parsed_kwargs: dict[str, Any] = {
+        "source_method": "pdf_tree",
+        "period_end": "2025-12-31",
+        "currency": "EUR",
+        "basis": "reported",
+        **mismatch,
+    }
+    parsed = _parsed("revenue", 100e9, **parsed_kwargs)
+    usable, withheld = _statement([filed, parsed])
+    assert withheld == []
+    tier2 = next(r for r in usable if r["tier"] == 2)
+    assert tier2["verification_status"] == "unverified"
+    assert "verified_by" not in tier2
+
+
+def test_1000x_scaled_arithmetic_is_never_certified_without_independent_scale_anchor() -> None:
+    q3 = {"fiscal_year": 2026, "fiscal_period": "Q3", "period_end": "2026-09-30"}
+    instant = {**q3, "statement": "bs", "duration": "instant"}
+    cap = {**q3, "statement": "capital", "duration": "instant"}
+
+    # 1. No balance-sheet/capital anchor at all: 1000x-too-small BS and capital pass arithmetic
+    #    identities, so they must stay visible as unverified rather than verified.
+    unanchored_1000x = [
+        _parsed("total_assets", 1.58e9, **instant),
+        _parsed("total_liabilities", 1.50e9, **instant),
+        _parsed("stockholders_equity", 0.08e9, **instant),
+        _parsed("rwa", 350e6, **cap),
+        _parsed("cet1_capital", 49e6, **cap),
+        _parsed("cet1_ratio", 0.14, **{**cap, "currency": "ratio"}),
+    ]
+    usable, withheld = _statement(unanchored_1000x)
+    assert withheld == []
+    assert len(usable) == len(unanchored_1000x)
+    assert all(r["verification_status"] == "unverified" for r in usable)
+    assert all("verified_by" not in r for r in usable)
+
+    # 2. With a currency-compatible filed total_assets anchor (1440e9 EUR), 1000x-off capital/RWA
+    #    passes capital/rwa == cet1_ratio, yet fails scale anchoring and must stay unverified.
+    filed_assets = _filed("total_assets", 1440e9, statement="bs", duration="instant")
+    anchored_bad_cap = [
+        filed_assets,
+        _parsed("rwa", 350e6, **cap),
+        _parsed("cet1_capital", 49e6, **cap),
+        _parsed("cet1_ratio", 0.14, **{**cap, "currency": "ratio"}),
+    ]
+    usable_cap, withheld_cap = _statement(anchored_bad_cap)
+    assert withheld_cap == []
+    tier2_cap = [r for r in usable_cap if r["tier"] == 2]
+    assert len(tier2_cap) == 3
+    assert all(r["verification_status"] == "unverified" for r in tier2_cap)
+
+    # 3. A filed anchor in a DIFFERENT currency (USD vs EUR) must not certify EUR arithmetic.
+    filed_usd = _filed("total_assets", 1440e9, statement="bs", duration="instant", currency="USD")
+    wrong_ccy = [
+        filed_usd,
+        _parsed("total_assets", 1580e9, **instant),
+        _parsed("total_liabilities", 1500e9, **instant),
+        _parsed("stockholders_equity", 80e9, **instant),
+    ]
+    usable_ccy, withheld_ccy = _statement(wrong_ccy)
+    assert withheld_ccy == []
+    assert all(r["verification_status"] == "unverified" for r in usable_ccy if r["tier"] == 2)
+
+
+def test_arithmetic_with_currency_compatible_scale_anchor_certifies_positive_controls() -> None:
+    q3 = {"fiscal_year": 2026, "fiscal_period": "Q3", "period_end": "2026-09-30"}
+    instant = {**q3, "statement": "bs", "duration": "instant"}
+    cap = {**q3, "statement": "capital", "duration": "instant"}
+    rows = [
+        _filed("total_assets", 1440e9, statement="bs", duration="instant"),
+        _parsed("total_assets", 1580e9, **instant),
+        _parsed("total_liabilities", 1500e9, **instant),
+        _parsed("stockholders_equity", 80e9, **instant),
+        _parsed("rwa", 350e9, **cap),
+        _parsed("cet1_capital", 49e9, **cap),
+        _parsed("cet1_ratio", 0.14, **{**cap, "currency": "ratio"}),
+    ]
+    usable, withheld = _statement(rows)
+    assert withheld == []
+    status = {
+        r["metric_key"]: (r["verification_status"], r.get("verified_by"))
+        for r in usable
+        if r["tier"] == 2
+    }
+    for metric in (
+        "total_assets",
+        "total_liabilities",
+        "stockholders_equity",
+        "rwa",
+        "cet1_capital",
+        "cet1_ratio",
+    ):
+        assert status[metric] == ("verified", "arithmetic")
+
+
+@pytest.mark.parametrize("tier", [1, 2, 3, None])
+def test_a_tier_is_not_evidence_for_a_new_parser(tier):
+    parsed = _parsed("net_income", 1e6, tier=tier, source_method="new_parser")
+    usable, withheld = _statement([parsed])
+    assert not withheld and usable[0]["verification_status"] == "unverified"
+
+
+def test_an_invalid_date_cannot_supply_evidence():
+    filed = _filed("net_income", 1e6, period_end="2025-02-30")
+    parsed = _parsed("net_income", 1e6, period_end="2025-02-30")
+    usable, withheld = _statement([filed, parsed])
+    assert not withheld and usable[-1]["verification_status"] == "unverified"

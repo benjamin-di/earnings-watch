@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.54.1] - 2026-12-23
+
+### Changed
+- Parsed PDF, HTML and workbook figures are checked each time they are read. A stored verification label alone cannot establish accuracy. Figures lacking corroboration remain visible as unverified.
+- Comparisons with filed data respect currency, reporting basis and period end. Balance-sheet and capital arithmetic also needs independent evidence of monetary scale. Standalone interim statements retain their own checks.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.54.0.
+
 ## [0.54.0] - 2026-12-23
 
 ### Changed

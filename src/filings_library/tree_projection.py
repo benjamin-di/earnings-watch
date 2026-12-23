@@ -1,9 +1,10 @@
 """Deterministic Tier-2 statement tree -> canonical `financial_observations` projection.
 
-Projects verified PDF (`pdf_layout`) and HTML (`sec_html_table`) As-Reported statement trees
-into canonical `CORPORATE_METRICS` observations (`tier=2`, `source_method='pdf_tree'` /
-`'html_tree'`, `verification_status='verified'`). SEC and ESEF XBRL trees are skipped
-because they already produce Tier-1 observations.
+Projects PDF (`pdf_layout`) and HTML (`sec_html_table`) As-Reported statement trees into
+canonical `CORPORATE_METRICS` observations (`tier=2`, `source_method='pdf_tree'` /
+`'html_tree'`, `verification_status='unverified'`; `databook_quality.qualify_observations`
+qualifies them on read). SEC and ESEF XBRL trees are skipped because they already produce
+Tier-1 observations.
 """
 
 from __future__ import annotations
@@ -431,7 +432,7 @@ def project_statement_tree_observations(
                             "tier": 2,
                             "source_method": out_method,
                             "concept": concept,
-                            "verification_status": "verified",
+                            "verification_status": "unverified",
                             "filed_date": filed_date,
                         }
                 elif slot not in projected:
@@ -454,7 +455,7 @@ def project_statement_tree_observations(
                         "tier": 2,
                         "source_method": out_method,
                         "concept": concept,
-                        "verification_status": "verified",
+                        "verification_status": "unverified",
                         "filed_date": filed_date,
                     }
                     if mkey == "income_tax":

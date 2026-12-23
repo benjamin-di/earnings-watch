@@ -489,13 +489,13 @@ def test_project_ifrs_hkex_pdf_tree_rmb_tax_sign_and_debt_sum() -> None:
         (o["statement"], o["metric_key"], o["fiscal_year"], o["fiscal_period"]): o for o in obs
     }
 
-    # Currency RMB normalized to CNY, tier=2, source_method="pdf_tree", verification_status="verified"
+    # Currency RMB normalized to CNY, tier=2, source_method="pdf_tree", verification_status="unverified"
     rev_2025 = by_key[("pnl", "revenue", 2025, "FY")]
     assert rev_2025["value"] == 100_000_000.0
     assert rev_2025["currency"] == "CNY"
     assert rev_2025["tier"] == 2
     assert rev_2025["source_method"] == "pdf_tree"
-    assert rev_2025["verification_status"] == "verified"
+    assert rev_2025["verification_status"] == "unverified"
 
     # Negative IFRS tax expense normalized to positive (matching ROIC eff_tax = tax / pretax)
     tax_2025 = by_key[("pnl", "income_tax", 2025, "FY")]
@@ -615,3 +615,13 @@ def test_sync_atomic_reprojection_orphan_cleanup_and_tier1_precedence(tmp_path: 
     assert not any(o["source_method"] == "pdf_tree" for o in remaining)
     assert any(o["source_method"] == "sec_xbrl" for o in remaining)
     store.close()
+
+
+def test_projected_pdf_and_html_tree_observations_default_to_unverified() -> None:
+    pdf_tree = _sample_hkex_ifrs_pdf_tree()
+    html_tree = {**pdf_tree, "source_method": "sec_html_table", "document_id": "doc-html-fy2025"}
+    for tree, expected_method in ((pdf_tree, "pdf_tree"), (html_tree, "html_tree")):
+        obs = project_statement_tree_observations(tree, fy_end_month=12, period_scheme="half-year")
+        assert obs
+        assert all(o["source_method"] == expected_method for o in obs)
+        assert all(o["verification_status"] == "unverified" for o in obs)
