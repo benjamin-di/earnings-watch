@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import openpyxl
 import pytest
 
 from conftest import source
@@ -206,6 +208,12 @@ def _bank(key: str, period_end: str) -> dict[str, Any]:
             "bs_period": "FY",
             "bs_period_end": period_end,
             "book_value": 100.0,
+            "cet1_ratio_pct": 16.0,
+            "cet1_ratio_period": "2026-Q3",
+            "cet1_ratio_period_end": "2026-09-30",
+            "cet1_ratio_verification_status": "verified",
+            "cet1_mda_headroom_bps": 600,
+            "cet1_mda_headroom_verification_status": "unverified",
             "tangible_book_value": 80.0,
             "net_income": 8.0,
             "net_income_period": "FY",
@@ -244,6 +252,7 @@ async def test_the_page_separates_peers_and_values_no_old_balance_sheet(tmp_path
     ) as client:
         listed = (await client.get("/api/companies")).json()
         comps = (await client.get("/api/banks/comps")).json()
+        export = await client.get("/api/banks/comps/export/xlsx")
         latest = (await client.get("/api/documents")).json()
         news = await client.get("/api/companies/gamma/news")
     followed = {c["source_key"] for c in listed["companies"]}
@@ -256,6 +265,19 @@ async def test_the_page_separates_peers_and_values_no_old_balance_sheet(tmp_path
     banks = {b["source_key"]: b for b in comps["banks"]}
     assert (banks["acme"]["followed"], banks["acme"]["outdated"]) == (True, False)
     assert (banks["gamma"]["followed"], banks["gamma"]["outdated"]) == (False, True)
+    for bank in banks.values():
+        assert bank["cet1_ratio_period"] == "2026-Q3"
+        assert bank["cet1_ratio_period_end"] == "2026-09-30"
+        assert bank["cet1_ratio_verification_status"] == "verified"
+        assert bank["cet1_mda_headroom_verification_status"] == "unverified"
+    sheet = openpyxl.load_workbook(io.BytesIO(export.content)).worksheets[0]
+    assert tuple(c.value for c in sheet["I3:J3"][0]) == (16.0, 600)
+    assert tuple(c.value for c in sheet["P3:S3"][0]) == (
+        "2026-Q3",
+        "2026-09-30",
+        "verified",
+        "unverified",
+    )
     assert banks["acme"]["rotbv_pct"] == 10.0
     assert banks["gamma"]["rotbv_pct"] is None and banks["gamma"]["cost_to_income_pct"] == 50.0
     assert comps["medians"]["rotbv_pct"] == comps["medians_followed"]["rotbv_pct"] == 10.0

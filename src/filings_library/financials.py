@@ -10,6 +10,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Literal
 
 StatementKind = Literal["pnl", "bs", "cf", "capital", "kpi"]
@@ -209,6 +210,76 @@ def sanitize_filed_date(raw: str | None) -> str:
     if _ISO_DATE_RE.match(cleaned):
         return cleaned
     return ""
+
+
+def _normalize_period_end(
+    raw: object,
+    fiscal_year: int | None = None,
+    fiscal_period: str | None = None,
+) -> str:
+    """Return normalized ISO `period_end` (`YYYY-MM-DD`) or `""`."""
+    pe = sanitize_filed_date(str(raw or ""))
+    try:
+        date.fromisoformat(pe)
+    except ValueError:
+        return ""
+    if fiscal_year and str(fiscal_period or "").strip().upper() == "FY":
+        if pe == f"{fiscal_year + 1}-01-01":
+            return f"{fiscal_year}-12-31"
+    return pe
+
+
+def _same_actual_end(end_a: str, end_b: str) -> bool:
+    """Return True iff both dates are explicit ISO dates and match exactly."""
+    return bool(end_a) and bool(end_b) and end_a == end_b
+
+
+def _normalize_reporting_basis(raw: object) -> str:
+    basis = str(raw or "reported").strip().lower()
+    return basis or "reported"
+
+
+def _compatible_reporting_basis(basis_a: object, basis_b: object) -> bool:
+    a = _normalize_reporting_basis(basis_a)
+    b = _normalize_reporting_basis(basis_b)
+    return a == b or {a, b} <= {"reported", "derived"}
+
+
+def _normalize_verification_status(raw: object) -> VerificationStatus:
+    status = str(raw or "unverified").strip().lower()
+    if status in _VERIFICATION_RANK:
+        return status  # type: ignore[return-value]
+    return "unverified"
+
+
+def _worst_verification_status(*statuses: str | None) -> VerificationStatus | None:
+    present: list[VerificationStatus] = [
+        _normalize_verification_status(s) for s in statuses if s is not None
+    ]
+    if not present:
+        return None
+    return max(present, key=_VERIFICATION_RANK.__getitem__)
+
+
+def _capital_same_date_rank(
+    obs: Mapping[str, Any],
+    period_key: str,
+    *,
+    preferred_period: str | None = None,
+) -> tuple[int, int, tuple[int, int, int, int, str, str, int], int, tuple[int, int]]:
+    """Rank same-date capital candidates: verified beats unverified, then basis/rank/period."""
+    ver_rank = _VERIFICATION_RANK.get(
+        _normalize_verification_status(obs.get("verification_status")), 2
+    )
+    basis_pref = 1 if _normalize_reporting_basis(obs.get("basis")) != "derived" else 0
+    exact_period = 1 if (preferred_period and period_key == preferred_period) else 0
+    return (
+        -ver_rank,
+        basis_pref,
+        _observation_rank(obs),
+        exact_period,
+        _period_sort_key(period_key),
+    )
 
 
 def format_period_key(fiscal_year: int, fiscal_period: str) -> str:
@@ -996,8 +1067,24 @@ def build_financial_statements(
             is_point_in_time = (stmt == "bs" or follows) or (
                 stmt == "capital" and (spec is None or not spec.is_flow)
             )
-            if is_point_in_time and (stmt, mkey, fy, "Q2") not in collapsed:
-                collapsed[(stmt, mkey, fy, "Q2")] = h1_obs
+            if is_point_in_time:
+                existing_q2 = collapsed.get((stmt, mkey, fy, "Q2"))
+                if existing_q2 is None:
+                    collapsed[(stmt, mkey, fy, "Q2")] = h1_obs
+                elif (
+                    stmt == "capital"
+                    and _same_actual_end(
+                        _normalize_period_end(existing_q2.get("period_end"), fy, "Q2"),
+                        _normalize_period_end(h1_obs.get("period_end"), fy, "H1"),
+                    )
+                    and _VERIFICATION_RANK.get(
+                        _normalize_verification_status(h1_obs.get("verification_status")), 2
+                    )
+                    < _VERIFICATION_RANK.get(
+                        _normalize_verification_status(existing_q2.get("verification_status")), 2
+                    )
+                ):
+                    collapsed[(stmt, mkey, fy, "Q2")] = h1_obs
 
     # Collect available periods + metadata
     period_meta: dict[str, dict[str, str]] = {}
@@ -1410,20 +1497,47 @@ def compute_ltm_snapshot(
         spec = BANK_SPEC_BY_KEY.get(mkey) or CORPORATE_SPEC_BY_KEY.get(mkey)
         if spec is not None and spec.is_flow:
             continue
-        cand = None
+        cap_cands: list[tuple[str, dict[str, Any]]] = []
         for cand_fp in as_of_fps:
             for cand_dur in ("instant", chosen_dur, "3M", "6M", "9M", "12M"):
-                cand = by_slot.get(("capital", mkey, next_fy, cand_fp, cand_dur))
-                if cand is not None:
-                    break
-            if cand is not None:
-                break
+                found = by_slot.get(("capital", mkey, next_fy, cand_fp, cand_dur))
+                if found is not None:
+                    cap_cands.append((cand_fp, found))
+        cand = None
+        if cap_cands:
+            preferred_ltm_p = format_period_key(next_fy, chosen_fp)
+            cand = max(
+                cap_cands,
+                key=lambda item: (
+                    1
+                    if (
+                        chosen_end
+                        and _same_actual_end(
+                            _normalize_period_end(item[1].get("period_end"), next_fy, item[0]),
+                            chosen_end,
+                        )
+                    )
+                    else 0,
+                    _capital_same_date_rank(
+                        item[1],
+                        format_period_key(next_fy, item[0]),
+                        preferred_period=preferred_ltm_p,
+                    ),
+                ),
+            )[1]
         if cand is not None:
             ltm_metrics[mkey] = {
                 "val": float(cand["value"]),
                 "unit": str(cand.get("currency") or ""),
-                "end": sanitize_filed_date(str(cand.get("period_end") or "")),
-                "basis": str(cand.get("basis") or "reported"),
+                "end": _normalize_period_end(
+                    cand.get("period_end"),
+                    int(cand.get("fiscal_year") or next_fy),
+                    str(cand.get("fiscal_period") or chosen_fp),
+                ),
+                "basis": _normalize_reporting_basis(cand.get("basis")),
+                "verification_status": _normalize_verification_status(
+                    cand.get("verification_status")
+                ),
                 "formula": format_period_key(int(cand["fiscal_year"]), str(cand["fiscal_period"])),
             }
 
@@ -1513,9 +1627,10 @@ def build_ratios_and_valuation_inputs(
         by_mp[(mkey, pkey)] = {
             "val": float(obs["value"]),
             "unit": str(obs.get("currency") or ""),
-            "end": sanitize_filed_date(str(obs.get("period_end") or "")),
-            "basis": str(obs.get("basis") or "reported"),
+            "end": _normalize_period_end(obs.get("period_end"), fy, fp),
+            "basis": _normalize_reporting_basis(obs.get("basis")),
             "source_method": str(obs.get("source_method") or ""),
+            "verification_status": _normalize_verification_status(obs.get("verification_status")),
         }
 
     _tree_source_methods = frozenset({"pdf_tree", "html_tree"})
@@ -1743,6 +1858,114 @@ def build_ratios_and_valuation_inputs(
         def _norm_pct(raw: float) -> float:
             return raw * 100.0 if 0 < abs(raw) <= 1.0 else raw
 
+        capital_by_metric: dict[str, list[dict[str, Any]]] = {}
+        for (stmt, mk, fy, fp, _dur, _basis), obs in winners.items():
+            if stmt != "capital":
+                continue
+            if obs.get("source_method") == _STANDALONE_METHOD:
+                continue
+            val = obs.get("value")
+            if not isinstance(val, (int, float)) or not math.isfinite(val):
+                continue
+            end_iso = _normalize_period_end(obs.get("period_end"), fy, fp)
+            if not end_iso:
+                continue
+            capital_by_metric.setdefault(mk, []).append(
+                {
+                    "val": float(val),
+                    "unit": str(obs.get("currency") or ""),
+                    "period": format_period_key(fy, fp),
+                    "end": end_iso,
+                    "basis": _normalize_reporting_basis(obs.get("basis")),
+                    "verification_status": _normalize_verification_status(
+                        obs.get("verification_status")
+                    ),
+                    "obs": obs,
+                }
+            )
+
+        def _best_capital_on_date(
+            mkey: str,
+            target_end: str,
+            *,
+            preferred_period: str | None = None,
+            compatible_basis: str | None = None,
+        ) -> dict[str, Any] | None:
+            if not target_end:
+                return None
+            matches = [
+                c
+                for c in capital_by_metric.get(mkey, [])
+                if _same_actual_end(c["end"], target_end)
+                and (
+                    compatible_basis is None
+                    or _compatible_reporting_basis(c["basis"], compatible_basis)
+                )
+            ]
+            if not matches:
+                return None
+            return max(
+                matches,
+                key=lambda c: _capital_same_date_rank(
+                    c["obs"], c["period"], preferred_period=preferred_period
+                ),
+            )
+
+        def _period_aliases(p: str) -> tuple[str, ...]:
+            if p == "LTM":
+                as_of = str((ltm_meta or {}).get("as_of_period") or "")
+                return _period_aliases(as_of) if as_of else ()
+            parsed = _parse_period_label(p)
+            if parsed is None:
+                return (p,)
+            fy, fp = parsed
+            if fp == "FY":
+                return (p, format_period_key(fy, "Q4"))
+            if fp == "Q4":
+                return (p, format_period_key(fy, "FY"))
+            if fp == "Q2":
+                return (p, format_period_key(fy, "H1"))
+            if fp == "H1":
+                return (p, format_period_key(fy, "Q2"))
+            return (p,)
+
+        def _period_capital_best(
+            mkey: str,
+            p: str,
+            *,
+            anchor_end: str = "",
+            require_end: str | None = None,
+            compatible_basis: str | None = None,
+        ) -> dict[str, Any] | None:
+            aliases = _period_aliases(p)
+            if not aliases:
+                return None
+            primary = aliases[0]
+            matches: list[dict[str, Any]] = []
+            for c in capital_by_metric.get(mkey, []):
+                if c["period"] not in aliases:
+                    continue
+                if require_end is not None:
+                    if not _same_actual_end(c["end"], require_end):
+                        continue
+                elif c["period"] != primary and anchor_end:
+                    if not _same_actual_end(c["end"], anchor_end):
+                        continue
+                if compatible_basis is not None and not _compatible_reporting_basis(
+                    c["basis"], compatible_basis
+                ):
+                    continue
+                matches.append(c)
+            if not matches:
+                return None
+            return max(
+                matches,
+                key=lambda c: (
+                    1 if (anchor_end and _same_actual_end(c["end"], anchor_end)) else 0,
+                    _capital_same_date_rank(c["obs"], c["period"], preferred_period=primary),
+                ),
+            )
+
         tot_eq_vals: dict[str, dict[str, Any]] = {}
         nci_vals: dict[str, dict[str, Any]] = {}
         at1_vals: dict[str, dict[str, Any]] = {}
@@ -1801,25 +2024,73 @@ def build_ratios_and_valuation_inputs(
             if tbv is not None:
                 tbv_vals[p] = {"val": float(tbv), "unit": b_ccy, "end": b_end}
 
-            # Capital & Funding
-            cet1 = _val("cet1_capital", p)
-            cet1_rat_p = _val("cet1_ratio", p)
+            # Capital & Funding (strict actual-date matching across period aliases & LTM)
+            p_parsed = _parse_period_label(p)
+            p_anchor_end = _normalize_period_end(
+                b_end,
+                p_parsed[0] if p_parsed else None,
+                p_parsed[1] if p_parsed else None,
+            )
+            cet1_cap_cand = _period_capital_best("cet1_capital", p, anchor_end=p_anchor_end)
+            cet1_rat_cand = _period_capital_best("cet1_ratio", p, anchor_end=p_anchor_end)
             rwa_p = _val("rwa", p)
-            if cet1 is None and cet1_rat_p is not None and rwa_p is not None and rwa_p > 0:
-                cet1 = round((cet1_rat_p / 100.0 if cet1_rat_p > 1.0 else cet1_rat_p) * rwa_p, 2)
-            if cet1 is not None:
-                cet1_vals[p] = {"val": float(cet1), "unit": b_ccy, "end": b_end}
-            if cet1_rat_p is not None:
-                cet1_pct_p = round(_norm_pct(cet1_rat_p), 2)
-                cet1_rat_vals[p] = {"val": cet1_pct_p, "unit": "%", "end": b_end}
-                mda_p = _val("cet1_mda_requirement", p)
-                if mda_p is not None:
-                    mda_pct_p = round(_norm_pct(mda_p), 2)
+
+            if cet1_cap_cand is not None:
+                cet1_vals[p] = {
+                    "val": float(cet1_cap_cand["val"]),
+                    "unit": cet1_cap_cand["unit"] or b_ccy,
+                    "end": cet1_cap_cand["end"],
+                    "verification_status": cet1_cap_cand["verification_status"],
+                }
+            elif cet1_rat_cand is not None:
+                rwa_match = _period_capital_best(
+                    "rwa",
+                    p,
+                    anchor_end=cet1_rat_cand["end"],
+                    require_end=cet1_rat_cand["end"],
+                    compatible_basis=cet1_rat_cand["basis"],
+                )
+                if rwa_match is not None and rwa_match["val"] > 0:
+                    rat_v = cet1_rat_cand["val"]
+                    derived_cet1 = round(
+                        (rat_v / 100.0 if rat_v > 1.0 else rat_v) * rwa_match["val"], 2
+                    )
+                    cet1_vals[p] = {
+                        "val": float(derived_cet1),
+                        "unit": rwa_match["unit"] or b_ccy,
+                        "end": cet1_rat_cand["end"],
+                        "basis": "derived",
+                        "verification_status": _worst_verification_status(
+                            cet1_rat_cand["verification_status"],
+                            rwa_match["verification_status"],
+                        ),
+                    }
+            if cet1_rat_cand is not None:
+                cet1_pct_p = round(_norm_pct(cet1_rat_cand["val"]), 2)
+                cet1_rat_vals[p] = {
+                    "val": cet1_pct_p,
+                    "unit": "%",
+                    "end": cet1_rat_cand["end"],
+                    "verification_status": cet1_rat_cand["verification_status"],
+                }
+                mda_match = _period_capital_best(
+                    "cet1_mda_requirement",
+                    p,
+                    anchor_end=cet1_rat_cand["end"],
+                    require_end=cet1_rat_cand["end"],
+                    compatible_basis=cet1_rat_cand["basis"],
+                )
+                if mda_match is not None:
+                    mda_pct_p = round(_norm_pct(mda_match["val"]), 2)
                     mda_headroom_vals[p] = {
                         "val": round((cet1_pct_p - mda_pct_p) * 100.0),
                         "unit": "bps",
-                        "end": b_end,
+                        "end": cet1_rat_cand["end"],
                         "formula": f"CET1 ({cet1_pct_p:.2f}%) - MDA ({mda_pct_p:.2f}%)",
+                        "verification_status": _worst_verification_status(
+                            cet1_rat_cand["verification_status"],
+                            mda_match["verification_status"],
+                        ),
                     }
             ta_p = _val("total_assets", p)
             if rwa_p is not None and ta_p is not None and ta_p > 0:
@@ -2386,87 +2657,114 @@ def build_ratios_and_valuation_inputs(
                     latest_ni_period = p_cand
                     break
 
-            def _same_date_capital(mkey: str) -> float | None:
-                v = _val(mkey, bp)
-                if v is not None:
-                    return v
-                bp_parsed = _parse_period_label(bp)
-                if bp_parsed is not None and bp_parsed[1] == "FY":
-                    q4_obs = collapsed.get(("capital", mkey, bp_parsed[0], "Q4"))
-                    if q4_obs is not None:
-                        return float(q4_obs["value"])
-                return None
+            bp_parsed = _parse_period_label(bp)
+            bs_end = _normalize_period_end(
+                latest_bridge.get("period_end") or _end(bp),
+                bp_parsed[0] if bp_parsed else None,
+                bp_parsed[1] if bp_parsed else None,
+            )
 
-            def _newest_collapsed_capital(mkey: str) -> tuple[float | None, str | None]:
-                cands = [
-                    (fy, fp, float(obs["value"]))
-                    for (stmt, mk, fy, fp), obs in collapsed.items()
-                    if stmt == "capital" and mk == mkey
-                ]
-                if not cands:
-                    return None, None
-                best_fy, best_fp, best_val = max(
-                    cands,
-                    key=lambda x: (x[0], _PERIOD_SORT_ORDINAL.get(x[1], 0)),
+            # Balance-sheet-matched capital for the Equity -> TBV -> CET1 bridge.
+            bs_cet1_cap_cand = _best_capital_on_date("cet1_capital", bs_end, preferred_period=bp)
+            bs_rwa_cand = _best_capital_on_date("rwa", bs_end, preferred_period=bp)
+            bs_cet1_rat_cand = _best_capital_on_date("cet1_ratio", bs_end, preferred_period=bp)
+            bs_foreseeable_cand = _best_capital_on_date(
+                "foreseeable_distributions", bs_end, preferred_period=bp
+            )
+
+            cet1_cap: float | None = (
+                bs_cet1_cap_cand["val"] if bs_cet1_cap_cand is not None else None
+            )
+            rwa_v: float | None = bs_rwa_cand["val"] if bs_rwa_cand is not None else None
+            if (
+                cet1_cap is None
+                and bs_cet1_rat_cand is not None
+                and bs_rwa_cand is not None
+                and bs_rwa_cand["val"] > 0
+                and _compatible_reporting_basis(bs_cet1_rat_cand["basis"], bs_rwa_cand["basis"])
+            ):
+                bs_rat_v = bs_cet1_rat_cand["val"]
+                cet1_cap = round(
+                    (bs_rat_v / 100.0 if bs_rat_v > 1.0 else bs_rat_v) * bs_rwa_cand["val"], 2
                 )
-                return best_val, format_period_key(best_fy, best_fp)
+            foreseeable_v: float | None = (
+                abs(bs_foreseeable_cand["val"]) if bs_foreseeable_cand is not None else None
+            )
 
-            cet1_cap = _same_date_capital("cet1_capital")
-            rwa_v = _same_date_capital("rwa")
-            cet1_rat = _same_date_capital("cet1_ratio")
-            latest_cet1_cap: float | None = None
-            latest_cet1_period: str | None = None
-            if cet1_cap is None and cet1_rat is not None and rwa_v is not None and rwa_v > 0:
-                cet1_cap = round((cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * rwa_v, 2)
-            if cet1_rat is None:
-                for p_cand in newest_first:
-                    if _val("cet1_ratio", p_cand) is not None:
-                        cet1_rat = _val("cet1_ratio", p_cand)
-                        latest_cet1_period = p_cand
-                        break
-            if cet1_rat is None:
-                cet1_rat, latest_cet1_period = _newest_collapsed_capital("cet1_ratio")
-            if cet1_cap is None:
-                latest_cet1_cap, cap_period = _newest_collapsed_capital("cet1_capital")
-                if latest_cet1_cap is None:
-                    latest_rwa, rwa_period = _newest_collapsed_capital("rwa")
-                    if (
-                        cet1_rat is not None
-                        and latest_rwa is not None
-                        and latest_rwa > 0
-                        and (latest_cet1_period is None or rwa_period == latest_cet1_period)
-                    ):
-                        latest_cet1_cap = round(
-                            (cet1_rat / 100.0 if cet1_rat > 1.0 else cet1_rat) * latest_rwa, 2
-                        )
-                        cap_period = rwa_period
-                if cap_period is not None:
-                    latest_cet1_period = cap_period
-            foreseeable_raw = _same_date_capital("foreseeable_distributions")
-            foreseeable_v = abs(foreseeable_raw) if foreseeable_raw is not None else None
-            mda_raw = _same_date_capital("cet1_mda_requirement")
-            if mda_raw is None:
-                for p_cand in newest_first:
-                    if _val("cet1_mda_requirement", p_cand) is not None:
-                        mda_raw = _val("cet1_mda_requirement", p_cand)
-                        break
-            if mda_raw is None:
-                mda_raw, _ = _newest_collapsed_capital("cet1_mda_requirement")
-            cet1_pct = (
-                round(cet1_rat * 100.0, 2)
-                if (cet1_rat is not None and 0 < cet1_rat <= 1.0)
-                else (round(cet1_rat, 2) if cet1_rat is not None else None)
-            )
-            mda_pct = (
-                round(mda_raw * 100.0, 2)
-                if (mda_raw is not None and 0 < mda_raw <= 1.0)
-                else (round(mda_raw, 2) if mda_raw is not None else None)
-            )
-            mda_headroom_bps = (
-                round((cet1_pct - mda_pct) * 100.0)
-                if (cet1_pct is not None and mda_pct is not None)
+            # Bank comparison CET1 ratio: newest eligible observation with explicit ISO end date.
+            ratio_cands = capital_by_metric.get("cet1_ratio", [])
+            selected_ratio = (
+                max(
+                    ratio_cands,
+                    key=lambda c: (c["end"], _capital_same_date_rank(c["obs"], c["period"])),
+                )
+                if ratio_cands
                 else None
             )
+            cet1_pct: float | None = None
+            cet1_ratio_period: str | None = None
+            cet1_ratio_period_end: str | None = None
+            cet1_ratio_verification_status: VerificationStatus | None = None
+            if selected_ratio is not None:
+                rat_val = selected_ratio["val"]
+                cet1_pct = round(_norm_pct(rat_val), 2)
+                cet1_ratio_period = str(selected_ratio["period"])
+                cet1_ratio_period_end = str(selected_ratio["end"])
+                cet1_ratio_verification_status = selected_ratio["verification_status"]
+
+            # MDA requirement & headroom only on same actual end and compatible basis as selected ratio.
+            selected_mda = (
+                _best_capital_on_date(
+                    "cet1_mda_requirement",
+                    selected_ratio["end"],
+                    preferred_period=selected_ratio["period"],
+                    compatible_basis=selected_ratio["basis"],
+                )
+                if selected_ratio is not None
+                else None
+            )
+            mda_pct: float | None = None
+            mda_headroom_bps: int | None = None
+            mda_headroom_verification_status: VerificationStatus | None = None
+            if selected_ratio is not None and selected_mda is not None and cet1_pct is not None:
+                mda_raw = selected_mda["val"]
+                mda_pct = round(_norm_pct(mda_raw), 2)
+                mda_headroom_bps = round((cet1_pct - mda_pct) * 100.0)
+                mda_headroom_verification_status = _worst_verification_status(
+                    selected_ratio["verification_status"],
+                    selected_mda["verification_status"],
+                )
+
+            # Fallback latest CET1 capital & latest_cet1_period (separate from cet1_ratio_period).
+            latest_cet1_cap: float | None = None
+            latest_cet1_period: str | None = None
+            if cet1_cap is None:
+                cap_cands = capital_by_metric.get("cet1_capital", [])
+                if cap_cands:
+                    best_cap = max(
+                        cap_cands,
+                        key=lambda c: (c["end"], _capital_same_date_rank(c["obs"], c["period"])),
+                    )
+                    latest_cet1_cap = best_cap["val"]
+                    latest_cet1_period = str(best_cap["period"])
+                elif ratio_cands:
+                    for end_d in sorted({c["end"] for c in ratio_cands}, reverse=True):
+                        r_cand = _best_capital_on_date("cet1_ratio", end_d)
+                        if r_cand is None:
+                            continue
+                        w_cand = _best_capital_on_date(
+                            "rwa",
+                            end_d,
+                            preferred_period=r_cand["period"],
+                            compatible_basis=r_cand["basis"],
+                        )
+                        if w_cand is not None and w_cand["val"] > 0:
+                            r_val = r_cand["val"]
+                            latest_cet1_cap = round(
+                                (r_val / 100.0 if r_val > 1.0 else r_val) * w_cand["val"], 2
+                            )
+                            latest_cet1_period = str(r_cand["period"])
+                            break
 
             def _latest_aq(m_dict: dict[str, dict[str, Any]]) -> float | None:
                 if bp in m_dict:
@@ -2508,8 +2806,12 @@ def build_ratios_and_valuation_inputs(
                 "latest_cet1_period": latest_cet1_period,
                 "rwa": rwa_v,
                 "cet1_ratio_pct": cet1_pct,
+                "cet1_ratio_period": cet1_ratio_period,
+                "cet1_ratio_period_end": cet1_ratio_period_end,
+                "cet1_ratio_verification_status": cet1_ratio_verification_status,
                 "cet1_mda_requirement_pct": mda_pct,
                 "cet1_mda_headroom_bps": mda_headroom_bps,
+                "cet1_mda_headroom_verification_status": mda_headroom_verification_status,
                 "foreseeable_distributions": foreseeable_v,
                 "npl_ratio_pct": npl_ratio_latest,
                 "npl_coverage_pct": npl_cov_latest,
@@ -4088,8 +4390,14 @@ def compute_bank_valuation(
         "latest_cet1_period": valuation_inputs.get("latest_cet1_period"),
         "rwa": valuation_inputs.get("rwa"),
         "cet1_ratio_pct": valuation_inputs.get("cet1_ratio_pct"),
+        "cet1_ratio_period": valuation_inputs.get("cet1_ratio_period"),
+        "cet1_ratio_period_end": valuation_inputs.get("cet1_ratio_period_end"),
+        "cet1_ratio_verification_status": valuation_inputs.get("cet1_ratio_verification_status"),
         "cet1_mda_requirement_pct": valuation_inputs.get("cet1_mda_requirement_pct"),
         "cet1_mda_headroom_bps": valuation_inputs.get("cet1_mda_headroom_bps"),
+        "cet1_mda_headroom_verification_status": valuation_inputs.get(
+            "cet1_mda_headroom_verification_status"
+        ),
         "foreseeable_distributions": foreseeable,
         "net_regulatory_adjustments": net_reg_adj,
         "npl_ratio_pct": valuation_inputs.get("npl_ratio_pct"),

@@ -312,7 +312,16 @@ const data = {
   medians: { p_to_tbv: 1 },
   medians_followed: { p_to_tbv: 1 },
 };
+const capital = { cet1_ratio_pct: 16, cet1_ratio_period_end: "2026-09-30",
+  cet1_ratio_verification_status: "verified", cet1_mda_headroom_bps: 600,
+  cet1_mda_headroom_verification_status: "unverified", bs_period: "FY2025" };
+Object.assign(data.banks[0], capital);
 const all = app.renderBankCompsPaneHtml({ data });
+const card = app.renderRatiosValuationPaneHtml({ template: "bank" }, { template: "bank", ...capital });
+for (const html of [all, card]) {
+  assert.ok(html.includes("16.00%") && html.includes("2026-09-30 · verified"));
+  assert.ok(html.includes("+600 bps") && html.includes("unverified"));
+}
 assert.ok(all.includes("PPP") && all.includes("Old figures") && all.includes("Followed (1)"));
 const own = app.renderBankCompsPaneHtml({ data, scope: "followed" });
 assert.ok(own.includes("AAA") && !own.includes("PPP") && own.includes("Median (1)"));

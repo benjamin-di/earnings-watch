@@ -409,6 +409,10 @@ def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
         "CoR (bps)",
         "NPL (%)",
         "Warnings",
+        "CET1 period",
+        "CET1 period end",
+        "CET1 verification",
+        "MDA headroom verification",
     ]
     ws.append(headers)
     for col_idx in range(1, len(headers) + 1):
@@ -447,6 +451,10 @@ def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
                 b.get("cost_of_risk_bps"),
                 b.get("npl_ratio_pct"),
                 warn_cnt,
+                b.get("cet1_ratio_period"),
+                b.get("cet1_ratio_period_end"),
+                b.get("cet1_ratio_verification_status"),
+                b.get("cet1_mda_headroom_verification_status"),
             ]
         )
         fmt_by_col = {
@@ -478,7 +486,12 @@ def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
         med_vals: list[Any] = [f"Median ({len(banks)})", "", ""]
         for col_idx in range(4, 15):
             col_l = openpyxl.utils.get_column_letter(col_idx)
-            med_vals.append(f"=MEDIAN({col_l}{first_data_row}:{col_l}{last_data_row})")
+            span = f"{col_l}{first_data_row}:{col_l}{last_data_row}"
+            med_vals.append(
+                f'=IF(COUNT({span}),MEDIAN({span}),"")'
+                if col_idx in (9, 10)
+                else f"=MEDIAN({span})"
+            )
         med_vals.append(f"=SUM(O{first_data_row}:O{last_data_row})")
         ws.append(med_vals)
         for col_idx in range(1, len(headers) + 1):
@@ -502,7 +515,7 @@ def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
             elif col_idx == 15:
                 c.number_format = "0"
 
-    widths = [12, 26, 12, 11, 12, 11, 15, 14, 11, 18, 11, 18, 12, 11, 11]
+    widths = [12, 26, 12, 11, 12, 11, 15, 14, 11, 18, 11, 18, 12, 11, 11, 15, 18, 20, 27]
     for idx, w in enumerate(widths, start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = w
 

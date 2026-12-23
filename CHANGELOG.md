@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.54.0] - 2026-12-23
+
+### Changed
+- Bank comparisons and company valuations show the latest dated CET1 ratio and its verification status. The Excel comparison includes the ratio's own period, end date and verification, plus the assessment of MDA headroom.
+- MDA headroom requires a threshold on the same date and reporting basis as the ratio. The equity bridge uses capital for the balance-sheet date. Calculating capital from risk-weighted assets also requires matching dates and compatible reporting bases.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.9.
+
 ## [0.53.9] - 2026-12-23
 
 ### Changed

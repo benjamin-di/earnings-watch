@@ -2834,6 +2834,12 @@ def create_app(
                         "dividend_yield_pct": val.get("dividend_yield_pct"),
                         "buyback_yield_pct": val.get("buyback_yield_pct"),
                         "cet1_ratio_pct": val.get("cet1_ratio_pct"),
+                        "cet1_ratio_period": val.get("cet1_ratio_period"),
+                        "cet1_ratio_period_end": val.get("cet1_ratio_period_end"),
+                        "cet1_ratio_verification_status": val.get("cet1_ratio_verification_status"),
+                        "cet1_mda_headroom_verification_status": val.get(
+                            "cet1_mda_headroom_verification_status"
+                        ),
                         "cet1_mda_headroom_bps": val.get("cet1_mda_headroom_bps"),
                         "cost_to_income_pct": val.get("cost_to_income_pct"),
                         "operating_jaws_pp": val.get("operating_jaws_pp"),

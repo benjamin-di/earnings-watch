@@ -1453,6 +1453,15 @@ export function renderBankCompsScatterSvg(banks) {
   `;
 }
 
+function cet1Source(row) {
+  const date = row.cet1_ratio_period_end || row.cet1_ratio_period || "Date unavailable";
+  return `${date} · ${row.cet1_ratio_verification_status || "unverified"}`;
+}
+
+function mdaSource(row) {
+  return row.cet1_mda_headroom_verification_status || "unverified";
+}
+
 export function renderBankCompsPaneHtml({
   data = null,
   loading = false,
@@ -1506,18 +1515,22 @@ export function renderBankCompsPaneHtml({
     { key: "npl_ratio_pct", lbl: "NPL", fmt: "pct2" },
   ];
 
-  const fmtCell = (val, fmt, row = null) => {
+  const fmtCell = (val, fmt, row = null, key = "") => {
     if (fmt === "pe" && val == null && row?.pe_ltm_nm) return `<td class="fin-num">n/m</td>`;
     if (val == null || !Number.isFinite(Number(val))) return `<td class="fin-num">—</td>`;
     const n = Number(val);
     if (fmt === "mult") return `<td class="fin-num">${n.toFixed(2)}x</td>`;
     if (fmt === "pe") return `<td class="fin-num">${n.toFixed(1)}x</td>`;
     if (fmt === "pct1") return `<td class="fin-num">${n.toFixed(1)}%</td>`;
+    if (key === "cet1_ratio_pct") {
+      return `<td class="fin-num">${n.toFixed(2)}%<div class="xbrl-sub">${esc(cet1Source(row))}</div></td>`;
+    }
     if (fmt === "pct2") return `<td class="fin-num">${n.toFixed(2)}%</td>`;
     if (fmt === "bps") return `<td class="fin-num">${Math.round(n)} bps</td>`;
     if (fmt === "sbps") {
       const cls = n >= 0 ? " fin-num-pos" : " fin-num-neg";
-      return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${Math.round(n)} bps</td>`;
+      const sub = row ? `<div class="xbrl-sub">${esc(mdaSource(row))}</div>` : "";
+      return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${Math.round(n)} bps${sub}</td>`;
     }
     if (fmt === "pp") {
       const cls = n > 0 ? " fin-num-pos" : n < 0 ? " fin-num-neg" : "";
@@ -1554,7 +1567,7 @@ export function renderBankCompsPaneHtml({
           }
           <div class="xbrl-sub">${esc(b.name)}${b.bs_period ? ` · ${esc(b.bs_period)}` : ""}</div>
         </td>
-        ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b)).join("")}
+        ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b, c.key)).join("")}
       </tr>
     `;
     })
@@ -2160,16 +2173,9 @@ export function renderRatiosValuationPaneHtml(
         ? {
             k: "CET1 Ratio",
             v: `${Number(valuation.cet1_ratio_pct).toFixed(2)}%`,
-            sub:
-              valuation.cet1_mda_headroom_bps != null
-                ? `${valuation.cet1_mda_headroom_bps >= 0 ? "+" : ""}${Math.round(valuation.cet1_mda_headroom_bps)} bps vs MDA`
-                : valuation.cet1_capital != null
-                  ? `CET1 ${formatCompactMoney(valuation.cet1_capital, ccy)}`
-                  : valuation.latest_cet1_capital != null
-                    ? `${valuation.latest_cet1_period ? `${valuation.latest_cet1_period} · ` : ""}CET1 ${formatCompactMoney(valuation.latest_cet1_capital, ccy)}`
-                    : valuation.latest_cet1_period
-                      ? `${valuation.latest_cet1_period}`
-                      : "Reported",
+            sub: valuation.cet1_mda_headroom_bps != null
+              ? `${cet1Source(valuation)} · ${valuation.cet1_mda_headroom_bps >= 0 ? "+" : ""}${Math.round(valuation.cet1_mda_headroom_bps)} bps vs MDA (${mdaSource(valuation)})`
+              : `${cet1Source(valuation)} · No matching MDA threshold`,
           }
         : null,
       valuation.npl_ratio_pct != null
