@@ -176,7 +176,12 @@ def test_bank_template_suppresses_ev_net_debt_and_ebitda() -> None:
     assert "ebitda" not in ratio_keys
     assert "net_debt" not in ratio_keys
     assert "total_debt" not in ratio_keys
-    assert "roe_pct" in ratio_keys
+    assert "roe_pct" not in ratio_keys  # No ordinary profit or opening book.
+    assert res["valuation_inputs"]["ordinary_net_income"] is None
+    assert (
+        next(row for row in res["ratios"] if row["key"] == "ldr_pct")["values"]["FY2025"]["val"]
+        == 80
+    )
     assert (
         compute_corporate_valuation(res["valuation_inputs"], market_cap=50e9, market_currency="GBP")
         is None

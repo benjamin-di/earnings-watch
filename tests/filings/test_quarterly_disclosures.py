@@ -80,7 +80,7 @@ def test_matching_panel_changes_only_principal():
     assert result["total_equity"] == 550.2e6
 
 
-def test_income_date_must_match_balance_for_cost_of_equity():
+def test_only_dated_ordinary_earnings_qualify_for_cost_of_equity():
     inputs = dict(
         CURRENT,
         template="bank",
@@ -95,8 +95,9 @@ def test_income_date_must_match_balance_for_cost_of_equity():
 
     assert valuation()["p_to_tbv"] > 0
     assert valuation()["implied_coe_pct"] is None
-    inputs["net_income_period_end"] = CURRENT["period_end"]
-    assert valuation()["implied_coe_pct"] > 0
+    inputs.update(ordinary_income_period_end="2026-09-30", ordinary_net_income=21e6)
+    assert valuation()["implied_coe_pct"] == 3
+    assert valuation()["rotbv_pct"] is None
 
 
 def test_both_regulatory_bases_survive_the_workbook_and_storage(tmp_path):

@@ -215,7 +215,12 @@ def _bank(key: str, period_end: str) -> dict[str, Any]:
             "cet1_mda_headroom_bps": 600,
             "cet1_mda_headroom_verification_status": "unverified",
             "tangible_book_value": 80.0,
-            "net_income": 8.0,
+            "net_income": 9.0,
+            "ordinary_net_income": 8.0,
+            "ordinary_income_period_end": period_end,
+            "opening_tbv_date": str(int(period_end[:4]) - 1) + period_end[4:],
+            "avg_rotbv_pct": 10.0,
+            "rotbv_basis": "avg",
             "net_income_period": "FY",
             "cost_to_income_pct": 50.0,
         },
@@ -253,6 +258,7 @@ async def test_the_page_separates_peers_and_values_no_old_balance_sheet(tmp_path
         listed = (await client.get("/api/companies")).json()
         comps = (await client.get("/api/banks/comps")).json()
         export = await client.get("/api/banks/comps/export/xlsx")
+        scoped = await client.get("/api/banks/comps/export/xlsx?scope=followed")
         latest = (await client.get("/api/documents")).json()
         news = await client.get("/api/companies/gamma/news")
     followed = {c["source_key"] for c in listed["companies"]}
@@ -278,6 +284,10 @@ async def test_the_page_separates_peers_and_values_no_old_balance_sheet(tmp_path
         "verified",
         "unverified",
     )
+    scoped_sheet = openpyxl.load_workbook(io.BytesIO(scoped.content)).worksheets[0]
+    assert scoped_sheet["A3"].value == sheet["A3"].value
+    assert "Median" in scoped_sheet["A4"].value
+    assert comps["counts"]["rotbv_pct"] == comps["counts_followed"]["rotbv_pct"] == 1
     assert banks["acme"]["rotbv_pct"] == 10.0
     assert banks["gamma"]["rotbv_pct"] is None and banks["gamma"]["cost_to_income_pct"] == 50.0
     assert comps["medians"]["rotbv_pct"] == comps["medians_followed"]["rotbv_pct"] == 10.0
@@ -634,3 +644,54 @@ def test_rates_load_when_the_job_names_its_companies(settings, monkeypatch) -> N
     assert read_fx_rate(settings.market_db, "EUR", "USD") is not None
     # Known for today: not asked again by the next run of the same day.
     assert market_sync.sync_market_data(settings, source_keys=["alpha"])["fx_synced"] == 0
+
+
+def test_replacing_undated_supplement_invalidates_bank_comparison(tmp_path):
+    from filings_library.models import FormFamily
+
+    settings = _with_peer(tmp_path)
+    store = FilingsStore(settings.filings_data_dir / "filings.sqlite3")
+    try:
+        original = store.get_document("doc-acme-10k")
+        report = original.model_copy(
+            update=dict(
+                document_id="supplement",
+                external_id="supplement",
+                fiscal_period=None,
+                filing_date="undated",
+                form_family=FormFamily.FINANCIAL_STATEMENTS,
+            )
+        )
+        store.upsert_document(report)
+        write_bank_snapshot(store, "acme", _bank("acme", "2025-12-31"))
+        assert not stale_bank_snapshots(store, ["acme"])
+        store.replace_sections("supplement", store.get_sections("doc-acme-10k"))
+        assert stale_bank_snapshots(store, ["acme"]) == ["acme"]
+    finally:
+        store.close()
+
+
+def test_refreshing_facts_or_company_metadata_expires_the_bank_line(tmp_path):
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    try:
+        company = CompanyTarget(source_key="demo", ticker="DEMO", name="Example")
+        store.upsert_company(company)
+        store.upsert_company_facts("demo", 123, "a" * 64)
+
+        def snapshot():
+            write_bank_snapshot(store, "demo", _bank("demo", "2025-12-31"))
+            assert stale_bank_snapshots(store, ["demo"]) == []
+
+        snapshot()
+        store.upsert_company_facts("demo", 123, "b" * 64)
+        assert stale_bank_snapshots(store, ["demo"]) == ["demo"]
+        snapshot()
+        store.upsert_company(company.model_copy(update={"fy_end_month": 6}))
+        assert stale_bank_snapshots(store, ["demo"]) == ["demo"]
+        snapshot()
+        store.conn.execute(
+            "INSERT INTO financial_mappings(source_key,source_kind,template_kind,mapping_json,updated_at) VALUES('demo','databook_xlsx','bank','{}','2025-01-01')"
+        )
+        assert stale_bank_snapshots(store, ["demo"]) == ["demo"]
+    finally:
+        store.close()

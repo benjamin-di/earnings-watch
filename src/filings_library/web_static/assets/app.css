@@ -2074,6 +2074,11 @@ mark.proof-hit {
   background: var(--raised);
   font-weight: 600;
 }
+.bank-comps-reason {
+  max-width: 140px;
+  white-space: normal;
+  font-family: var(--sans);
+}
 
 /* Segment, product and region tables */
 .seg-block { margin: 0 0 24px; }

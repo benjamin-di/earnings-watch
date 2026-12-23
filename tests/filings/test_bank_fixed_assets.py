@@ -160,8 +160,8 @@ def test_missing_tree_cannot_turn_total_equity_into_ordinary_book(bank):
     bank.store.conn.execute("DELETE FROM filing_statement_trees")
     out = _read(bank)
     assert out["valuation_inputs"]["book_value"] is None
-    assert out["valuation_inputs"]["avg_roe_pct"] == 10
-    assert "Reported Equity" in next(r["formula"] for r in out["ratios"] if r["key"] == "roe_pct")
+    assert out["valuation_inputs"]["avg_roe_pct"] is None
+    assert not any(r["key"] == "roe_pct" for r in out["ratios"])
     assert not any(
         r["key"] in ("book_value", "tangible_book_value") and r["values"] for r in out["ratios"]
     )
@@ -234,3 +234,33 @@ Interim Consolidated Balance Sheet as of 30 September 2025 and 31 December 2024
     replace(text.replace("30 | 27", "30 | 26"))
     assert stale_bank_snapshots(bank.store, {"bank"}) == ["bank"]
     assert _read(bank)["valuation_inputs"]["bs_period"] == "FY2024"
+
+
+def test_future_profit_cannot_displace_a_completed_period(bank):
+    from datetime import date, timedelta
+
+    # Observation qualification allows seven days for reporting date variation.
+    future = date.today() + timedelta(days=1)
+    before = _read(bank)["valuation_inputs"]
+    bank.store.upsert_financial_observations(
+        [
+            dict(
+                source_key="bank",
+                statement="pnl",
+                metric_key="net_income",
+                label="Net income",
+                fiscal_year=future.year,
+                fiscal_period="FY",
+                duration="12M",
+                period_end=future.isoformat(),
+                basis="reported",
+                currency="EUR",
+                tier=1,
+                source_method="esef_json",
+                verification_status="verified",
+                value=500e6,
+                filed_date="2025-02-10",
+            )
+        ]
+    )
+    assert _read(bank)["valuation_inputs"] == before

@@ -854,6 +854,60 @@ class FilingsService:
                 logging.getLogger(__name__).exception("Bank equity unavailable for %s", resolved)
                 bank_bs_bridge = None
 
+        ordinary_income = None
+        if eff_template == "bank":
+            today = date.today().isoformat()
+            # A misdated future filing cannot displace a completed accounting period.
+            all_obs = [o for o in all_obs if str(o.get("period_end") or "") <= today]
+            if bank_bs_bridge:
+                bank_bs_bridge = {
+                    k: b
+                    for k, b in bank_bs_bridge.items()
+                    if str(b.get("period_end") or "") <= today
+                }
+        if (
+            bank_bs_bridge
+            and company
+            and company.fy_end_month == 12
+            and company.period_scheme == "calendar-q"
+        ):
+            from filings_library.supplemental_income import supplementary_income
+            from filings_library.workbook_income import workbook_income
+            from filings_library.interim_income import interim_income
+
+            latest = max(bank_bs_bridge.values(), key=lambda b: str(b.get("period_end") or ""))
+            currency = str(latest.get("currency") or "")
+            end = max(
+                [
+                    str(latest.get("period_end") or ""),
+                    *(
+                        str(o.get("period_end") or "")
+                        for o in all_obs
+                        if o["metric_key"]
+                        in (
+                            "net_income",
+                            "stockholders_equity",
+                            "total_assets",
+                            "net_interest_income",
+                        )
+                        and o.get("currency") == currency
+                    ),
+                ]
+            )
+            if (
+                currency
+                and len(end) == 10
+                and end[:4].isdigit()
+                and end[4:] in ("-03-31", "-06-30", "-09-30")
+                and end <= date.today().isoformat()
+            ):
+                ordinary_income = workbook_income(self._store, resolved, end, currency)
+                if ordinary_income is None:
+                    ordinary_income = interim_income(self._store, resolved, end, currency, all_obs)
+                ordinary_income = supplementary_income(
+                    self._store, resolved, end, currency, bank_bs_bridge, ordinary_income
+                )
+
         stmts = build_financial_statements(
             all_obs,
             periodicity=norm_periodicity,
@@ -861,7 +915,22 @@ class FilingsService:
             include_kpis=include_kpis,
             max_periods=bounded_periods,
             bank_bs_bridge=bank_bs_bridge,
+            ordinary_income=ordinary_income,
         )
+        inputs = stmts.get("valuation_inputs")
+        if inputs and inputs.get("template") == "bank":
+            from filings_library.bank_capital import prudential_inputs, reconcile_capital_rows
+
+            prudential_inputs(self._store, resolved, inputs)
+            if inputs.get("cet1_mda_headroom_bps") is not None and not inputs.get(
+                "cet1_mda_evidence"
+            ):
+                inputs["cet1_mda_evidence"] = dict(
+                    method="calculated",
+                    cet1_only=True,
+                    detail="CET1 less requirement only. Other capital tiers have not been reconciled.",
+                )
+            reconcile_capital_rows(stmts)
         return {
             "source_key": resolved,
             "ticker": company.ticker if company else "",

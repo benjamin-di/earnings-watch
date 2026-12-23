@@ -7,6 +7,15 @@ from collections.abc import Iterable
 from datetime import date
 from typing import Any
 
+from filings_library.bank_prudential import PRUDENTIAL_REPORTS, prudential_inputs
+
+__all__ = [
+    "PRUDENTIAL_REPORTS",
+    "attach_disclosures",
+    "prudential_inputs",
+    "reconcile_capital_rows",
+]
+
 # Require the issuer's dated statement, including the bucket adjustment if one is shown.
 _BUFFER = re.compile(
     r"\bmda buffer (\d)q(\d{2}) of (\d{1,4})\s*bps "
@@ -127,3 +136,60 @@ def attach_disclosures(
             obs["mda_evidence"] = matches[0]
         else:
             obs["mda_conflict"] = True
+
+
+def reconcile_capital_rows(statements: dict[str, Any]) -> None:
+    """Reflect a disclosure correction in the dated ratio table, including LTM aliases."""
+    inputs = statements["valuation_inputs"]
+    end = inputs.get("cet1_ratio_period_end")
+    if not end:
+        return
+    rows = statements["ratios"]
+    indexed = {r["key"]: r for r in rows}
+    periods = [
+        p
+        for p, cell in indexed.get("cet1_ratio_pct", {}).get("values", {}).items()
+        if cell.get("end") == end
+    ]
+    if not periods:
+        return
+    evidence = inputs.get("cet1_mda_evidence") or {}
+    if "cet1_mda_headroom_bps" not in indexed and inputs.get("cet1_mda_headroom_bps") is not None:
+        row = dict(
+            key="cet1_mda_headroom_bps",
+            label="CET1 MDA Headroom",
+            section="Capital & Funding",
+            format="bps",
+            unit="bps",
+            formula="Distance to distribution restrictions",
+            values={},
+        )
+        rows.append(row)
+        indexed[row["key"]] = row
+    for metric in ("cet1_ratio_pct", "cet1_capital", "cet1_mda_headroom_bps"):
+        if metric not in indexed:
+            continue
+        if metric == "cet1_capital" and (
+            end != inputs.get("bs_period_end") or inputs.get(metric) is None
+        ):
+            continue
+        cells = indexed[metric]["values"]
+        headroom = metric == "cet1_mda_headroom_bps"
+        for period in periods:
+            if cells.get(period, {}).get("end", end) != end:
+                continue
+            if inputs.get(metric) is None:
+                cells.pop(period, None)
+                continue
+            status = inputs.get(
+                "cet1_mda_headroom_verification_status"
+                if headroom
+                else "cet1_ratio_verification_status"
+            )
+            detail = evidence if headroom else inputs.get("cet1_scope_evidence") or {}
+            if not detail and metric == "cet1_capital":
+                continue
+            cell = cells.setdefault(period, dict(end=end, unit=indexed[metric].get("unit")))
+            cell.update(val=inputs[metric], verification_status=status)
+            if detail.get("detail"):
+                cell["formula"] = detail["detail"]

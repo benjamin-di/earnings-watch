@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
 
+from filings_library.ordinary_returns import annual_ordinary, equity_return, previous_year
+
 StatementKind = Literal["pnl", "bs", "cf", "capital", "kpi"]
 TemplateKind = Literal["corporate", "bank"]
 PeriodicityKind = Literal["combined", "annual", "quarterly"]
@@ -1022,6 +1024,7 @@ def build_financial_statements(
     max_interim_periods: int = 4,
     max_periods: int = 8,
     bank_bs_bridge: Mapping[str, Mapping[str, Any]] | None = None,
+    ordinary_income: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build standardized statements, KPIs, period metadata, and tie-out checks from observations."""
     resolved_template: TemplateKind = (
@@ -1299,6 +1302,7 @@ def build_financial_statements(
             template=resolved_template,
             periodicity=periodicity,
             bank_bs_bridge=bank_bs_bridge,
+            ordinary_income=ordinary_income,
         )
         if len(complete) == len(observations)
         else build_financial_statements(
@@ -1311,6 +1315,7 @@ def build_financial_statements(
             max_interim_periods=max_interim_periods,
             max_periods=max_periods,
             bank_bs_bridge=bank_bs_bridge,
+            ordinary_income=ordinary_income,
         )
     )
     inputs = analytics["valuation_inputs"] or {}
@@ -1635,6 +1640,7 @@ def build_ratios_and_valuation_inputs(
     template: TemplateKind,
     periodicity: PeriodicityKind = "combined",
     bank_bs_bridge: Mapping[str, Mapping[str, Any]] | None = None,
+    ordinary_income: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build multi-period analytical ratios, LTM column, and corporate EV/Net Debt/EBITDA inputs.
 
@@ -1642,9 +1648,27 @@ def build_ratios_and_valuation_inputs(
     """
     ltm_metrics, ltm_meta = compute_ltm_snapshot(winners)
 
+    if (
+        template == "bank"
+        and ordinary_income
+        and (not ltm_meta or ordinary_income["period_end"] > ltm_meta["period_end"])
+    ):
+        # Only the newer income bridge belongs to this LTM date. Do not move
+        # older aggregate flows into its column.
+        ltm_metrics = {}
+        end = ordinary_income["period_end"]
+        quarter = int(end[5:7]) // 3
+        ltm_meta = {
+            "label": "LTM",
+            "as_of_period": f"{end[:4]}-Q{quarter}",
+            "period_end": end,
+            "base_fy": f"FY{int(end[:4]) - 1}",
+            "ytd_duration": f"{quarter * 3}M",
+        }
+
     # Order periods for ratios: place LTM at the newest end matching selected_periods direction
     ratios_periods = list(selected_periods)
-    if ltm_metrics and ratios_periods:
+    if ltm_meta and ratios_periods:
         if len(ratios_periods) >= 2 and _period_sort_key(ratios_periods[0]) > _period_sort_key(
             ratios_periods[-1]
         ):
@@ -1883,27 +1907,21 @@ def build_ratios_and_valuation_inputs(
                 return v
             return all_collapsed_by_mp.get((mk, pk))
 
-        bv_stock: dict[str, float] = {}
-        tbv_stock: dict[str, float] = {}
+        ordinary: dict[str, Mapping[str, Any]] = {}
+        for (stmt, mk, fy, fp), obs in collapsed.items():
+            if stmt == "pnl" and mk == "net_income" and fp == "FY":
+                annual_profit = annual_ordinary(obs, collapsed.get(("pnl", "at1_coupon", fy, fp)))
+                if annual_profit:
+                    ordinary[format_period_key(fy, fp)] = annual_profit
+        if ordinary_income and ordinary_income["period_end"] == _end("LTM"):
+            ordinary["LTM"] = ordinary_income
+            if "LTM" not in ratios_periods:
+                ratios_periods.insert(0, "LTM")
         assets_stock: dict[str, float] = {}
         rwa_stock: dict[str, float] = {}
         loans_stock: dict[str, float] = {}
         for pk in all_stock_periods:
             b = _bridge_for(pk)
-            # Without an ownership breakdown, reported equity only supports a reported RoE.
-            bv_v = b.get("book_value") if bridge_map else _any_val("stockholders_equity", pk)
-            if isinstance(bv_v, (int, float)) and math.isfinite(bv_v) and bv_v > 0:
-                bv_stock[pk] = float(bv_v)
-            tbv_v = b.get("tangible_book_value")
-            if (
-                tbv_v is None
-                and b.get("book_value") is not None
-                and "unresolved_fixed_assets" not in b
-                and not b.get("missing_deductions")
-            ):
-                tbv_v = _any_val("tangible_equity", pk)
-            if isinstance(tbv_v, (int, float)) and math.isfinite(tbv_v) and tbv_v > 0:
-                tbv_stock[pk] = float(tbv_v)
             ta_v = _any_val("total_assets", pk)
             if ta_v is not None and ta_v > 0:
                 assets_stock[pk] = ta_v
@@ -2415,34 +2433,14 @@ def build_ratios_and_valuation_inputs(
                     "formula": "Issuer-reported APM",
                 }
 
-            # Annual / LTM flow-over-stock returns on AVERAGE balances (post-AT1 coupon when disclosed)
+            if p in ordinary:
+                for field, cells in (("book_value", roe_vals), ("tangible_book_value", rotbv_vals)):
+                    matched = equity_return(ordinary[p], bridge_map, field)
+                    if matched:
+                        cells[p] = matched
             if _is_annual_or_ltm(p):
                 ni = _val("net_income", p)
                 if ni is not None:
-                    at1_cpn = _val("at1_coupon", p)
-                    ord_ni = ni - abs(at1_cpn) if at1_cpn is not None else ni
-                    num_lbl = (
-                        "Ordinary Net Profit (post-AT1)" if at1_cpn is not None else "Net Profit"
-                    )
-                    avg_bv, bv_basis = _avg_stock(bv_stock, p)
-                    equity_label = "Book Value" if bridge_map else "Reported Equity"
-                    if avg_bv is not None and avg_bv > 0:
-                        roe_vals[p] = {
-                            "val": round(ord_ni / avg_bv * 100.0, 2),
-                            "unit": "%",
-                            "end": b_end,
-                            "basis": bv_basis,
-                            "formula": f"{num_lbl} / {'Avg' if bv_basis == 'avg' else 'EoP'} {equity_label}",
-                        }
-                    avg_tbv, tbv_basis = _avg_stock(tbv_stock, p)
-                    if avg_tbv is not None and avg_tbv > 0:
-                        rotbv_vals[p] = {
-                            "val": round(ord_ni / avg_tbv * 100.0, 2),
-                            "unit": "%",
-                            "end": b_end,
-                            "basis": tbv_basis,
-                            "formula": f"{num_lbl} / {'Avg' if tbv_basis == 'avg' else 'EoP'} TBV",
-                        }
                     avg_ta, ta_basis = _avg_stock(assets_stock, p)
                     if avg_ta is not None and avg_ta > 0:
                         roa_vals[p] = {
@@ -2555,9 +2553,7 @@ def build_ratios_and_valuation_inputs(
             "Return on Equity (RoE)",
             "Profitability & Efficiency",
             "pct",
-            "Ordinary Net Profit / Average Book Value"
-            if bridge_map
-            else "Net Profit / Average Reported Equity",
+            "Ordinary Net Profit / Average Book Value",
             roe_vals,
         )
         _add_ratio_row(
@@ -2903,8 +2899,26 @@ def build_ratios_and_valuation_inputs(
             cor_bps_latest = round(cor_bps_raw) if cor_bps_raw is not None else None
             cir_latest = _latest_aq(cir_comp_vals) or _latest_aq(apm_cir_vals)
             jaws_latest = _latest_aq(jaws_vals)
-            latest_rotbv_cell = rotbv_vals.get(latest_ni_period) if latest_ni_period else None
-            latest_roe_cell = roe_vals.get(latest_ni_period) if latest_ni_period else None
+            # A newer aggregate statement makes last year's ordinary profit ineligible.
+            target_end = max(
+                str(bs_end or ""),
+                _end(latest_ni_period) if latest_ni_period else "",
+                _end("LTM") if ltm_meta else "",
+            )
+            selected_income = ordinary_income or ordinary.get(latest_ni_period or "")
+            if selected_income and (
+                selected_income["period_end"] < target_end
+                or not selected_income.get("currency")
+                or selected_income["currency"] != latest_bridge.get("currency")
+                or not math.isfinite(selected_income["value"])
+            ):
+                selected_income = None
+            latest_rotbv_cell = latest_roe_cell = None
+            if selected_income and selected_income["period_end"] == bs_end:
+                latest_rotbv_cell = equity_return(
+                    selected_income, bridge_map, "tangible_book_value"
+                )
+                latest_roe_cell = equity_return(selected_income, bridge_map, "book_value")
             diluted_sh = _val("diluted_shares", latest_ni_period) if latest_ni_period else None
             if diluted_sh is None:
                 for p_cand in newest_first:
@@ -2947,6 +2961,7 @@ def build_ratios_and_valuation_inputs(
                 "cet1_ratio_period": cet1_ratio_period,
                 "cet1_ratio_period_end": cet1_ratio_period_end,
                 "cet1_ratio_verification_status": cet1_ratio_verification_status,
+                "cet1_verification_method": ratio_obs.get("verified_by"),
                 "cet1_ratio_estimated": bool(ratio_obs.get("estimate_evidence")),
                 "cet1_estimate_evidence": ratio_obs.get("estimate_evidence"),
                 "cet1_mda_evidence": headroom_evidence,
@@ -2961,9 +2976,20 @@ def build_ratios_and_valuation_inputs(
                 "operating_jaws_pp": jaws_latest,
                 "avg_roe_pct": float(latest_roe_cell["val"]) if latest_roe_cell else None,
                 "avg_rotbv_pct": float(latest_rotbv_cell["val"]) if latest_rotbv_cell else None,
-                "rotbv_basis": str(latest_rotbv_cell.get("basis") or "eop")
-                if latest_rotbv_cell
-                else "eop",
+                "rotbv_basis": "avg" if latest_rotbv_cell else None,
+                "ordinary_net_income": selected_income["value"] if selected_income else None,
+                "ordinary_income_period_end": selected_income["period_end"]
+                if selected_income
+                else None,
+                "ordinary_income_evidence": selected_income,
+                "opening_tbv_date": latest_rotbv_cell["opening"] if latest_rotbv_cell else None,
+                "opening_book_date": latest_roe_cell["opening"] if latest_roe_cell else None,
+                "income_warning": None
+                if selected_income
+                else "Comparable trailing profit after minority interests and AT1 distributions is unavailable.",
+                "return_warning": None
+                if latest_rotbv_cell or not selected_income
+                else "Tangible book requires comparable opening and closing balances one year apart.",
                 "diluted_shares": diluted_sh,
                 "net_income": latest_ni,
                 "net_income_period": latest_ni_period,
@@ -4473,10 +4499,12 @@ def compute_bank_valuation(
         and market_cap > 0
         and rep_ccy
     ):
-        if not mkt_ccy or mkt_ccy == rep_ccy:
+        if mkt_ccy == rep_ccy:
             converted_mcap = float(market_cap)
             applied_fx = 1.0
-        elif isinstance(fx_rate, (int, float)) and math.isfinite(fx_rate) and fx_rate > 0:
+        elif (
+            mkt_ccy and isinstance(fx_rate, (int, float)) and math.isfinite(fx_rate) and fx_rate > 0
+        ):
             converted_mcap = float(market_cap) * float(fx_rate)
             applied_fx = float(fx_rate)
         else:
@@ -4484,7 +4512,9 @@ def compute_bank_valuation(
 
     bv = valuation_inputs.get("book_value")
     tbv = valuation_inputs.get("tangible_book_value")
-    ni = valuation_inputs.get("net_income")
+    income_end = str(valuation_inputs.get("ordinary_income_period_end") or "")
+    opening = previous_year(income_end)
+    ni = valuation_inputs.get("ordinary_net_income") if opening else None
     cet1_cap = valuation_inputs.get("cet1_capital")
     foreseeable = valuation_inputs.get("foreseeable_distributions")
 
@@ -4500,26 +4530,22 @@ def compute_bank_valuation(
 
     p_to_bv = _ratio(converted_mcap, bv)
     p_to_tbv = _ratio(converted_mcap, tbv)
-    avg_roe = valuation_inputs.get("avg_roe_pct")
-    avg_rotbv = valuation_inputs.get("avg_rotbv_pct")
-    roe_pct = (
-        round(float(avg_roe), 2)
-        if isinstance(avg_roe, (int, float)) and math.isfinite(avg_roe)
-        else (
-            round(float(ni) / float(bv) * 100.0, 2)
-            if isinstance(ni, (int, float)) and isinstance(bv, (int, float)) and bv > 0
-            else None
-        )
-    )
-    rotbv_pct = (
-        round(float(avg_rotbv), 2)
-        if isinstance(avg_rotbv, (int, float)) and math.isfinite(avg_rotbv)
-        else (
-            round(float(ni) / float(tbv) * 100.0, 2)
-            if isinstance(ni, (int, float)) and isinstance(tbv, (int, float)) and tbv > 0
-            else None
-        )
-    )
+
+    def matched_return(metric: str, opening_field: str) -> float | None:
+        value = valuation_inputs.get(metric)
+        if (
+            ni is not None
+            and income_end == valuation_inputs.get("bs_period_end")
+            and opening == valuation_inputs.get(opening_field)
+            and isinstance(value, (float, int))
+            and math.isfinite(value)
+        ):
+            return round(value, 2)
+        return None
+
+    roe_pct = matched_return("avg_roe_pct", "opening_book_date")
+    rotbv_pct = matched_return("avg_rotbv_pct", "opening_tbv_date")
+    implied_coe_pct: float | None = None
     pe_ltm: float | None = None
     pe_ltm_nm = False
     if (
@@ -4530,24 +4556,10 @@ def compute_bank_valuation(
     ):
         if ni > 0:
             pe_ltm = round(converted_mcap / float(ni), 1)
+            # At zero growth the book denominator cancels. Round only the final yield.
+            implied_coe_pct = round(100 * float(ni) / converted_mcap, 2)
         else:
             pe_ltm_nm = True
-
-    implied_coe_pct: float | None = None
-    income_end = valuation_inputs.get("net_income_period_end")
-    balance_end = valuation_inputs.get("bs_period_end")
-    dates_match = "net_income_period_end" not in valuation_inputs or bool(
-        income_end and income_end == balance_end
-    )
-    if (
-        dates_match
-        and rotbv_pct is not None
-        and rotbv_pct > 0
-        and p_to_tbv is not None
-        and p_to_tbv > 0
-    ):
-        # g = 0% institutional baseline: Implied CoE = RoTBV / (P/TBV)
-        implied_coe_pct = round(rotbv_pct / p_to_tbv, 2)
 
     diluted_sh = valuation_inputs.get("diluted_shares")
     tbv_per_share: float | None = (
@@ -4644,12 +4656,22 @@ def compute_bank_valuation(
         "tbv_per_share": tbv_per_share,
         "roe_pct": roe_pct,
         "rotbv_pct": rotbv_pct,
-        "rotbv_basis": valuation_inputs.get("rotbv_basis") or "eop",
+        "rotbv_basis": valuation_inputs.get("rotbv_basis"),
         "net_income_period": valuation_inputs.get("net_income_period"),
         **{
             key: valuation_inputs.get(key)
             for key in (
                 "net_income_period_end",
+                "ordinary_net_income",
+                "ordinary_income_period_end",
+                "ordinary_income_evidence",
+                "opening_tbv_date",
+                "opening_book_date",
+                "income_warning",
+                "return_warning",
+                "cet1_scope",
+                "cet1_scope_evidence",
+                "cet1_verification_method",
                 "equity_evidence",
                 "cet1_ratio_basis",
                 "cet1_ratios_by_basis",

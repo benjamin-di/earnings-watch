@@ -14,7 +14,6 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from filings_library.bank_disclosures import REPORTS
 from filings_library.store import FilingsStore
 
 _META = "bank_snapshot:"
@@ -33,8 +32,18 @@ def _data_version(store: FilingsStore, source_key: str) -> str:
     """A digest of the company's figures and statements, the time of writing having whole seconds."""
     digest = hashlib.sha256()
     for query in (
-        REPORTS,
-        "SELECT id, metric_key, fiscal_year, fiscal_period, period_end, duration, basis, value, currency, tier,"
+        "SELECT name, ticker, sec_cik, fy_end_month, period_scheme FROM companies WHERE source_key=?",
+        "SELECT cik, facts_sha256 FROM company_facts WHERE source_key=?",
+        "SELECT signature, template_kind, updated_at FROM financial_mappings"
+        " WHERE source_key=? AND source_kind='databook_xlsx' ORDER BY signature",
+        "SELECT value FROM schema_meta WHERE key='release_receipts:' || ?",
+        # A workbook, an undated release or a regulatory report can change the numerator
+        # or capital basis independently of projected observations and statement trees.
+        "SELECT d.document_id, d.form_family, d.form_type, d.fiscal_period, d.filing_date,"
+        " d.period_end, d.adapter, d.external_id, d.source_mime, d.source_bytes, d.markdown_sha256, d.title,"
+        " (SELECT MAX(s.id) FROM sections s WHERE s.document_id=d.document_id)"
+        " FROM documents d WHERE d.source_key=? ORDER BY d.document_id",
+        "SELECT id, document_id, source_method, concept, statement, filed_date, metric_key, fiscal_year, fiscal_period, period_end, duration, basis, value, currency, tier,"
         " verification_status, updated_at FROM financial_observations WHERE source_key = ?"
         " ORDER BY id",
         # Replacing a report's sections gives them new IDs even if the XBRL tree is unchanged.

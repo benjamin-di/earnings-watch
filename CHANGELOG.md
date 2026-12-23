@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.57.0] - 2026-12-23
+
+### Added
+- Bank valuations now show the source and date of trailing ordinary earnings, opening tangible book dates and the number of eligible banks for each comparison median.
+- Capital disclosures distinguish regulatory and pro forma ratios, arithmetic reconciliation and holding companies without a group requirement. Where supported, headroom accounts for the tightest capital tier.
+
+### Fixed
+- P/E and zero-growth implied cost of equity use the same profit attributable to ordinary shareholders after AT1 distributions. The yield divides that profit by market capitalization in the reporting currency. Missing or nonpositive earnings leave the yield blank.
+- Equity returns require comparable balances one year apart. Interim PDF balance sheets match comparative dates by column position.
+- The comparison workbook respects the selected scope and preserves withheld values, sources and medians.
+
 ## [0.56.0] - 2026-12-23
 
 ### Added

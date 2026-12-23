@@ -382,14 +382,6 @@ async def _library_targets_payload(settings, directory, *, schema_version: int =
 
 # A year's balance sheet is replaced within some four months of the next year end.
 _OUTDATED_AFTER_DAYS = 500
-_VALUATION_COLUMNS = (
-    "p_to_tbv",
-    "p_to_bv",
-    "rotbv_pct",
-    "pe_ltm",
-    "implied_coe_pct",
-    "total_shareholder_yield_pct",
-)
 
 
 def _is_outdated(period_end: str, today: date | None = None) -> bool:
@@ -398,6 +390,27 @@ def _is_outdated(period_end: str, today: date | None = None) -> bool:
     except ValueError:
         return False
     return age.days > _OUTDATED_AFTER_DAYS
+
+
+def _current_bank_valuation(val: dict | None) -> dict | None:
+    """Apply the same age limits to the company page, comparison and export."""
+    if not val:
+        return val
+    if _is_outdated(str(val.get("bs_period_end") or "")):
+        val.update(dict.fromkeys(("p_to_tbv", "p_to_bv", "roe_pct", "rotbv_pct")))
+        val["return_warning"] = "Book value is more than 500 days old."
+    if _is_outdated(str(val.get("ordinary_income_period_end") or "")):
+        val.update(
+            pe_ltm=None,
+            pe_ltm_nm=False,
+            implied_coe_pct=None,
+            rotbv_pct=None,
+            roe_pct=None,
+            income_warning="Ordinary earnings are more than 500 days old.",
+        )
+    if _is_outdated(str(val.get("cet1_ratio_period_end") or "")):
+        val.update(cet1_ratio_pct=None, cet1_mda_headroom_bps=None)
+    return val
 
 
 def _merge_companies(follows: list[dict], *, show_holdings: bool) -> list[dict]:
@@ -2706,7 +2719,11 @@ def create_app(
                         )
             except Exception:
                 valuation = None
-            payload["valuation"] = valuation
+            payload["valuation"] = (
+                _current_bank_valuation(valuation)
+                if valuation and valuation.get("template") == "bank"
+                else valuation
+            )
             return JSONResponse(payload, status_code=200, headers=API_SECURITY_HEADERS)
 
         async def _build_bank_comps_payload(subject):
@@ -2807,13 +2824,11 @@ def create_app(
                     buyback_fx_rate=bb_fx,
                     buyback_label=bb_lbl,
                 )
+                val = _current_bank_valuation(val)
                 if not val:
                     continue
                 warn_msgs = bank["warnings"]
                 outdated = _is_outdated(str(val_inputs.get("bs_period_end") or ""))
-                if outdated:
-                    # Today's price against a balance sheet from years ago is not a valuation.
-                    val = {**val, **dict.fromkeys(_VALUATION_COLUMNS)}
                 rows.append(
                     {
                         "source_key": sk,
@@ -2826,7 +2841,7 @@ def create_app(
                         "p_to_tbv": val.get("p_to_tbv"),
                         "p_to_bv": val.get("p_to_bv"),
                         "rotbv_pct": val.get("rotbv_pct"),
-                        "rotbv_basis": val.get("rotbv_basis") or "eop",
+                        "rotbv_basis": val.get("rotbv_basis"),
                         "pe_ltm": val.get("pe_ltm"),
                         "pe_ltm_nm": bool(val.get("pe_ltm_nm")),
                         "implied_coe_pct": val.get("implied_coe_pct"),
@@ -2852,8 +2867,19 @@ def create_app(
                             key: val.get(key)
                             for key in (
                                 "net_income_period_end",
+                                "ordinary_net_income",
+                                "ordinary_income_period_end",
+                                "ordinary_income_evidence",
+                                "opening_tbv_date",
+                                "income_warning",
+                                "return_warning",
+                                "intangibles_carried_from",
+                                "cet1_scope",
+                                "cet1_scope_evidence",
+                                "cet1_verification_method",
                                 "bs_period_end",
                                 "equity_evidence",
+                                "equity_warning",
                                 "cet1_ratio_basis",
                                 "cet1_ratios_by_basis",
                                 "cet1_mda_evidence",
@@ -2881,18 +2907,20 @@ def create_app(
                 "npl_ratio_pct",
             )
 
-            def _medians(group: list[dict[str, Any]]) -> dict[str, float | None]:
-                out: dict[str, float | None] = {}
+            def _statistics(group: list[dict[str, Any]], suffix: str = "") -> dict:
+                medians: dict[str, float | None] = {}
+                counts: dict[str, int] = {}
                 for col in metric_cols:
-                    vals = [float(r[col]) for r in group if isinstance(r.get(col), (int, float))]
-                    out[col] = round(float(median(vals)), 2) if vals else None
-                return out
+                    values = [float(r[col]) for r in group if isinstance(r.get(col), (int, float))]
+                    medians[col] = round(float(median(values)), 2) if values else None
+                    counts[col] = len(values)
+                return {"medians" + suffix: medians, "counts" + suffix: counts}
 
             return {
                 "banks": rows,
                 "count": len(rows),
-                "medians": _medians(rows),
-                "medians_followed": _medians([r for r in rows if r["followed"]]),
+                **_statistics(rows),
+                **_statistics([r for r in rows if r["followed"]], "_followed"),
             }
 
         async def api_bank_comps(request):
@@ -2930,6 +2958,12 @@ def create_app(
                     status_code=503,
                     headers=API_SECURITY_HEADERS,
                 )
+            if request.query_params.get("scope", "").strip().lower() == "followed":
+                payload["scope"] = "followed"
+                payload["banks"] = [b for b in payload["banks"] if b["followed"]]
+                payload["count"] = len(payload["banks"])
+                payload["medians"] = payload["medians_followed"]
+                payload["counts"] = payload["counts_followed"]
             xlsx_bytes = await asyncio.to_thread(build_bank_comps_xlsx, payload)
             return Response(
                 content=xlsx_bytes,

@@ -432,7 +432,7 @@ ACME GROUP INC. Annual Report 2025     104
         period_end="2025-12-31",
     )
     assert tree is not None
-    assert tree["extractor_version"] == "pdf-layout-10"
+    assert tree["extractor_version"] == "pdf-layout-11"
     bs = tree["statements"]["bs"]
     by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
 
@@ -921,3 +921,165 @@ II    NOTES TO THE HISTORICAL FINANCIAL INFORMATION
     assert stitched["periods"] == ["FY2025", "FY2024", "FY2023", "FY2022"]
     assert stitched["period_meta"]["FY2024"]["document_id"] == "doc-ar-2025"
     assert stitched["period_meta"]["FY2023"]["document_id"] == "doc-hkex-offering-test"
+
+
+_SYNTHETIC_BANK_BS_BODY = """\
+ASSETS
+Cash and balances at central banks                        10,000           12,000            9,000
+Loans and advances to customers                           90,000           84,000           79,000
+TOTAL ASSETS                                             100,000           96,000           88,000
+LIABILITIES
+Deposits from customers                                   82,000           79,000           73,000
+Debt securities issued                                     8,000            8,000            7,000
+TOTAL LIABILITIES                                         90,000           87,000           80,000
+EQUITY
+Share capital                                              4,000            4,000            4,000
+Reserves and retained earnings                             6,000            5,000            4,000
+TOTAL EQUITY                                              10,000            9,000            8,000
+TOTAL LIABILITIES AND EQUITY                             100,000           96,000           88,000
+"""
+
+
+def test_pdf_interim_bs_three_column_x_aligned_layouts() -> None:
+    """3-col interim bank BS with multi-date title: 9M stacked, 1H mixed, and 1Q 2-digit year."""
+    layouts = [
+        (
+            "9M",
+            "2026-11-05",
+            "2026-09-30",
+            """<!-- page: 30 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                AS AT 30 SEPTEMBER 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                      30 September     31 December    30 September
+                                                              2026            2025            2025
+"""
+            + _SYNTHETIC_BANK_BS_BODY,
+            ["2026-09-30", "2025-12-31", "2025-09-30"],
+        ),
+        (
+            "1H",
+            "2026-08-05",
+            "2026-06-30",
+            """<!-- page: 29 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                    AS AT 30 JUNE 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                                       31 December
+                                                      30 June 2026            2025    30 June 2025
+"""
+            + _SYNTHETIC_BANK_BS_BODY,
+            ["2026-06-30", "2025-12-31", "2025-06-30"],
+        ),
+        (
+            "1Q",
+            "2026-05-15",
+            "2026-03-31",
+            """<!-- page: 25 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                   AS AT 31 MARCH 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                                       31 December
+                                                       31 March 26            2025   31 March 2025
+"""
+            + _SYNTHETIC_BANK_BS_BODY,
+            ["2026-03-31", "2025-12-31", "2025-03-31"],
+        ),
+    ]
+
+    for tag, filing_date, period_end, page_text, expected_ends in layouts:
+        tree = extract_pdf_statement_tree(
+            [("page:25", page_text)],
+            document_id=f"doc-bank-{tag}",
+            source_key="example-bank",
+            form_type="Interim Report",
+            form_family="interim_report",
+            filing_date=filing_date,
+            period_end=period_end,
+            fy_end_month=12,
+        )
+        assert tree is not None, f"{tag} failed to extract"
+        bs = tree["statements"]["bs"]
+        by_concept = {r["concept"]: r for r in bs["rows"] if not r["is_abstract"]}
+
+        # Every balanced row must pair col 1 (middle) with 2025-12-31 and col 2 (right) with prior interim
+        assert [(v["end"], v["val"]) for v in by_concept["pdf:bs:total_assets"]["values"]] == list(
+            zip(expected_ends, [100_000_000.0, 96_000_000.0, 88_000_000.0], strict=True)
+        ), f"{tag} total_assets dates/values mismatch"
+        assert [
+            (v["end"], v["val"]) for v in by_concept["pdf:bs:total_liabilities"]["values"]
+        ] == list(zip(expected_ends, [90_000_000.0, 87_000_000.0, 80_000_000.0], strict=True)), (
+            f"{tag} total_liabilities dates/values mismatch"
+        )
+        assert [(v["end"], v["val"]) for v in by_concept["pdf:bs:total_equity"]["values"]] == list(
+            zip(expected_ends, [10_000_000.0, 9_000_000.0, 8_000_000.0], strict=True)
+        ), f"{tag} total_equity dates/values mismatch"
+
+
+def test_pdf_interim_bs_ambiguous_headers_fail_closed() -> None:
+    """Ambiguous or missing column date headers must fail closed instead of guessing from titles."""
+    ambiguous_pages = [
+        # 1. Multi-date title only, no column header years
+        """<!-- page: 25 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                AS AT 30 SEPTEMBER 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+"""
+        + _SYNTHETIC_BANK_BS_BODY,
+        # 2. Middle column missing its stacked day-month header
+        """<!-- page: 29 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                    AS AT 30 JUNE 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                      30 June 2026            2025    30 June 2025
+"""
+        + _SYNTHETIC_BANK_BS_BODY,
+        # 3. Stacked day-month misaligned over an inline-dated column instead of the bare year
+        """<!-- page: 29 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                    AS AT 30 JUNE 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                      31 December
+                                                      30 June 2026            2025    30 June 2025
+"""
+        + _SYNTHETIC_BANK_BS_BODY,
+        # 4. Three bare years with a repeated year but only two stacked day-months (middle uncovered)
+        """<!-- page: 30 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                AS AT 30 SEPTEMBER 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                      30 September                    31 December
+                                                              2026            2025            2025
+"""
+        + _SYNTHETIC_BANK_BS_BODY,
+        # 5. Stacked day-month floating equidistant between two unresolved columns
+        """<!-- page: 30 -->
+                                    EXAMPLE COMMERCIAL BANK
+                   INTERIM CONDENSED CONSOLIDATED BALANCE SHEET
+                AS AT 30 SEPTEMBER 2026 AND 2025 AND 31 DECEMBER 2025
+                                                                                      thousand EUR
+                                                      30 September         31 December
+                                                              2026      2025           2025
+"""
+        + _SYNTHETIC_BANK_BS_BODY,
+    ]
+
+    for idx, page_text in enumerate(ambiguous_pages):
+        tree = extract_pdf_statement_tree(
+            [("page:25", page_text)],
+            document_id=f"doc-ambig-{idx}",
+            source_key="example-bank",
+            form_type="Interim Report",
+            form_family="interim_report",
+            filing_date="2026-11-05",
+            period_end="2026-09-30",
+            fy_end_month=12,
+        )
+        assert tree is None, f"ambiguous case {idx + 1} should have failed closed"

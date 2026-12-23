@@ -1470,6 +1470,7 @@ export function renderBankCompsScatterSvg(banks, width = 680) {
     pts.map((p) => ({ cx: xFor(p.rotbv_pct), cy: yFor(p.p_to_tbv), label: p.ticker || p.source_key, first: p.followed === true })),
     { left: padL, right: W - 2, top: 2, bottom: H - padB + 6 }
   );
+  const omittedCount = (Array.isArray(banks) ? banks.length : 0) - pts.length;
   const dotsHtml = pts
     .map((p, i) => {
       const cx = xFor(p.rotbv_pct);
@@ -1478,7 +1479,31 @@ export function renderBankCompsScatterSvg(banks, width = 680) {
       const name = spot
         ? `<text x="${spot.x.toFixed(1)}" y="${spot.y.toFixed(1)}" text-anchor="${spot.anchor}" fill="var(--ink)" font-size="10.5" font-weight="600">${esc(p.ticker || p.source_key)}</text>`
         : "";
-      const tip = `${p.name} (${p.ticker}): P/TBV ${p.p_to_tbv.toFixed(2)}x · RoTBV ${p.rotbv_pct.toFixed(1)}%${p.implied_coe_pct != null ? ` · Implied CoE ${p.implied_coe_pct.toFixed(1)}%` : ""}`;
+      const tbvNote = p.intangibles_carried_from ? ` (intangibles ${p.intangibles_carried_from})` : "";
+      const rotbvNote = p.opening_tbv_date && p.bs_period_end ? ` (${p.opening_tbv_date}→${p.bs_period_end})` : "";
+      const incDate = ordinaryIncomeDate(p);
+      const coePart =
+        p.implied_coe_pct != null
+          ? `Implied CoE (g=0%, full payout) ${p.implied_coe_pct.toFixed(1)}%${incDate ? ` (${incDate})` : ""}`
+          : p.pe_ltm_nm
+            ? `Implied CoE n/m (${p.income_warning || "non-positive ordinary earnings"})`
+            : p.income_warning
+              ? `Implied CoE withheld (${p.income_warning})`
+              : "";
+      const cet1Part =
+        p.cet1_scope === "not_applicable" && p.cet1_ratio_pct == null
+          ? "CET1 N/A"
+          : p.cet1_ratio_pct != null
+            ? `CET1 ${p.cet1_ratio_pct.toFixed(2)}% (${cet1Source(p)})`
+            : "";
+      const tip = [
+        `${p.name} (${p.ticker}): P/TBV ${p.p_to_tbv.toFixed(2)}x${tbvNote}`,
+        `RoTBV ${p.rotbv_pct.toFixed(1)}%${rotbvNote}`,
+        coePart,
+        cet1Part,
+      ]
+        .filter(Boolean)
+        .join(" · ");
       return `<g class="bank-scatter-pt" data-comps-open="${esc(p.source_key)}">
         <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5" fill="var(--accent)"><title>${esc(tip)}</title></circle>
         ${name}
@@ -1490,7 +1515,7 @@ export function renderBankCompsScatterSvg(banks, width = 680) {
     <div class="fin-chart-card bank-comps-card">
       <div class="fin-chart-head">
         <strong>P / TBV vs. RoTBV Regression (${pts.length} Banks)</strong>
-        <span class="doc-sub">X-axis: RoTBV (%) · Y-axis: P / TBV (x) · Dashed: OLS fit · Click ticker to open</span>
+        <span class="doc-sub">X-axis: avg RoTBV (%) · Y-axis: P / TBV (x) · Dashed: OLS fit · Click ticker to open${omittedCount > 0 ? ` · ${omittedCount} omitted (missing avg RoTBV or P/TBV)` : ""}</span>
       </div>
       <svg class="bank-comps-scatter-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Bank P/TBV vs RoTBV scatter plot">
         ${gridHtml}
@@ -1502,21 +1527,73 @@ export function renderBankCompsScatterSvg(banks, width = 680) {
   `;
 }
 
+function evidenceLinkHtml(evidence, label = "Source") {
+  if (!evidence || typeof evidence !== "object" || !evidence.document_id) return "";
+  const locAttr = evidence.locator ? ` data-jump-locator="${esc(evidence.locator)}"` : "";
+  const titleAttr = evidence.detail ? ` title="${esc(evidence.detail)}"` : "";
+  return `<button type="button" class="result-release" data-jump-doc="${esc(evidence.document_id)}"${locAttr}${titleAttr}>${esc(label)}</button>`;
+}
+
+function cet1VerificationLabel(row) {
+  if (row?.cet1_scope === "not_applicable") return "N/A";
+  const status = row?.cet1_ratio_verification_status;
+  const method = row?.cet1_verification_method;
+  if (status === "mismatch" || status === "unverified") return status;
+  if (method === "arithmetic") return "Reconciled";
+  if (method === "filed_xbrl") return "Filed XBRL";
+  return status || "unverified";
+}
+
+function cet1ScopeLabel(scope) {
+  return { regulatory: "regulatory", pro_forma: "pro forma", reported: "reported", not_applicable: "N/A" }[scope] || "";
+}
+
 function cet1Source(row) {
+  if (row?.cet1_scope === "not_applicable") {
+    return row?.cet1_scope_evidence?.detail || "Not applicable";
+  }
   const date = row.cet1_ratio_period_end || row.cet1_ratio_period || "Date unavailable";
+  const scopeLbl = cet1ScopeLabel(row.cet1_scope);
   const bases = row.cet1_ratios_by_basis || {};
   const labels = { phased_in: "phased in", fully_implemented: "fully implemented" };
   const basis = labels[row.cet1_ratio_basis];
   const other = Object.entries(labels).filter(([key]) => key !== row.cet1_ratio_basis && bases[key] != null)
     .map(([key, label]) => `${Number(bases[key]).toFixed(2)}% ${label}`);
-  return [date, basis, ...other, row.cet1_ratio_estimated ? "estimated" : "", row.cet1_ratio_verification_status || "unverified"].filter(Boolean).join(" · ");
+  return [
+    date,
+    scopeLbl,
+    basis,
+    ...other,
+    row.cet1_ratio_estimated ? "estimated" : "",
+    cet1VerificationLabel(row),
+  ].filter(Boolean).join(" · ");
+}
+
+function ordinaryIncomeDate(row) {
+  // Legacy payloads lacked the field altogether. A null date explicitly withholds earnings.
+  if ("ordinary_income_period_end" in row) return row.ordinary_income_period_end || "";
+  return row.net_income_period_end || row.net_income_period || "";
 }
 
 function mdaSource(row) {
+  if (row?.cet1_scope === "not_applicable" && row?.cet1_mda_headroom_bps == null) {
+    return row?.cet1_scope_evidence?.detail || "Not applicable";
+  }
   const evidence = row.cet1_mda_evidence;
   const status = row.cet1_mda_headroom_verification_status || "unverified";
-  const gap = evidence?.at1_gap_bps ? ` · ${evidence.at1_gap_bps} bp AT1 gap` : "";
-  return evidence ? `Issuer-reported · ${status}${gap}` : `Calculated · ${status}`;
+  const methodLbl =
+    evidence?.method === "calculated"
+      ? "Calculated"
+      : evidence?.method === "reported"
+        ? "Issuer-reported"
+        : evidence
+          ? "Issuer-reported"
+          : "Calculated";
+  const gap = evidence?.at1_gap_bps && evidence.method !== "calculated"
+    ? `${evidence.at1_gap_bps} bp AT1 gap`
+    : "";
+  const detail = evidence?.detail || "";
+  return [methodLbl, status, gap, detail].filter(Boolean).join(" · ");
 }
 
 export function renderBankCompsPaneHtml({
@@ -1539,6 +1616,10 @@ export function renderBankCompsPaneHtml({
   const onlyFollowed = hasPeers && scope === "followed";
   const banks = onlyFollowed ? allBanks.filter((b) => b.followed !== false) : allBanks;
   const medians = onlyFollowed ? data?.medians_followed || {} : data?.medians || {};
+  const counts = onlyFollowed ? data?.counts_followed || {} : data?.counts || {};
+  const exportHref = onlyFollowed
+    ? "/api/banks/comps/export/xlsx?scope=followed"
+    : "/api/banks/comps/export/xlsx";
   if (!banks.length) {
     return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">No bank issuers with financial data in your authorized coverage yet.</div>`;
   }
@@ -1559,48 +1640,111 @@ export function renderBankCompsPaneHtml({
   });
 
   const cols = [
-    { key: "ticker", lbl: "Bank", fmt: "bank" },
-    { key: "p_to_tbv", lbl: "P/TBV", fmt: "mult" },
-    { key: "rotbv_pct", lbl: "RoTBV", fmt: "pct1" },
-    { key: "pe_ltm", lbl: "P/E", fmt: "pe" },
-    { key: "implied_coe_pct", lbl: "Imp. CoE", fmt: "pct1" },
-    { key: "total_shareholder_yield_pct", lbl: "Total Yield", fmt: "pct2" },
-    { key: "cet1_ratio_pct", lbl: "CET1", fmt: "pct2" },
-    { key: "cet1_mda_headroom_bps", lbl: "MDA Hdrm", fmt: "sbps" },
-    { key: "cost_to_income_pct", lbl: "C/I", fmt: "pct1" },
-    { key: "operating_jaws_pp", lbl: "Jaws", fmt: "pp" },
-    { key: "cost_of_risk_bps", lbl: "CoR", fmt: "bps" },
-    { key: "npl_ratio_pct", lbl: "NPL", fmt: "pct2" },
+    { key: "ticker", lbl: "Bank", fmt: "bank", tip: "Bank issuer and balance sheet period" },
+    { key: "p_to_tbv", lbl: "P/TBV", fmt: "mult", tip: "Price / Tangible Book Value" },
+    { key: "rotbv_pct", lbl: "RoTBV", fmt: "pct1", tip: "Return on opening/closing average Tangible Book Value" },
+    { key: "pe_ltm", lbl: "P/E", fmt: "pe", tip: "Price / trailing ordinary earnings" },
+    { key: "implied_coe_pct", lbl: "Imp. CoE", fmt: "pct1", tip: "Zero-growth, full-payout implied cost of equity (ordinary trailing earnings / market cap)" },
+    { key: "total_shareholder_yield_pct", lbl: "Total Yield", fmt: "pct2", tip: "Dividend + buyback yield" },
+    { key: "cet1_ratio_pct", lbl: "CET1", fmt: "pct2", tip: "CET1 ratio (date, scope, basis, verification)" },
+    { key: "cet1_mda_headroom_bps", lbl: "MDA Hdrm", fmt: "sbps", tip: "CET1 headroom over MDA requirement" },
+    { key: "cost_to_income_pct", lbl: "C/I", fmt: "pct1", tip: "Cost / Income ratio" },
+    { key: "operating_jaws_pp", lbl: "Jaws", fmt: "pp", tip: "Operating Jaws (OpInc YoY − OpEx YoY)" },
+    { key: "cost_of_risk_bps", lbl: "CoR", fmt: "bps", tip: "Cost of Risk (bps)" },
+    { key: "npl_ratio_pct", lbl: "NPL", fmt: "pct2", tip: "Non-Performing Loans ratio" },
   ];
 
-  const fmtCell = (val, fmt, row = null, key = "") => {
-    if (fmt === "pe" && val == null && row?.pe_ltm_nm) return `<td class="fin-num">n/m</td>`;
-    if (val == null || !Number.isFinite(Number(val))) return `<td class="fin-num">—</td>`;
-    const n = Number(val);
-    if (fmt === "mult") return `<td class="fin-num">${n.toFixed(2)}x</td>`;
-    if (fmt === "pe") return `<td class="fin-num">${n.toFixed(1)}x</td>`;
-    if (fmt === "pct1") return `<td class="fin-num">${n.toFixed(1)}%</td>`;
-    if (key === "cet1_ratio_pct") {
-      return `<td class="fin-num">${n.toFixed(2)}%<div class="xbrl-sub">${esc(cet1Source(row))}</div></td>`;
+  const fmtCell = (val, fmt, row = null, key = "", count = null) => {
+    const countSub =
+      !row && count != null && Number.isFinite(Number(count))
+        ? `<div class="xbrl-sub">n=${Math.round(Number(count))}</div>`
+        : "";
+    if (row && key === "cet1_ratio_pct" && row.cet1_scope === "not_applicable" && (val == null || !Number.isFinite(Number(val)))) {
+      const naReason = row.cet1_scope_evidence?.detail || "Not applicable";
+      return `<td class="fin-num">N/A<div class="xbrl-sub bank-comps-reason">${esc(naReason)}</div></td>`;
     }
-    if (fmt === "pct2") return `<td class="fin-num">${n.toFixed(2)}%</td>`;
-    if (fmt === "bps") return `<td class="fin-num">${Math.round(n)} bps</td>`;
+    if (row && key === "cet1_mda_headroom_bps" && row.cet1_scope === "not_applicable" && (val == null || !Number.isFinite(Number(val)))) {
+      return `<td class="fin-num">N/A</td>`;
+    }
+    if (row && key === "pe_ltm" && val == null && row.pe_ltm_nm) {
+      const reason = row.income_warning || "Non-positive earnings";
+      return `<td class="fin-num">n/m<div class="xbrl-sub bank-comps-reason">${esc(reason)}</div></td>`;
+    }
+    if (row && key === "implied_coe_pct" && (val == null || !Number.isFinite(Number(val)))) {
+      const disp = row.pe_ltm_nm ? "n/m" : "—";
+      const reason = row.income_warning || (row.pe_ltm_nm ? "Non-positive earnings" : "");
+      return `<td class="fin-num">${disp}${reason ? `<div class="xbrl-sub bank-comps-reason">${esc(reason)}</div>` : ""}</td>`;
+    }
+    if (row && key === "rotbv_pct" && (val == null || !Number.isFinite(Number(val)))) {
+      const reason = row.return_warning || "";
+      return `<td class="fin-num">—${reason ? `<div class="xbrl-sub bank-comps-reason">${esc(reason)}</div>` : ""}</td>`;
+    }
+    if (row && key === "pe_ltm" && (val == null || !Number.isFinite(Number(val)))) {
+      const reason = row.income_warning || "";
+      return `<td class="fin-num">—${reason ? `<div class="xbrl-sub bank-comps-reason">${esc(reason)}</div>` : ""}</td>`;
+    }
+    if (val == null || !Number.isFinite(Number(val))) return `<td class="fin-num">—${countSub}</td>`;
+    const n = Number(val);
+    if (fmt === "mult") {
+      const sub = row?.intangibles_carried_from
+        ? `<div class="xbrl-sub">Intang. ${esc(row.intangibles_carried_from)}</div>`
+        : countSub;
+      return `<td class="fin-num">${n.toFixed(2)}x${sub}</td>`;
+    }
+    if (fmt === "pe") {
+      const incDate = row ? ordinaryIncomeDate(row) : "";
+      const tip = row
+        ? [incDate ? `Ord. income ${incDate}` : "", row.ordinary_income_evidence?.detail || ""].filter(Boolean).join(" · ")
+        : "";
+      return `<td class="fin-num"${tip ? ` title="${esc(tip)}"` : ""}>${n.toFixed(1)}x${countSub}</td>`;
+    }
+    if (fmt === "pct1") {
+      if (row && key === "implied_coe_pct") {
+        const incDate = ordinaryIncomeDate(row);
+        const tip = [
+          "Zero-growth, full-payout (ordinary trailing earnings / mkt cap)",
+          incDate ? `Ord. income ${incDate}` : "",
+          row.ordinary_income_evidence?.detail || "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<td class="fin-num" title="${esc(tip)}">${n.toFixed(1)}%</td>`;
+      }
+      if (row && key === "rotbv_pct") {
+        const tip =
+          row.opening_tbv_date && row.bs_period_end
+            ? `Avg TBV ${row.opening_tbv_date}→${row.bs_period_end}`
+            : "";
+        return `<td class="fin-num"${tip ? ` title="${esc(tip)}"` : ""}>${n.toFixed(1)}%</td>`;
+      }
+      return `<td class="fin-num">${n.toFixed(1)}%${countSub}</td>`;
+    }
+    if (key === "cet1_ratio_pct") {
+      const sub = row ? `<div class="xbrl-sub">${esc(cet1Source(row))}</div>` : countSub;
+      const tip = row
+        ? [row.cet1_scope_evidence?.detail || "", row.cet1_estimate_evidence?.detail || ""].filter(Boolean).join(" · ")
+        : "";
+      return `<td class="fin-num"${tip ? ` title="${esc(tip)}"` : ""}>${n.toFixed(2)}%${sub}</td>`;
+    }
+    if (fmt === "pct2") return `<td class="fin-num">${n.toFixed(2)}%${countSub}</td>`;
+    if (fmt === "bps") return `<td class="fin-num">${Math.round(n)} bps${countSub}</td>`;
     if (fmt === "sbps") {
       const cls = n >= 0 ? " fin-num-pos" : " fin-num-neg";
-      const sub = row ? `<div class="xbrl-sub">${esc(mdaSource(row))}</div>` : "";
+      const sub = row ? `<div class="xbrl-sub">${esc(mdaSource(row))}</div>` : countSub;
       return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${Math.round(n)} bps${sub}</td>`;
     }
     if (fmt === "pp") {
       const cls = n > 0 ? " fin-num-pos" : n < 0 ? " fin-num-neg" : "";
-      return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${n.toFixed(1)} pp</td>`;
+      return `<td class="fin-num${cls}">${n > 0 ? "+" : ""}${n.toFixed(1)} pp${countSub}</td>`;
     }
-    return `<td class="fin-num">${esc(String(val))}</td>`;
+    return `<td class="fin-num">${esc(String(val))}${countSub}</td>`;
   };
 
   const thead = cols
     .map((c) => {
       const arrow = sortKey === c.key ? (sortDir === "desc" ? " ↓" : " ↑") : "";
-      return `<th><button type="button" class="fin-sort-btn" data-comps-sort="${esc(c.key)}">${esc(c.lbl)}${arrow}</button></th>`;
+      const tipAttr = c.tip ? ` title="${esc(c.tip)}"` : "";
+      return `<th${tipAttr}><button type="button" class="fin-sort-btn" data-comps-sort="${esc(c.key)}">${esc(c.lbl)}${arrow}</button></th>`;
     })
     .join("");
 
@@ -1613,6 +1757,11 @@ export function renderBankCompsPaneHtml({
         warnCnt > 0
           ? ` <span class="badge warn bank-comps-warn-badge" title="${esc(warnTitle)}">⚠ ${warnCnt}</span>`
           : "";
+      const incDateEnd = ordinaryIncomeDate(b);
+      const dateNote =
+        incDateEnd && b.bs_period_end && incDateEnd !== b.bs_period_end
+          ? `<div class="xbrl-sub">Book ${esc(b.bs_period_end)} · Ord. inc. ${esc(incDateEnd)}</div>`
+          : "";
       return `
       <tr>
         <td>
@@ -1620,12 +1769,11 @@ export function renderBankCompsPaneHtml({
             <strong>${esc(b.ticker || b.source_key)}</strong>
           </button>${warnBadge}${
             b.outdated
-              ? ` <span class="badge warn" title="Its newest balance sheet here is over 16 months old, so no valuation is shown.">Old figures</span>`
+              ? ` <span class="badge warn" title="The balance sheet is over 500 days old. Book multiples and equity returns are withheld.">Old figures</span>`
               : ""
           }
           <div class="xbrl-sub">${esc(b.name)}${b.bs_period ? ` · ${esc(b.bs_period)}` : ""}</div>
-          ${b.net_income_period_end && b.bs_period_end && b.net_income_period_end !== b.bs_period_end
-            ? `<div class="xbrl-sub">Book ${esc(b.bs_period_end)} · Income ${esc(b.net_income_period_end)} · CoE withheld</div>` : ""}
+          ${dateNote}
         </td>
         ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b, c.key)).join("")}
       </tr>
@@ -1636,7 +1784,7 @@ export function renderBankCompsPaneHtml({
   const medianRow = `
     <tr class="bank-comps-median-row">
       <td><strong>Median (${banks.length})</strong></td>
-      ${cols.slice(1).map((c) => fmtCell(medians[c.key], c.fmt)).join("")}
+      ${cols.slice(1).map((c) => fmtCell(medians[c.key], c.fmt, null, c.key, counts[c.key])).join("")}
     </tr>
   `;
 
@@ -1644,7 +1792,7 @@ export function renderBankCompsPaneHtml({
     <div class="dossier-header">
       <div>
         <h2>Bank Peer Comps</h2>
-        <div class="doc-sub">${banks.length} banks · Click column headers to sort · Click a bank to open its dossier</div>
+        <div class="doc-sub">${banks.length} banks · Imp. CoE: zero-growth, full-payout (ordinary earnings / mkt cap) · RoTBV: opening/closing avg TBV · Click headers to sort</div>
       </div>
       <div class="dossier-actions">
         ${
@@ -1655,7 +1803,7 @@ export function renderBankCompsPaneHtml({
               </div>`
             : ""
         }
-        <a class="btn btn-sm" href="/api/banks/comps/export/xlsx" download="bank-peer-comps.xlsx">Export .xlsx</a>
+        <a class="btn btn-sm" href="${exportHref}" download="bank-peer-comps.xlsx">Export .xlsx</a>
       </div>
     </div>
     ${renderBankCompsScatterSvg(banks, chartWidth)}
@@ -2185,9 +2333,27 @@ export function renderRatiosValuationPaneHtml(
 
   let valCardHtml = "";
   if (!isCorp && valuation && valuation.template === "bank") {
+    const ordIncDate = ordinaryIncomeDate(valuation);
+    const ordIncLink = evidenceLinkHtml(valuation.ordinary_income_evidence, "Source");
+    const cet1Links = [
+      evidenceLinkHtml(valuation.cet1_scope_evidence, "Scope"),
+      evidenceLinkHtml(valuation.cet1_estimate_evidence, "Est."),
+      evidenceLinkHtml(valuation.cet1_mda_evidence, "MDA"),
+    ]
+      .filter(Boolean)
+      .join(" ");
     const tiles = [
       valuation.p_to_tbv != null
-        ? { k: "P / TBV", v: `${Number(valuation.p_to_tbv).toFixed(2)}x`, sub: `BS ${valuation.bs_period_end || valuation.bs_period || ""}` }
+        ? {
+            k: "P / TBV",
+            v: `${Number(valuation.p_to_tbv).toFixed(2)}x`,
+            sub: [
+              `BS ${valuation.bs_period_end || valuation.bs_period || ""}`,
+              valuation.intangibles_carried_from ? `intangibles ${valuation.intangibles_carried_from}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          }
         : null,
       valuation.p_to_bv != null
         ? { k: "P / BV", v: `${Number(valuation.p_to_bv).toFixed(2)}x`, sub: `Ordinary equity` }
@@ -2199,25 +2365,71 @@ export function renderRatiosValuationPaneHtml(
             sub: valuation.tbv_per_share != null ? `${formatCompactMoney(valuation.tbv_per_share, ccy)} / sh` : `BV less intangibles`,
           }
         : null,
-      valuation.rotbv_pct != null
+      valuation.rotbv_pct != null || valuation.return_warning
         ? {
             k: "RoTBV",
-            v: `${Number(valuation.rotbv_pct).toFixed(1)}%`,
-            sub: `${valuation.net_income_period_end || valuation.net_income_period || "Annual"} · ${valuation.rotbv_basis === "avg" ? "avg TBV" : "eop TBV"}`,
+            v: valuation.rotbv_pct != null ? `${Number(valuation.rotbv_pct).toFixed(1)}%` : "—",
+            sub:
+              valuation.rotbv_pct != null
+                ? [
+                    ordIncDate || "Annual",
+                    valuation.opening_tbv_date && valuation.bs_period_end
+                      ? `avg TBV ${valuation.opening_tbv_date}→${valuation.bs_period_end}`
+                      : valuation.rotbv_basis === "avg"
+                        ? "avg TBV"
+                        : "eop TBV",
+                    valuation.return_warning || "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : valuation.return_warning,
           }
         : null,
-      valuation.pe_ltm != null || valuation.pe_ltm_nm
+      valuation.pe_ltm != null || valuation.pe_ltm_nm || valuation.income_warning
         ? {
             k: "P / E",
-            v: valuation.pe_ltm != null ? `${Number(valuation.pe_ltm).toFixed(1)}x` : "n/m",
-            sub: valuation.net_income_period || "LTM",
+            v:
+              valuation.pe_ltm != null
+                ? `${Number(valuation.pe_ltm).toFixed(1)}x`
+                : valuation.pe_ltm_nm
+                  ? "n/m"
+                  : "—",
+            subHtml: `${esc(
+              [
+                ordIncDate || "LTM",
+                valuation.ordinary_income_evidence?.detail || "",
+                valuation.income_warning || (valuation.pe_ltm_nm ? "Non-positive ordinary earnings" : ""),
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            )}${ordIncLink ? ` ${ordIncLink}` : ""}`,
           }
         : null,
-      valuation.implied_coe_pct != null
+      valuation.implied_coe_pct != null || valuation.pe_ltm_nm || valuation.income_warning
         ? {
             k: "Implied CoE",
-            v: `${Number(valuation.implied_coe_pct).toFixed(1)}%`,
-            sub: "g = 0% · RoTBV / (P/TBV)",
+            v:
+              valuation.implied_coe_pct != null
+                ? `${Number(valuation.implied_coe_pct).toFixed(1)}%`
+                : valuation.pe_ltm_nm
+                  ? "n/m"
+                  : "—",
+            subHtml: `${esc(
+              valuation.implied_coe_pct != null
+                ? [
+                    "Zero-growth, full payout · ordinary earnings / mkt cap",
+                    ordIncDate ? `Ord. income ${ordIncDate}` : "",
+                    valuation.ordinary_income_evidence?.detail || "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : [
+                    "Zero-growth, full payout",
+                    valuation.income_warning || (valuation.pe_ltm_nm ? "Non-positive ordinary earnings" : ""),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+            )}${ordIncLink ? ` ${ordIncLink}` : ""}`,
           }
         : null,
       valuation.dividend_yield_pct != null
@@ -2229,14 +2441,22 @@ export function renderRatiosValuationPaneHtml(
       valuation.total_shareholder_yield_pct != null && valuation.buyback_yield_pct != null
         ? { k: "Total Shareholder Yield", v: `${Number(valuation.total_shareholder_yield_pct).toFixed(2)}%`, sub: "Dividend + Buyback" }
         : null,
-      valuation.cet1_ratio_pct != null
-        ? {
-            k: "CET1 Ratio",
-            v: `${Number(valuation.cet1_ratio_pct).toFixed(2)}%`,
-            sub: valuation.cet1_mda_headroom_bps != null
-              ? `${cet1Source(valuation)} · ${valuation.cet1_mda_headroom_bps >= 0 ? "+" : ""}${Math.round(valuation.cet1_mda_headroom_bps)} bps vs MDA (${mdaSource(valuation)})`
-              : `${cet1Source(valuation)} · No matching MDA threshold`,
-          }
+      valuation.cet1_ratio_pct != null || valuation.cet1_scope === "not_applicable"
+        ? valuation.cet1_scope === "not_applicable" && valuation.cet1_ratio_pct == null
+          ? {
+              k: "CET1 Ratio",
+              v: "N/A",
+              subHtml: `${esc(valuation.cet1_scope_evidence?.detail || "Not applicable")}${cet1Links ? ` ${cet1Links}` : ""}`,
+            }
+          : {
+              k: "CET1 Ratio",
+              v: `${Number(valuation.cet1_ratio_pct).toFixed(2)}%`,
+              subHtml: `${esc(
+                valuation.cet1_mda_headroom_bps != null
+                  ? `${cet1Source(valuation)} · ${valuation.cet1_mda_headroom_bps >= 0 ? "+" : ""}${Math.round(valuation.cet1_mda_headroom_bps)} bps vs MDA (${mdaSource(valuation)})`
+                  : `${cet1Source(valuation)} · No matching MDA threshold`
+              )}${cet1Links ? ` ${cet1Links}` : ""}`,
+            }
         : null,
       valuation.npl_ratio_pct != null
         ? {
@@ -2286,7 +2506,9 @@ export function renderRatiosValuationPaneHtml(
         ? { lbl: valuation.foreseeable_distributions != null ? "± Net Regulatory Adjustments" : "± Net Regulatory Adjustments & Foreseeable Distributions", val: valuation.net_regulatory_adjustments != null ? formatCompactMoney(valuation.net_regulatory_adjustments, ccy) : "—", cls: "" }
         : valuation.latest_cet1_capital != null
           ? { lbl: `CET1 Capital (${valuation.latest_cet1_period || "Latest"}; BS is ${valuation.bs_period || "earlier"})`, val: formatCompactMoney(valuation.latest_cet1_capital, ccy), cls: "fin-bridge-muted" }
-          : { lbl: "± Regulatory Adjustments & Foreseeable Distributions → CET1", val: "Pending Pillar 3 / Capital note", cls: "fin-bridge-muted" },
+          : valuation.cet1_scope === "not_applicable"
+            ? { lbl: "CET1 Capital (Regulatory)", val: "N/A", cls: "fin-bridge-muted" }
+            : { lbl: "± Regulatory Adjustments & Foreseeable Distributions → CET1", val: "Pending Pillar 3 / Capital note", cls: "fin-bridge-muted" },
       valuation.cet1_capital != null
         ? { lbl: "CET1 Capital (Regulatory)", val: formatCompactMoney(valuation.cet1_capital, ccy), cls: "fin-bridge-subtotal" }
         : null,
@@ -2308,7 +2530,7 @@ export function renderRatiosValuationPaneHtml(
               <div class="fin-val-tile">
                 <div class="fin-val-k">${esc(t.k)}</div>
                 <div class="fin-val-v">${esc(t.v)}</div>
-                <div class="fin-val-sub">${esc(t.sub)}</div>
+                <div class="fin-val-sub">${t.subHtml != null ? t.subHtml : esc(t.sub)}</div>
               </div>
             `
                 )

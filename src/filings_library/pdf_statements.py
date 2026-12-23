@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-10"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-11"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _DOT_LEADER_RE = re.compile(r"(?:\s*\u045e)+")
 _STUB_MONTH_WORDS: dict[str, int] = {
@@ -98,11 +99,285 @@ _DAY_MONTH_RE = re.compile(
     rf"(?:\b(\d{{1,2}})[ \t]{{1,2}}({_MONTH_NAMES_PAT})\b|\b({_MONTH_NAMES_PAT})[ \t]{{1,2}}(\d{{1,2}})(?!\d)\b)",
     re.I,
 )
+_DOTTED_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b")
+_INLINE_DATE_RE = re.compile(
+    rf"(?:\b(\d{{1,2}})[ \t]{{1,2}}({_MONTH_NAMES_PAT})[ \t]{{1,2}}(?:(20\d{{2}})|['’]?(\d{{2}}))\b"
+    rf"|\b({_MONTH_NAMES_PAT})[ \t]{{1,2}}(\d{{1,2}})(?:,[ \t]*|[ \t]{{1,2}})(?:(20\d{{2}})|['’]?(\d{{2}}))\b)",
+    re.I,
+)
 
 _TITLE_DATE_RE = re.compile(
     r"^\s*(?:as\s+)?at\s+[^\d]*\d{0,2}[^\d]*20\d{2}(?:\s*\(?(?:un)?audited\)?)?\s*$",
     re.I,
 )
+_PROSE_TITLE_MULTI_DATE_RE = re.compile(
+    r"^\s*(?:for\s+the\b|(?:as\s+)?at\b|.*\bended\b).*\band\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class _YearCol:
+    year: int
+    x_start: int
+    x_end: int
+    year_start: int
+    year_end: int
+    inline_dm: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class _DayMonthSpan:
+    x_start: int
+    x_end: int
+    month: int
+    day: int
+
+
+def _is_prose_title_date_line(line: str) -> bool:
+    """Return True if `line` is a prose title date line rather than a column-header row."""
+    if _TITLE_DATE_RE.match(line):
+        return True
+    has_year = bool(re.search(r"\b20\d{2}\b", line) or _INLINE_DATE_RE.search(line))
+    if _PROSE_TITLE_MULTI_DATE_RE.match(line) and has_year:
+        return True
+    if (
+        re.search(r"for\s+the\s+|ended\s+|as\s+at\s+.*20\d{2}\s*$", line, re.I)
+        and len(_extract_year_cols(line)) <= 1
+    ):
+        return True
+    return False
+
+
+def _extract_year_cols(line: str) -> list[_YearCol]:
+    """Extract x-positioned column year tokens (inline dates or bare 4-digit years) from a line."""
+    occupied: list[tuple[int, int]] = []
+    cols: list[_YearCol] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(not (end <= s or start >= e) for s, e in occupied)
+
+    for m in _DOTTED_DATE_RE.finditer(line):
+        dy_i, mo_i, yr_i = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo_i <= 12 and 1 <= dy_i <= 31:
+            cols.append(
+                _YearCol(
+                    year=yr_i,
+                    x_start=m.start(),
+                    x_end=m.end(),
+                    year_start=m.start(3),
+                    year_end=m.end(3),
+                    inline_dm=(mo_i, min(dy_i, _month_end_day(yr_i, mo_i))),
+                )
+            )
+            occupied.append((m.start(), m.end()))
+
+    for m in _INLINE_DATE_RE.finditer(line):
+        if _overlaps(m.start(), m.end()):
+            continue
+        if m.group(1) and m.group(2):
+            dy_i = int(m.group(1))
+            mo_i = _MONTH_MAP.get(m.group(2).lower(), 0)
+            if m.group(3):
+                yr_i = int(m.group(3))
+                yr_span = m.span(3)
+            else:
+                yr_i = 2000 + int(m.group(4))
+                yr_span = m.span(4)
+        else:
+            mo_i = _MONTH_MAP.get((m.group(5) or "").lower(), 0)
+            dy_i = int(m.group(6))
+            if m.group(7):
+                yr_i = int(m.group(7))
+                yr_span = m.span(7)
+            else:
+                yr_i = 2000 + int(m.group(8))
+                yr_span = m.span(8)
+        if 1 <= mo_i <= 12 and 1 <= dy_i <= 31:
+            cols.append(
+                _YearCol(
+                    year=yr_i,
+                    x_start=m.start(),
+                    x_end=m.end(),
+                    year_start=yr_span[0],
+                    year_end=yr_span[1],
+                    inline_dm=(mo_i, min(dy_i, _month_end_day(yr_i, mo_i))),
+                )
+            )
+            occupied.append((m.start(), m.end()))
+
+    for m in re.finditer(r"\b(20\d{2})\b", line):
+        if _overlaps(m.start(), m.end()):
+            continue
+        cols.append(
+            _YearCol(
+                year=int(m.group(1)),
+                x_start=m.start(),
+                x_end=m.end(),
+                year_start=m.start(),
+                year_end=m.end(),
+                inline_dm=None,
+            )
+        )
+        occupied.append((m.start(), m.end()))
+
+    cols.sort(key=lambda c: c.x_start)
+    return cols
+
+
+def _span_col_distance(span: _DayMonthSpan, col: _YearCol) -> tuple[int, float]:
+    """Return `(horizontal_gap, center_distance)` between an above day-month span and a year column."""
+    gap = max(0, max(span.x_start, col.x_start) - min(span.x_end, col.x_end))
+    span_center = (span.x_start + span.x_end) / 2.0
+    col_center = (col.x_start + col.x_end) / 2.0
+    return gap, abs(span_center - col_center)
+
+
+def _resolve_bs_column_dates(
+    year_cols: list[_YearCol],
+    above_date_lines: list[str],
+    *,
+    header_text: str,
+    fy_end_month: int,
+) -> list[str] | None:
+    """Resolve ISO dates for each Balance Sheet column using x-alignment; fail closed on ambiguity."""
+    above_spans: list[_DayMonthSpan] = []
+    for ln in above_date_lines:
+        for m in _DAY_MONTH_RE.finditer(ln):
+            if m.group(1) and m.group(2).lower() in _MONTH_MAP:
+                mo = _MONTH_MAP[m.group(2).lower()]
+                dy = int(m.group(1))
+            elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
+                mo = _MONTH_MAP[m.group(3).lower()]
+                dy = int(m.group(4))
+            else:
+                continue
+            if 1 <= dy <= 31:
+                max_dy = 29 if mo == 2 else _MONTH_DAYS[mo]
+                above_spans.append(_DayMonthSpan(m.start(), m.end(), mo, min(dy, max_dy)))
+    above_spans.sort(key=lambda s: s.x_start)
+
+    total_cols = len(year_cols)
+    resolved_dm: list[tuple[int, int] | None] = [c.inline_dm for c in year_cols]
+    unresolved = [i for i, dm in enumerate(resolved_dm) if dm is None]
+
+    # Check every above-span against inline-dated columns for conflicts or exact redundancy.
+    remaining_spans: list[_DayMonthSpan] = []
+    for span in above_spans:
+        overlapping_inline = [
+            i
+            for i, c in enumerate(year_cols)
+            if c.inline_dm is not None and _span_col_distance(span, c)[0] == 0
+        ]
+        if overlapping_inline:
+            if any(year_cols[i].inline_dm != (span.month, span.day) for i in overlapping_inline):
+                return None
+            # Exact same (month, day) repeated directly above an inline-dated column: redundant.
+            continue
+        remaining_spans.append(span)
+
+    if not unresolved:
+        if remaining_spans:
+            return None
+    elif remaining_spans:
+        if len(remaining_spans) == len(unresolved):
+            assigned: dict[int, tuple[int, int]] = {}
+            for span in remaining_spans:
+                ranked = sorted(
+                    ((_span_col_distance(span, col), idx) for idx, col in enumerate(year_cols)),
+                    key=lambda item: item[0],
+                )
+                (g0, d0), best_idx = ranked[0]
+                if best_idx not in unresolved or g0 > 6:
+                    return None
+                if len(ranked) > 1:
+                    (g1, d1), _second_idx = ranked[1]
+                    if g0 == g1 and (g0 > 0 or abs(d1 - d0) < 2.0):
+                        return None
+                if best_idx in assigned:
+                    return None
+                assigned[best_idx] = (span.month, span.day)
+            for idx, dm in assigned.items():
+                resolved_dm[idx] = dm
+        elif len(remaining_spans) == 1 and len(unresolved) == total_cols:
+            dm = (remaining_spans[0].month, remaining_spans[0].day)
+            resolved_dm = [dm] * total_cols
+        elif (
+            len(remaining_spans) == 2
+            and len(unresolved) == total_cols
+            and total_cols >= 3
+            and (remaining_spans[0].month, remaining_spans[0].day)
+            != (remaining_spans[1].month, remaining_spans[1].day)
+        ):
+            first_span, second_span = remaining_spans[0], remaining_spans[1]
+            group_first: list[int] = []
+            group_second: list[int] = []
+            for idx, col in enumerate(year_cols):
+                yr_center = (col.year_start + col.year_end) / 2.0
+                if yr_center >= second_span.x_start - 2:
+                    group_second.append(idx)
+                    resolved_dm[idx] = (second_span.month, second_span.day)
+                else:
+                    group_first.append(idx)
+                    resolved_dm[idx] = (first_span.month, first_span.day)
+            # If any year repeats across columns, a 2-span header must genuinely span any
+            # multi-column group rather than sitting on one edge column and guessing the gap.
+            if len({c.year for c in year_cols}) < total_cols:
+                for span, grp in ((first_span, group_first), (second_span, group_second)):
+                    if len(grp) < 2:
+                        continue
+                    span_center = (span.x_start + span.x_end) / 2.0
+                    overlaps = sum(
+                        1 for idx in grp if _span_col_distance(span, year_cols[idx])[0] <= 2
+                    )
+                    centered_between = (
+                        year_cols[grp[0]].x_end < span_center < year_cols[grp[-1]].x_start
+                    )
+                    if overlaps < 2 and not centered_between:
+                        return None
+        else:
+            return None
+    else:
+        # No above day-month spans.
+        if len(unresolved) < total_cols:
+            distinct_inline = {c.inline_dm for c in year_cols if c.inline_dm is not None}
+            if len(distinct_inline) == 1 and len({c.year for c in year_cols}) == total_cols:
+                only_dm = next(iter(distinct_inline))
+                resolved_dm = [only_dm] * total_cols
+            else:
+                return None
+        else:
+            # All bare years with no day-month spans above: check month-year mentions or fallback.
+            date_zone = " ".join(above_date_lines)
+            month_only: list[tuple[int, int]] = []
+            for m in re.finditer(r"\b([a-z]+)\s+(20\d{2})\b", date_zone, re.IGNORECASE):
+                if m.group(1).lower() in _MONTH_MAP:
+                    mo = _MONTH_MAP[m.group(1).lower()]
+                    yr_m = int(m.group(2))
+                    month_only.append((mo, _month_end_day(yr_m, mo)))
+            if month_only:
+                if len(month_only) == total_cols:
+                    resolved_dm = [dm for dm in month_only]
+                elif len(month_only) == 1 and len({c.year for c in year_cols}) == total_cols:
+                    resolved_dm = [month_only[0]] * total_cols
+                else:
+                    return None
+            elif len({c.year for c in year_cols}) == total_cols:
+                return [
+                    _parse_end_date_from_phrase(header_text, c.year, fy_end_month)
+                    for c in year_cols
+                ]
+            else:
+                return None
+
+    if any(dm is None for dm in resolved_dm):
+        return None
+    return [
+        f"{col.year:04d}-{dm[0]:02d}-{min(dm[1], _month_end_day(col.year, dm[0])):02d}"
+        for col, dm in zip(year_cols, resolved_dm, strict=True)
+        if dm is not None
+    ]
+
 
 _MONTH_DAYS: dict[int, int] = {
     1: 31,
@@ -480,25 +755,28 @@ def _detect_period_columns(
     else:
         duration = "12M"
 
-    # Find the line with column years (e.g. "2026   2025" or "2022  2023  2024  2024  2025")
+    # Find the line with column years (e.g. "2026   2025", "30 June 2026   2025   30 June 2025",
+    # or "31 March 26   2025   31 March 2025"), skipping prose title lines.
+    year_cols: list[_YearCol] = []
     year_tokens: list[int] = []
-    year_matches: list[re.Match[str]] = []
     year_line_idx = -1
+    saw_multi_date_title = False
     for idx, ln in enumerate(header_lines):
-        # Ignore title lines like "For the year ended December 31, 2025"
-        if (
-            re.search(r"for\s+the\s+|ended\s+|as\s+at\s+.*20\d{2}\s*$", ln, re.I)
-            and len(re.findall(r"\b20\d{2}\b", ln)) == 1
-        ):
+        if _is_prose_title_date_line(ln):
+            if len(re.findall(r"\b20\d{2}\b", ln)) >= 2:
+                saw_multi_date_title = True
             continue
-        ms = list(re.finditer(r"\b(20\d{2})\b", ln))
-        if len(ms) >= 2:
-            year_matches = ms
-            year_tokens = [int(m.group(1)) for m in ms]
+        cols = _extract_year_cols(ln)
+        if len(cols) >= 2:
+            year_cols = cols
+            year_tokens = [c.year for c in cols]
             year_line_idx = idx
             break
 
     if not year_tokens:
+        # Never invent column order from a multi-date BS title line when no column headers exist.
+        if stmt_kind == "bs" and saw_multi_date_title:
+            return [], 0, []
         # Fallback: single year or fallback_period_end
         all_yrs = [int(y) for y in re.findall(r"\b(20\d{2})\b", header_text)]
         if all_yrs:
@@ -564,79 +842,28 @@ def _detect_period_columns(
             sel_all = list(range(total_cols))
             return mixed_periods, total_cols, sel_all
 
-    # For Balance Sheet, each column can have its own month/day ("30 June 2026", "31.12.2025")
+    # For Balance Sheet, each column can have its own month/day ("30 June 2026", "31.12.2025",
+    # "31 March 26", or stacked day-month spans x-aligned over bare year columns).
     col_dates: list[str] = []
     if stmt_kind == "bs":
-        # Collect explicit month/day mentions with horizontal start position
-        date_lines = header_lines[max(0, year_line_idx - 2) : year_line_idx + 1]
-        # The title's own "As at 31 December 2025" is no column; counted as one, it shifts the rest.
-        columns_only = [ln for ln in date_lines if not _TITLE_DATE_RE.match(ln)]
-        if any(_DAY_MONTH_RE.search(ln) for ln in columns_only):
-            date_lines = columns_only
-        date_zone = " ".join(date_lines)
-        day_months: list[tuple[int, int]] = []
-        day_months_x: list[tuple[int, int, int]] = []
-        dotted_dates = list(re.finditer(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b", date_zone))
-        if len(dotted_dates) >= 2:
-            for dm in dotted_dates:
-                dy_i, mo_i = int(dm.group(1)), int(dm.group(2))
-                if 1 <= mo_i <= 12:
-                    day_months.append((mo_i, min(dy_i, _MONTH_DAYS[mo_i])))
+        if year_cols:
+            above_date_lines = [
+                ln
+                for ln in header_lines[max(0, year_line_idx - 2) : year_line_idx]
+                if not _is_prose_title_date_line(ln)
+            ]
+            resolved = _resolve_bs_column_dates(
+                year_cols,
+                above_date_lines,
+                header_text=header_text,
+                fy_end_month=fy_end_month,
+            )
+            if resolved is None:
+                return [], 0, []
+            col_dates = resolved
         else:
-            for ln in date_lines:
-                for m in _DAY_MONTH_RE.finditer(ln):
-                    if m.group(1) and m.group(2).lower() in _MONTH_MAP:
-                        mo = _MONTH_MAP[m.group(2).lower()]
-                        dy = min(int(m.group(1)), _MONTH_DAYS[mo])
-                        day_months.append((mo, dy))
-                        day_months_x.append((m.start(), mo, dy))
-                    elif m.group(3) and m.group(3).lower() in _MONTH_MAP:
-                        mo = _MONTH_MAP[m.group(3).lower()]
-                        dy = min(int(m.group(4)), _MONTH_DAYS[mo])
-                        day_months.append((mo, dy))
-                        day_months_x.append((m.start(), mo, dy))
-            if not day_months:
-                for m in re.finditer(r"\b([a-z]+)\s+(20\d{2})\b", date_zone, re.IGNORECASE):
-                    if m.group(1).lower() in _MONTH_MAP:
-                        mo = _MONTH_MAP[m.group(1).lower()]
-                        yr_m = int(m.group(2))
-                        day_months.append((mo, _month_end_day(yr_m, mo)))
-        # Multi-year + trailing interim BS header (e.g., 3x "As at 31 December" + 1x "As at 30 June/Sep"):
-        # compare each year's x-center against the start x-coordinate of the second date phrase.
-        if (
-            total_cols >= 3
-            and len(day_months_x) == 2
-            and (day_months_x[0][1], day_months_x[0][2]) != (day_months_x[1][1], day_months_x[1][2])
-        ):
-            day_months_x.sort(key=lambda t: t[0])
-            first_mo, first_dy = day_months_x[0][1], day_months_x[0][2]
-            second_x, second_mo, second_dy = day_months_x[1]
-            if len(year_matches) == total_cols:
-                for m_yr, yr in zip(year_matches, year_tokens, strict=True):
-                    yr_center = (m_yr.start() + m_yr.end()) / 2.0
-                    if yr_center >= second_x - 2:
-                        mo, dy = second_mo, min(second_dy, _month_end_day(yr, second_mo))
-                    else:
-                        mo, dy = first_mo, min(first_dy, _month_end_day(yr, first_mo))
-                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
-            else:
-                for i, yr in enumerate(year_tokens):
-                    mo, dy = (
-                        (second_mo, min(second_dy, _month_end_day(yr, second_mo)))
-                        if i == total_cols - 1
-                        else (first_mo, min(first_dy, _month_end_day(yr, first_mo)))
-                    )
-                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
-        else:
-            for i, yr in enumerate(year_tokens):
-                if i < len(day_months):
-                    mo, dy = day_months[i]
-                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
-                elif day_months:
-                    mo, dy = day_months[-1]
-                    col_dates.append(f"{yr:04d}-{mo:02d}-{dy:02d}")
-                else:
-                    col_dates.append(_parse_end_date_from_phrase(header_text, yr, fy_end_month))
+            for yr in year_tokens:
+                col_dates.append(_parse_end_date_from_phrase(header_text, yr, fy_end_month))
     else:
         for yr in year_tokens:
             col_dates.append(_parse_end_date_from_phrase(header_text, yr, fy_end_month))
@@ -655,6 +882,8 @@ def _detect_period_columns(
         sel_idx = list(range(min(total_cols, 4)))
 
     selected = [(col_dates[i], duration) for i in sel_idx]
+    if stmt_kind == "bs" and len(set(selected)) < len(selected):
+        return [], 0, []
     return selected, total_cols, sel_idx
 
 

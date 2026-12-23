@@ -152,6 +152,10 @@ def test_bank_avg_denominators_at1_deduction_jaws_and_sign_normalization() -> No
         },
     }
 
+    for row in obs:
+        row["document_id"] = f"annual-{row['fiscal_year']}"
+        if row["metric_key"] == "net_income":
+            row["concept"] = "ifrs-full:ProfitLossAttributableToOwnersOfParent"
     built = build_financial_statements(
         obs, periodicity="annual", template="bank", bank_bs_bridge=bridge
     )
@@ -160,10 +164,7 @@ def test_bank_avg_denominators_at1_deduction_jaws_and_sign_normalization() -> No
     # Average TBV = (3000 + 4000) / 2 = 3500; Ordinary NI = 650 - 50 = 600 -> 17.14% (not 650/4000=16.25%)
     assert ratios["rotbv_pct"]["values"]["FY2025"]["val"] == round(600 / 3500 * 100, 2)
     assert ratios["rotbv_pct"]["values"]["FY2025"]["basis"] == "avg"
-    # FY2024 has no opening balance -> falls back to EoP (475 / 3000 = 15.83%)
-    assert ratios["rotbv_pct"]["values"]["FY2024"]["val"] == round(475 / 3000 * 100, 2)
-    assert ratios["rotbv_pct"]["values"]["FY2024"]["basis"] == "eop"
-
+    assert "FY2024" not in ratios["rotbv_pct"]["values"]
     # Mixed-sign OpEx normalized: |−787.5| / 1650 = 47.7%
     assert ratios["cost_to_income_computed_pct"]["values"]["FY2025"]["val"] == 47.7
     # Operating Jaws: +10.0% OpInc YoY - +5.0% OpEx YoY = +5.0 pp
@@ -194,15 +195,15 @@ def test_bank_avg_denominators_at1_deduction_jaws_and_sign_normalization() -> No
     )
     assert val is not None
     assert val["p_to_tbv"] == 1.3
-    assert val["pe_ltm"] == round(5_200 / 650, 1)
+    assert val["pe_ltm"] == round(5_200 / 600, 1)
     assert val["pe_ltm_nm"] is False
     assert val["rotbv_pct"] == round(600 / 3500 * 100, 2)
     assert val["rotbv_basis"] == "avg"
-    assert val["implied_coe_pct"] == round(val["rotbv_pct"] / 1.3, 2)
+    assert val["implied_coe_pct"] == round(600 / 5200 * 100, 2)
     assert val["tbv_per_share"] == 40.0
 
     # Negative earnings P/E guard -> n/m
-    neg_inputs = {**built["valuation_inputs"], "net_income": -120e6}
+    neg_inputs = {**built["valuation_inputs"], "ordinary_net_income": -120e6}
     val_neg = compute_bank_valuation(neg_inputs, market_cap=5_200e6, market_currency="EUR")
     assert val_neg is not None
     assert val_neg["pe_ltm"] is None
@@ -360,7 +361,7 @@ const dated = app.renderBankCompsPaneHtml({{ data: {{ banks: [
      cet1_ratios_by_basis: {{phased_in: 14.7, fully_implemented: 14.4}}, cet1_ratio_estimated: true,
      cet1_mda_headroom_bps: 390, cet1_mda_evidence: {{ at1_gap_bps: 10 }} }}
 ], medians: {{}} }} }});
-assert.ok(dated.includes("Book 2025-09-30 · Income 2024-12-31 · CoE withheld"));
+assert.ok(dated.includes("Book 2025-09-30 · Ord. inc. 2024-12-31"));
 assert.ok(dated.includes("phased in · 14.40% fully implemented · estimated"));
 assert.ok(dated.includes("Issuer-reported · unverified · 10 bp AT1 gap"));
 
@@ -391,8 +392,8 @@ assert.ok(compsHtml.includes("+3.1 pp"), "Jaws column should render in pp");
     _run_node(script)
 
 
-def test_bank_ebit_guard_and_ltm_bridge_fallback() -> None:
-    """Bug 1 & 2: Reject EBIT mislabelled as operating_income (>100% C/I) and fall back LTM BS bridge to base FY."""
+def test_bank_ebit_guard_and_missing_ltm_bridge() -> None:
+    """Bug 1 & 2: Reject EBIT mislabelled as operating_income (>100% C/I) and withhold unmatched returns."""
     obs = [
         # FY2025 with bogus ProfitLossFromOperatingActivities as operating_income AND real revenue
         {
@@ -435,9 +436,8 @@ def test_bank_ebit_guard_and_ltm_bridge_fallback() -> None:
     ratios = {r["key"]: r for r in built["ratios"]}
     # Must use 27,254M revenue (C/I = 63.6%), NOT 8,439M EBIT (205.5%)
     assert ratios["cost_to_income_computed_pct"]["values"]["FY2025"]["val"] == 63.6
-    # LTM RoTBV must fall back to FY2025 BS bridge instead of None
-    assert "LTM" in ratios["rotbv_pct"]["values"]
-    assert ratios["rotbv_pct"]["values"]["LTM"]["val"] > 10.0
+    assert "rotbv_pct" not in ratios
+    assert built["valuation_inputs"]["avg_rotbv_pct"] is None
 
 
 def test_extract_bank_pnl_from_tree_covers_db_boc_nbg_and_italian_prefixes() -> None:
@@ -745,8 +745,8 @@ def test_bank_capital_v2_liquidity_at1_pnl_checks_and_comps_xlsx() -> None:
     wb = openpyxl.load_workbook(io.BytesIO(raw_xlsx), data_only=False)
     assert wb.sheetnames == ["Bank Comps", "Checks"]
     ws = wb["Bank Comps"]
-    assert ws["G3"].value == '=IF(AND(ISNUMBER(D3),ISNUMBER(E3),D3>0,E3>0),E3/D3,"")'
-    assert ws["D5"].value == "=MEDIAN(D3:D4)"
+    assert ws["G3"].value is None
+    assert ws["D5"].value == 1.38
     assert ws["O5"].value == "=SUM(O3:O4)"
     ws_chk = wb["Checks"]
     assert ws_chk["A2"].value == "SYNA"
