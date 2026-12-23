@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.53.9] - 2026-12-23
+
+### Changed
+- For a peer nobody follows, the annual report is stored as a link to it. Its figures come in small files of their own, but waited for a report of often 100 MB that the slow index did not always deliver. When someone follows the company, the report takes the place of the link.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.8.
+
 ## [0.53.8] - 2026-12-23
 
 ### Changed

@@ -527,6 +527,71 @@ async def test_peers_leave_half_the_store_to_followed_companies(tmp_path) -> Non
     store.close()
 
 
+async def test_a_peers_report_is_a_link_until_someone_follows(tmp_path) -> None:
+    from datetime import date as day
+
+    from filings_library.adapters.__init__ import FilingCandidate
+    from filings_library.cas import ContentAddressedStore
+    from filings_library.extractor.app import ExtractorClient
+    from filings_library.models import FormFamily, SourceAdapter
+
+    address = "https://filings.xbrl.org/alpha/reports/alpha.html"
+
+    class _Index:
+        async def discover(self, company: CompanyTarget, *, today: Any = None) -> list[Any]:
+            return [
+                FilingCandidate(
+                    source_key=company.source_key,
+                    adapter=SourceAdapter.ESEF_XBRL,
+                    external_id="LEI-2025-12-31",
+                    form_type="ESEF-AR",
+                    form_family=FormFamily.ANNUAL_REPORT,
+                    title="Annual report 2025",
+                    filing_date="2026-03-01",
+                    period_end="2025-12-31",
+                    language="en",
+                    source_url=address,
+                    source_mime="text/html",
+                )
+            ]
+
+    fetched: list[str] = []
+
+    def web(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, content=b"<p>Equity</p>")
+
+    store = FilingsStore(tmp_path / "f.sqlite3")
+    nothing = _Asked()
+    seen = []
+    for followed in (False, False, True, True):
+        done = await sync_once(
+            store=store,
+            cas=ContentAddressedStore(tmp_path / "cas"),
+            targets_client=_Hub(_company("alpha", followed)),  # type: ignore[arg-type]
+            extractor_client=ExtractorClient.in_process(),
+            config=SyncConfig(peer_refresh_seconds=0.0),
+            earnings_watch_adapter=nothing,  # type: ignore[arg-type]
+            hkex_adapter=nothing,  # type: ignore[arg-type]
+            esef_adapter=_Index(),  # type: ignore[arg-type]
+            asx_adapter=nothing,  # type: ignore[arg-type]
+            download_transport=httpx.MockTransport(web),
+            url_resolver=lambda host, port: ["93.184.216.34"],
+            today=day(2026, 12, 22),
+        )
+        assert done.errors == []
+        (document,) = store.list_documents({"alpha"})
+        text = store.conn.execute("SELECT markdown FROM sections").fetchall()
+        seen.append((document.document_id, document.converter_id, len(fetched), len(text)))
+        if not followed:
+            assert address in text[0]["markdown"]
+    first = seen[0][0]
+    assert [row[0] for row in seen] == [first] * 4, "what refers to the document stays valid"
+    assert [row[1:] for row in seen[:2]] == [("report-link", 0, 1)] * 2
+    assert [row[1:] for row in seen[2:]] == [("html-ixbrl", 1, 1)] * 2
+    store.close()
+
+
 # ---- exchange rates ----------------------------------------------------------------------------
 
 

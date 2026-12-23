@@ -648,7 +648,7 @@ wheels = [
 
 [[package]]
 name = "earnings-watch"
-version = "0.53.8"
+version = "0.53.9"
 source = { editable = "." }
 dependencies = [
     { name = "eod-market-data" },

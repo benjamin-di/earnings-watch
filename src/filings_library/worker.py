@@ -351,6 +351,70 @@ def _make_document_id(source_key: str, adapter: str, external_id: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+_WEBCAST_LINK = "webcast-bookmark"
+_REPORT_LINK = "report-link"
+
+
+def _store_link(
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    cand: FilingCandidate,
+    kind: str,
+    words: str,
+) -> None:
+    """Store where a document is instead of the document."""
+    doc_id = _make_document_id(cand.source_key, str(cand.adapter), cand.external_id)
+    md_text = f"## {cand.title}\n\n{words}: [{cand.source_url}]({cand.source_url})\n"
+    md_bytes = md_text.encode("utf-8")
+    md_sha256 = cas.put_bytes(md_bytes)
+    link_sha256 = hashlib.sha256(cand.source_url.encode("utf-8")).hexdigest()
+    with store.transaction():
+        store.put_artifact(
+            source_sha256=link_sha256,
+            kind=ArtifactKind.MARKDOWN,
+            converter_id=kind,
+            converter_version="1.0.0",
+            artifact_sha256=md_sha256,
+            byte_size=len(md_bytes),
+        )
+        store.upsert_document(
+            DocumentRecord(
+                document_id=doc_id,
+                source_key=cand.source_key,
+                adapter=cand.adapter,
+                external_id=cand.external_id,
+                form_type=cand.form_type,
+                form_family=cand.form_family,
+                title=cand.title,
+                filing_date=cand.filing_date,
+                period_end=cand.period_end,
+                language=cand.language,
+                source_url=cand.source_url,
+                source_sha256=link_sha256,
+                source_mime="text/html",
+                source_bytes=len(md_bytes),
+                refetchable=False,
+                is_amendment=cand.is_amendment,
+                converter_id=kind,
+                converter_version="1.0.0",
+                markdown_sha256=md_sha256,
+                page_count=None,
+            )
+        )
+        store.replace_sections(
+            doc_id,
+            [
+                ExtractedSection(
+                    locator="section:webcast" if kind == _WEBCAST_LINK else "section:document",
+                    title=cand.title,
+                    ordinal=0,
+                    markdown=md_text,
+                    ocr_used=False,
+                )
+            ],
+        )
+
+
 def _rest_key(cand: FilingCandidate) -> str:
     return f"document_rest:{cand.source_key}:{cand.adapter}:{cand.external_id}"
 
@@ -867,6 +931,15 @@ async def sync_once(
             existing = store.get_document_by_external_id(
                 cand.source_key, cand.adapter, cand.external_id
             )
+            if (
+                existing is not None
+                and existing.converter_id == _REPORT_LINK
+                and company.followed
+                and not _is_resting(store, cand)
+            ):
+                # Someone follows the company by now: the report takes the place of its link.
+                pending_candidates.append(cand)
+                continue
             if existing is not None:
                 if cand.adapter == SourceAdapter.EARNINGS_WATCH:
                     eff_fdate = cand.filing_date
@@ -1003,55 +1076,20 @@ async def sync_once(
                 continue
 
             if cand.form_type in _WEBCAST_FORM_TYPES:
-                doc_id = _make_document_id(cand.source_key, str(cand.adapter), cand.external_id)
-                md_text = f"## {cand.title}\n\nOfficial webcast replay: [{cand.source_url}]({cand.source_url})\n"
-                md_bytes = md_text.encode("utf-8")
-                md_sha256 = cas.put_bytes(md_bytes)
-                link_sha256 = hashlib.sha256(cand.source_url.encode("utf-8")).hexdigest()
-                webcast_doc = DocumentRecord(
-                    document_id=doc_id,
-                    source_key=cand.source_key,
-                    adapter=cand.adapter,
-                    external_id=cand.external_id,
+                replay = replace(
+                    cand,
                     form_type="webcast_replay",
                     form_family=FormFamily.WEBCAST,
-                    title=cand.title,
-                    filing_date=cand.filing_date,
-                    period_end=cand.period_end,
-                    language=cand.language,
-                    source_url=cand.source_url,
-                    source_sha256=link_sha256,
-                    source_mime="text/html",
-                    source_bytes=len(md_bytes),
-                    refetchable=False,
                     is_amendment=False,
-                    converter_id="webcast-bookmark",
-                    converter_version="1.0.0",
-                    markdown_sha256=md_sha256,
-                    page_count=None,
                 )
-                with store.transaction():
-                    store.put_artifact(
-                        source_sha256=link_sha256,
-                        kind=ArtifactKind.MARKDOWN,
-                        converter_id="webcast-bookmark",
-                        converter_version="1.0.0",
-                        artifact_sha256=md_sha256,
-                        byte_size=len(md_bytes),
-                    )
-                    store.upsert_document(webcast_doc)
-                    store.replace_sections(
-                        doc_id,
-                        [
-                            ExtractedSection(
-                                locator="section:webcast",
-                                title=cand.title,
-                                ordinal=0,
-                                markdown=md_text,
-                                ocr_used=False,
-                            )
-                        ],
-                    )
+                _store_link(store, cas, replay, _WEBCAST_LINK, "Official webcast replay")
+                result.documents_ingested += 1
+                continue
+
+            if cand.adapter == SourceAdapter.ESEF_XBRL and not company.followed:
+                # The figures come in small files of their own. The report itself is often over
+                # 100 MB, and nobody reads it here unless someone follows the company.
+                _store_link(store, cas, cand, _REPORT_LINK, "Annual report at the ESEF index")
                 result.documents_ingested += 1
                 continue
 

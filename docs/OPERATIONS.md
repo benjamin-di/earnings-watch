@@ -160,5 +160,6 @@ request for a company.
 
 The filings worker handles followed companies first. Then it spends at most 15 minutes per pass on
 peers, longest waiting first, and asks each at most twice a day. A peer whose source did not answer
-is asked again after an hour. Peers keep two years of reports, no webcasts, and use at most half
-of the storage limit.
+is asked again after an hour. Peers keep two years of figures, links to their annual reports instead
+of the reports, no webcasts, and use at most half of the storage limit. When someone follows the
+company, the reports take the place of the links.
