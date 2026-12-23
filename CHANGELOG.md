@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.54.3] - 2026-12-23
+## [0.55.0] - 2026-12-23
 
 ### Added
 - A bank's balance sheet shows perpetual capital (AT1) that the bank tags inside its equity.
