@@ -653,6 +653,7 @@ class FilingsService:
             detect_template_kind,
             extract_bank_equity_bridge_from_bs_tree,
             extract_bank_pnl_from_tree,
+            restore_annual_equity_breakdown,
         )
 
         detected_template = detect_template_kind(all_obs)
@@ -692,6 +693,21 @@ class FilingsService:
                         max_periods=8,
                     )
                     bank_bs_bridge = extract_bank_equity_bridge_from_bs_tree(bs_annual)
+                    # A very wide workbook can win on cell count even when its FY
+                    # comparator omits instruments broken out in the annual report.
+                    reports = [t for t in trees if t.get("source_method") != "databook_xlsx"]
+                    if reports and len(reports) < len(trees):
+                        annual_reports = stitch_as_reported_statement(
+                            reports,
+                            statement="bs",
+                            periodicity="annual",
+                            fy_end_month=company.fy_end_month if company else 12,
+                            period_scheme=company.period_scheme if company else "calendar-q",
+                            max_periods=8,
+                        )
+                        bank_bs_bridge = restore_annual_equity_breakdown(
+                            bank_bs_bridge, extract_bank_equity_bridge_from_bs_tree(annual_reports)
+                        )
                     bs_quarterly = stitch_as_reported_statement(
                         trees,
                         statement="bs",

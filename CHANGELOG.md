@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.54.2] - 2026-12-23
+
+### Changed
+- Workbook selection uses the dates in the financial statements. More group balance sheets are recognised, including separate assets and liabilities tabs when their totals reconcile. The latest usable income statement can come from another edition.
+- An abbreviated balance sheet that omits previously disclosed AT1 or minority interests no longer replaces a complete book value. Comparisons explain which date was retained and flag any use of prior annual intangibles.
+- Stored workbooks are checked once on the next sync. Unchanged editions reuse the result.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.54.1.
+
 ## [0.54.1] - 2026-12-23
 
 ### Changed

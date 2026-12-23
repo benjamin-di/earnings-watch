@@ -1306,6 +1306,25 @@ def build_financial_statements(
             bank_bs_bridge=bank_bs_bridge,
         )
     )
+    inputs = analytics["valuation_inputs"] or {}
+    if inputs.get("equity_warning"):
+        checks.append(
+            {
+                "check_id": "bank_equity_deductions",
+                "period": inputs["bs_period"],
+                "status": "warn",
+                "message": inputs["equity_warning"],
+            }
+        )
+    if inputs.get("intangibles_carried_from"):
+        checks.append(
+            {
+                "check_id": "bank_intangibles_carried_forward",
+                "period": inputs["bs_period"],
+                "status": "warn",
+                "message": f"Tangible book value uses intangibles from {inputs['intangibles_carried_from']}.",
+            }
+        )
     return {
         "template": resolved_template,
         "periods": selected_periods,
@@ -1554,6 +1573,58 @@ def compute_ltm_snapshot(
     return ltm_metrics, ltm_meta
 
 
+def restore_annual_equity_breakdown(
+    annual: dict[str, dict[str, Any]], filed: Mapping[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Prefer a full annual bridge when a wider workbook omits a known deduction."""
+    result = dict(annual)
+    for period, row in annual.items():
+        report = filed.get(period)
+        if not report or row.get("ordinary_equity_independent"):
+            continue
+        if not row.get("period_end") or row["period_end"] != report.get("period_end"):
+            continue
+        if row.get("currency") != report.get("currency"):
+            continue
+        deductions = ("nci", "at1_equity")
+        if any(row.get(k) is None and report.get(k) for k in deductions) and all(
+            row.get(k) is None or report.get(k) is not None for k in deductions
+        ):
+            result[period] = report
+    return result
+
+
+def _qualify_equity_bridges(
+    bridges: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]]:
+    """Track disclosed deductions across both annual and interim balance sheets."""
+    qualified = dict(bridges)
+    outstanding: set[str] = set()
+    for period in sorted(bridges, key=_period_sort_key):
+        if period == "LTM":
+            continue
+        row = bridges[period]
+        missing = []
+        for field, label in (("at1_equity", "AT1"), ("nci", "NCI")):
+            amount = row.get(field)
+            if amount is not None:
+                if amount:
+                    outstanding.add(field)
+                else:
+                    outstanding.discard(field)
+            elif field in outstanding and not row.get("ordinary_equity_independent"):
+                missing.append(label)
+        if missing:
+            # Keep the period for other metrics and for aliases (H1/Q2, FY/Q4 and LTM).
+            qualified[period] = {
+                **row,
+                "book_value": None,
+                "tangible_book_value": None,
+                "missing_deductions": missing,
+            }
+    return qualified
+
+
 def build_ratios_and_valuation_inputs(
     winners: Mapping[tuple[str, str, int, str, str, str], dict[str, Any]],
     collapsed: Mapping[tuple[str, str, int, str], dict[str, Any]],
@@ -1716,9 +1787,13 @@ def build_ratios_and_valuation_inputs(
 
         # Carry forward prior FY intangibles onto interim periods whose
         # abbreviated databook BS omits those lines (e.g. Intesa 3Q26), avoiding inflated TBV.
-        norm_bridge: dict[str, Mapping[str, Any]] = dict(bridge_map)
+        norm_bridge = _qualify_equity_bridges(bridge_map)
         fy_bridges = sorted(
-            ((k, v) for k, v in norm_bridge.items() if k.startswith("FY")),
+            (
+                (k, v)
+                for k, v in norm_bridge.items()
+                if k.startswith("FY") and not v.get("missing_deductions")
+            ),
             key=lambda kv: _period_sort_key(kv[0]),
         )
         for pk, raw_b in list(norm_bridge.items()):
@@ -1743,6 +1818,7 @@ def build_ratios_and_valuation_inputs(
                 upd_b = dict(raw_b)
                 upd_b["intangibles"] = round(float(pfy_intang), 2)
                 upd_b["intangibles_carried_forward"] = True
+                upd_b["intangibles_carried_from"] = pfy.get("period_end")
                 upd_b["tangible_book_value"] = round(float(bv) - float(pfy_intang), 2)
                 norm_bridge[pk] = upd_b
         bridge_map = norm_bridge
@@ -1812,12 +1888,12 @@ def build_ratios_and_valuation_inputs(
         for pk in all_stock_periods:
             b = _bridge_for(pk)
             bv_v = b.get("book_value")
-            if bv_v is None:
+            if bv_v is None and not b.get("missing_deductions"):
                 bv_v = _any_val("stockholders_equity", pk)
             if isinstance(bv_v, (int, float)) and math.isfinite(bv_v) and bv_v > 0:
                 bv_stock[pk] = float(bv_v)
             tbv_v = b.get("tangible_book_value")
-            if tbv_v is None:
+            if tbv_v is None and not b.get("missing_deductions"):
                 tbv_v = _any_val("tangible_equity", pk)
             if isinstance(tbv_v, (int, float)) and math.isfinite(tbv_v) and tbv_v > 0:
                 tbv_stock[pk] = float(tbv_v)
@@ -2012,14 +2088,14 @@ def build_ratios_and_valuation_inputs(
             if b.get("at1_equity") is not None:
                 at1_vals[p] = {"val": float(b["at1_equity"]), "unit": b_ccy, "end": b_end}
             bv = b.get("book_value")
-            if bv is None:
+            if bv is None and not b.get("missing_deductions"):
                 bv = _val("stockholders_equity", p)
             if bv is not None:
                 bv_vals[p] = {"val": float(bv), "unit": b_ccy, "end": b_end}
             if b.get("intangibles") is not None:
                 intang_vals[p] = {"val": float(b["intangibles"]), "unit": b_ccy, "end": b_end}
             tbv = b.get("tangible_book_value")
-            if tbv is None:
+            if tbv is None and not b.get("missing_deductions"):
                 tbv = _val("tangible_equity", p)
             if tbv is not None:
                 tbv_vals[p] = {"val": float(tbv), "unit": b_ccy, "end": b_end}
@@ -2623,11 +2699,19 @@ def build_ratios_and_valuation_inputs(
         )
 
         latest_bridge: dict[str, Any] | None = None
+        equity_warning = None
         if bridge_map:
-            non_ltm_keys = [k for k in bridge_map if k != "LTM"]
-            latest_p = max(non_ltm_keys or list(bridge_map.keys()), key=_period_sort_key)
+            keys = [k for k in bridge_map if k != "LTM"] or list(bridge_map)
+            newest = max(keys, key=_period_sort_key)
+            latest_p = max(
+                (k for k in keys if not bridge_map[k].get("missing_deductions")),
+                key=_period_sort_key,
+            )
             latest_bridge = dict(bridge_map[latest_p])
             latest_bridge["bs_period"] = latest_p
+            if newest != latest_p:
+                missing = " and ".join(bridge_map[newest]["missing_deductions"])
+                equity_warning = f"Using {latest_p} book value because {newest} omits {missing}."
         elif bv_vals:
             latest_p = max(bv_vals.keys(), key=_period_sort_key)
             latest_bridge = {
@@ -2792,6 +2876,8 @@ def build_ratios_and_valuation_inputs(
                 "template": "bank",
                 "currency": str(latest_bridge.get("currency") or ""),
                 "bs_period": bp,
+                "equity_warning": equity_warning,
+                "intangibles_carried_from": latest_bridge.get("intangibles_carried_from"),
                 "bs_period_end": str(latest_bridge.get("period_end") or ""),
                 "total_equity": latest_bridge.get("total_equity"),
                 "nci": latest_bridge.get("nci"),
@@ -3581,6 +3667,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                     "ordinaryshareholders",
                     "equityattributabletoownersoftheparentwithoutat1",
                 )
+                or lbl in ("equity (common)", "common shareholders' equity")
                 or "equity-attributable-to-commerzbank-shareholders" in concept
             ):
                 if ordinary_explicit is None:
@@ -3588,7 +3675,11 @@ def extract_bank_equity_bridge_from_bs_tree(
                 continue
 
             # 3. Parent Equity (may include or exclude AT1 depending on bank)
-            if local == "equityattributabletoownersofparent":
+            if local == "equityattributabletoownersofparent" or lbl in (
+                "total equity excluding non-controlling interests",
+                "group shareholders' equity:",
+                "group net equity",
+            ):
                 if parent_eq is None:
                     parent_eq = val
                 continue
@@ -3596,6 +3687,7 @@ def extract_bank_equity_bridge_from_bs_tree(
             # 4. Non-controlling interests (NCI)
             if (
                 local == "noncontrollinginterests"
+                or lbl == "minorities"
                 or "190_minority_interests" in concept
                 or "non-controlling interest" in lbl
                 or "noncontrolling interest" in lbl
@@ -3656,6 +3748,7 @@ def extract_bank_equity_bridge_from_bs_tree(
                     "intangible non-current assets",
                     "intangible assets and goodwill",
                     "goodwill and other intangible assets",
+                    "goodwill and intangible assets",
                     "goodwill and intangibles",
                     "goodwill & intangibles",
                     "goodwill and other intangibles",
@@ -3711,6 +3804,7 @@ def extract_bank_equity_bridge_from_bs_tree(
         at1_in_parent: bool | None = None
         book_val: float | None = None
 
+        has_total = total_eq is not None
         if ordinary_explicit is not None:
             book_val = ordinary_explicit
             at1_in_parent = False
@@ -3776,8 +3870,10 @@ def extract_bank_equity_bridge_from_bs_tree(
             "currency": ccy,
             "period_end": str((period_meta.get(p) or {}).get("period_end") or ""),
             "total_equity": round(total_eq, 2) if total_eq is not None else None,
-            "nci": round(nci_val, 2),
-            "at1_equity": round(at1_val, 2),
+            "nci": round(nci_val, 2) if nci is not None else None,
+            "at1_equity": round(at1_val, 2) if at1 is not None or part_at1 is not None else None,
+            "ordinary_equity_independent": ordinary_explicit is not None
+            or (parent_eq is None and not has_total),
             "at1_in_parent_equity": at1_in_parent,
             "book_value": round(book_val, 2),
             "intangibles": round(intang_val, 2) if intang_val is not None else None,
@@ -4377,6 +4473,8 @@ def compute_bank_valuation(
         "currency_mismatch": currency_mismatch,
         "bs_period": valuation_inputs.get("bs_period"),
         "bs_period_end": valuation_inputs.get("bs_period_end"),
+        "equity_warning": valuation_inputs.get("equity_warning"),
+        "intangibles_carried_from": valuation_inputs.get("intangibles_carried_from"),
         "total_equity": valuation_inputs.get("total_equity"),
         "nci": valuation_inputs.get("nci"),
         "at1_equity": valuation_inputs.get("at1_equity"),

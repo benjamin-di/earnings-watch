@@ -2236,6 +2236,8 @@ export function renderRatiosValuationPaneHtml(
       <div class="fin-val-card">
         <div class="fin-val-head">
           <strong>Bank Valuation &amp; Equity → TBV → CET1 Bridge</strong>
+          ${valuation.equity_warning ? `<span class="doc-sub">${esc(valuation.equity_warning)}</span>` : ""}
+          ${valuation.intangibles_carried_from ? `<span class="doc-sub">TBV uses intangibles from ${esc(valuation.intangibles_carried_from)}.</span>` : ""}
           <span class="doc-sub">Book Value = Total Equity − NCI − AT1 · TBV = Book Value − Intangibles${valuation.bs_period ? ` · BS ${esc(valuation.bs_period)}` : ""}</span>
         </div>
         ${

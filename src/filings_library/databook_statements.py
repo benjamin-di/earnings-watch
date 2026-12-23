@@ -13,21 +13,29 @@ import io
 import json
 import math
 import re
+import zipfile
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import openpyxl
 
 from filings_library.databook_extract import (
+    _canonical_period_end,
+    _filter_non_reported_subcolumns,
+    _is_year_int,
+    _max_allowed_period_end,
     _norm_label,
     _parse_header_pair,
     _read_sheet_grid_with_merged_fill,
     _scope_col_periods_to_group_block,
     _should_skip_sheet,
     _slugify,
+    databook_document_period,
     detect_sheet_scale_and_currency,
-    sheet_scale,
     parse_period_column_header,
+    sheet_scale,
 )
+from filings_library.databook_layout import SheetScope, classify_sheet_scope
 from filings_library.financials import sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
 
@@ -35,11 +43,34 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-DATABOOK_TREE_EXTRACTOR_VERSION = "databook-stmts-4"
+DATABOOK_TREE_EXTRACTOR_VERSION = "databook-stmts-5"
+
+_CONVERTER_ID = "databook-statement-tree"
+_PROBE_CONVERTER_ID = "databook-statement-tree-probe"
 
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _BS_TOTAL_RE = re.compile(
-    r"^(?:total\s+assets|total\s+liabilities|total\s+equity|total\s+liabilities\s*(?:and|&)\s*equity|equity)$",
+    r"^(?:total\s+assets|total\s+liabilities|total\s+equity|total\s+shareholders'?\s+equity|"
+    r"total\s+liabilities\s*(?:and|&)\s*equity|total\s+equity\s*(?:and|&)\s*liabilities|equity)$",
+    re.IGNORECASE,
+)
+_BS_EVIDENCE_TOTAL_RE = re.compile(
+    r"^(?:total\s+assets|total\s+liabilities|total\s+equity|total\s+shareholders'?\s+equity|"
+    r"total\s+liabilities\s*(?:and|&)\s*equity|total\s+equity\s*(?:and|&)\s*liabilities)$",
+    re.IGNORECASE,
+)
+_BS_TOKEN_RE = re.compile(
+    r"\bbs\b|\bbalance\s*sheets?\b|\bstatement\s+of\s+financial\s+position\b|\bfinancial\s+position\b",
+    re.IGNORECASE,
+)
+_BS_LIABILITIES_EQUITY_RE = re.compile(
+    r"\bliabilities\b.*\bequity\b|\bequity\b.*\bliabilities\b|\bliabilities\b|\bequity\b",
+    re.IGNORECASE,
+)
+_BS_NON_GROUP_RE = re.compile(
+    r"\b(?:standalone|parent(?:\s+only|\s+company)?|bank\s+only|company\s+only|entity\s+only|"
+    r"subsidiar(?:y|ies)|changes\s+in\s+equity|equity\s+movement|off[- ]?balance|"
+    r"pillar\s*3|rwa|reconciliation|non-?gaap)\b",
     re.IGNORECASE,
 )
 _REPEATED_HEADER_TOKEN_RE = re.compile(
@@ -50,12 +81,18 @@ _SECTION_HEADER_MAP: dict[str, str] = {
     "assets": "assets",
     "liabilities & equity": "liabilities-equity",
     "liabilities and equity": "liabilities-equity",
+    "equity & liabilities": "liabilities-equity",
+    "equity and liabilities": "liabilities-equity",
     "total liabilities & equity": "liabilities-equity",
     "total liabilities and equity": "liabilities-equity",
+    "total equity & liabilities": "liabilities-equity",
+    "total equity and liabilities": "liabilities-equity",
     "liabilities": "liabilities",
     "total liabilities": "liabilities",
     "equity": "equity",
     "total equity": "equity",
+    "total shareholders' equity": "equity",
+    "total shareholders equity": "equity",
 }
 
 
@@ -137,15 +174,60 @@ _PNL_SKIP_ROW_RE = re.compile(
 )
 
 
-def _find_balance_sheet_name(sheetnames: list[str]) -> str | None:
-    for name in sheetnames:
-        norm = _norm_label(name).replace(" ", "")
-        if norm in {"balancesheet", "consolidatedbalancesheet", "bs"}:
-            return name
-    for name in sheetnames:
-        if "balance" in _norm_label(name) and "sheet" in _norm_label(name):
-            return name
+_BS_EXPLICIT_COMPACT_NAMES = frozenset(
+    {
+        "balancesheet",
+        "consolidatedbalancesheet",
+        "condensedconsolidatedbalancesheet",
+        "condensedconsolidatedbs",
+        "groupbalancesheet",
+        "groupbs",
+        "bs",
+        "statementoffinancialposition",
+        "consolidatedstatementoffinancialposition",
+        "condensedconsolidatedstatementoffinancialposition",
+    }
+)
+
+
+def _classify_bs_sheet_candidate(name: str) -> tuple[int, bool] | None:
+    """Return `(tier, requires_le_evidence)` for a group-eligible BS sheet, or `None`."""
+    norm = _norm_label(name)
+    if not norm or _should_skip_sheet(norm) or _BS_NON_GROUP_RE.search(norm):
+        return None
+    if classify_sheet_scope(norm) == "segment":
+        return None
+    compact = norm.replace(" ", "")
+    if compact in _BS_EXPLICIT_COMPACT_NAMES:
+        return (3, False)
+    if _BS_TOKEN_RE.search(norm):
+        if any(kw in norm for kw in ("group", "consolidated", "financial position")):
+            return (3, False)
+        return (2, False)
+    if _BS_LIABILITIES_EQUITY_RE.search(norm) and not any(
+        excl in norm for excl in ("share", "capital", "ratio", "dividend", "eps", "movement")
+    ):
+        return (1, True)
     return None
+
+
+def _find_balance_sheet_candidates(sheetnames: list[str]) -> list[tuple[int, str, int, bool]]:
+    """Return all eligible BS candidate tabs as `(sheet_idx, name, tier, requires_le_evidence)`."""
+    candidates: list[tuple[int, str, int, bool]] = []
+    for idx, name in enumerate(sheetnames):
+        classified = _classify_bs_sheet_candidate(name)
+        if classified is not None:
+            tier, requires_le_evidence = classified
+            candidates.append((idx, name, tier, requires_le_evidence))
+    return candidates
+
+
+def _find_balance_sheet_name(sheetnames: list[str]) -> str | None:
+    candidates = _find_balance_sheet_candidates(sheetnames)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: (-c[2], c[0]))
+    return candidates[0][1]
 
 
 def _find_pnl_sheet_name(sheetnames: list[str]) -> str | None:
@@ -435,56 +517,98 @@ def _extract_databook_pnl_block(
     return block, latest_pe
 
 
-def _extract_databook_bs_block(
-    wb: Any,
+def _title_rows_reject_group_bs(norm_sheet_name: str, title_rows: list[str]) -> SheetScope | None:
+    """Return `SheetScope` if the sheet is group-eligible, or `None` when segment/non-group."""
+    scope = classify_sheet_scope(norm_sheet_name, title_rows)
+    if scope == "segment":
+        return None
+    for tr in title_rows:
+        has_group_marker = "group" in tr or "consolidated" in tr
+        if not has_group_marker and classify_sheet_scope(tr) == "segment":
+            return None
+        if not has_group_marker and _BS_NON_GROUP_RE.search(tr):
+            return None
+    return scope
+
+
+def _extract_databook_bs_sheet(
+    ws: Any,
     *,
+    bs_name: str,
+    requires_le_evidence: bool,
     filing_date: str,
     fy_end_month: int = 12,
     default_currency: str = "",
-) -> tuple[dict[str, Any], str] | None:
-    """Extract a Contract A `bs` statement block + latest period_end from a databook workbook."""
-    bs_name = _find_balance_sheet_name(list(wb.sheetnames))
-    if bs_name is None:
-        return None
-    ws = wb[bs_name]
+) -> tuple[dict[str, Any], str, SheetScope, int] | None:
+    """Extract a Contract A `bs` block from one candidate worksheet, or `None`."""
     grid = _read_sheet_grid_with_merged_fill(ws, max_rows=250, max_cols=80)
     if not grid:
+        return None
+
+    norm_name = _norm_label(bs_name)
+    title_rows = [
+        joined
+        for row in grid[:6]
+        if (joined := " ".join(_norm_label(c) for c in row[:4] if isinstance(c, str) and c.strip()))
+    ]
+    scope = _title_rows_reject_group_bs(norm_name, title_rows)
+    if scope is None:
         return None
 
     _caption, _dec, detected_ccy = detect_sheet_scale_and_currency(grid)
     scale = sheet_scale(ws, grid)
     currency = detected_ccy or default_currency or "EUR"
     locator = f"section:sheet-{_slugify(bs_name)}"
+    clean_filed = sanitize_filed_date(filing_date)
 
     # Locate the header row with the most parsed instant period dates
     col_periods: dict[int, tuple[int, str, str, str]] = {}
-    header_end_row = 0
+    header_r_idx = 0
     max_cols = max(len(r) for r in grid)
     for r_idx in range(min(12, len(grid))):
         top_row = grid[r_idx]
+        if any(
+            isinstance(c, (int, float)) and not isinstance(c, bool) and not _is_year_int(c)
+            for c in top_row[1:]
+        ):
+            continue
         sub_row = grid[r_idx + 1] if r_idx + 1 < len(grid) else []
+        sub_has_non_year_nums = any(
+            isinstance(c, (int, float)) and not isinstance(c, bool) and not _is_year_int(c)
+            for c in sub_row[1:]
+        )
         found: dict[int, tuple[int, str, str, str]] = {}
         for c_idx in range(1, max_cols):
             top_val = str(top_row[c_idx] or "") if c_idx < len(top_row) else ""
-            sub_val = str(sub_row[c_idx] or "") if c_idx < len(sub_row) else ""
+            sub_val = (
+                ""
+                if sub_has_non_year_nums
+                else (str(sub_row[c_idx] or "") if c_idx < len(sub_row) else "")
+            )
             parsed = parse_period_column_header(
                 top_val,
                 sub_val,
                 is_balance_sheet=True,
                 fy_end_month=fy_end_month,
-                filed_date=filing_date,
+                filed_date=clean_filed,
             )
             if parsed is not None:
                 found[c_idx] = parsed
         if len(found) > len(col_periods):
             col_periods = found
-            header_end_row = r_idx + 1
+            header_r_idx = r_idx
 
     if not col_periods:
         return None
 
+    col_periods = _filter_non_reported_subcolumns(grid, header_r_idx, col_periods)
+    col_periods = _scope_col_periods_to_group_block(grid, header_r_idx, col_periods)
+    if not col_periods:
+        return None
+
     sorted_cols = sorted(col_periods.keys())
-    latest_pe = max(col_periods[c][3] for c in sorted_cols)
+    header_end_row = header_r_idx + 1
+    label_col = _detect_label_col(grid, start_row=header_end_row, min_data_col=sorted_cols[0])
 
     # Pass 1: Read rows with raw indent/bold metadata and handle repeated header blocks
     raw_rows: list[dict[str, Any]] = []
@@ -496,8 +620,11 @@ def _extract_databook_bs_block(
         if not row:
             continue
         next_row = grid[r_idx + 1] if r_idx + 1 < len(grid) else []
-        label_raw = row[0]
-        label = re.sub(r"\s+", " ", str(label_raw).strip()) if label_raw is not None else ""
+        label_raw = row[label_col] if label_col < len(row) else None
+        if label_raw is None or isinstance(label_raw, (bool, int, float)):
+            label = ""
+        else:
+            label = re.sub(r"\s+", " ", str(label_raw).strip())
         norm_lbl = _norm_label(label) if label else ""
 
         if _is_repeated_period_header_row(row, next_row, sorted_cols, fy_end_month=fy_end_month):
@@ -521,9 +648,10 @@ def _extract_databook_bs_block(
         if norm_lbl in {"€m", "$m", "£m", "in €m", "in eur m"}:
             continue
 
-        indent, is_bold = _row_indent_and_bold(ws, r_idx + 1)
+        indent, is_bold = _row_indent_and_bold(ws, r_idx + 1, col_idx_1based=label_col + 1)
         values_list: list[dict[str, Any]] = []
         val_by_col: dict[int, float] = {}
+        seen_pe: set[str] = set()
         for c_idx in sorted_cols:
             if c_idx >= len(row):
                 continue
@@ -533,8 +661,11 @@ def _extract_databook_bs_block(
             fv = float(cell_v)
             if not math.isfinite(fv):
                 continue
-            scaled = round(fv * scale, 2)
             pe = col_periods[c_idx][3]
+            if pe in seen_pe:
+                continue
+            seen_pe.add(pe)
+            scaled = round(fv * scale, 2)
             val_by_col[c_idx] = scaled
             values_list.append(
                 {
@@ -566,8 +697,15 @@ def _extract_databook_bs_block(
 
         is_total = bool(_BS_TOTAL_RE.match(label)) or (is_bold and "total" in norm_lbl)
         if is_total:
-            if norm_lbl in {"total liabilities and equity", "total liabilities & equity"} and (
-                active_section == "assets"
+            if (
+                norm_lbl
+                in {
+                    "total liabilities and equity",
+                    "total liabilities & equity",
+                    "total equity and liabilities",
+                    "total equity & liabilities",
+                }
+                and active_section == "assets"
             ):
                 active_section = "liabilities-equity"
             elif norm_lbl == "total liabilities" and active_section in {
@@ -584,7 +722,11 @@ def _extract_databook_bs_block(
                 )
                 if not has_prior_items or active_section == "assets":
                     active_section = "liabilities"
-            elif norm_lbl == "total equity" and active_section in {"assets", "liabilities"}:
+            elif norm_lbl in {
+                "total equity",
+                "total shareholders' equity",
+                "total shareholders equity",
+            } and active_section in {"assets", "liabilities"}:
                 active_section = "equity"
 
         raw_rows.append(
@@ -598,6 +740,26 @@ def _extract_databook_bs_block(
                 "_vals": val_by_col,
             }
         )
+
+    # Some workbooks continue with ratios and per-share measures on the same tab.
+    # Keep a leading total in a top-down layout, stop at a closing grand total.
+    seen_equity = False
+    for idx, item in enumerate(raw_rows):
+        if item["is_abstract"]:
+            continue
+        name = _norm_label(item["label"])
+        if seen_equity and _SECTION_HEADER_MAP.get(name) == "liabilities-equity":
+            del raw_rows[idx + 1 :]
+            break
+        if _SECTION_HEADER_MAP.get(name) == "equity":
+            seen_equity = True
+
+    if requires_le_evidence:
+        has_bs_evidence = any(
+            not r["is_abstract"] and bool(_BS_EVIDENCE_TOTAL_RE.match(r["label"])) for r in raw_rows
+        )
+        if not has_bs_evidence:
+            return None
 
     # Normalize raw Excel indent levels per sheet so sheets using indent=2/4 preserve hierarchy
     sorted_indents = sorted(
@@ -752,6 +914,19 @@ def _extract_databook_bs_block(
     if not calculations:
         return None
 
+    data_ends = [str(v["end"]) for r in raw_rows for v in r["values"] if v.get("end")]
+    if not data_ends:
+        return None
+    latest_pe = max(data_ends)
+
+    has_assets = any("asset" in _norm_label(r["label"]) for r in raw_rows if r["is_total"])
+    has_le = any(
+        "liabilit" in _norm_label(r["label"]) or "equity" in _norm_label(r["label"])
+        for r in raw_rows
+        if r["is_total"]
+    )
+    both_sides = 1 if (has_assets and has_le) else 0
+
     clean_rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in raw_rows]
     block = {
         "title": f"Consolidated Balance Sheet ({bs_name})",
@@ -761,7 +936,83 @@ def _extract_databook_bs_block(
         "rows": clean_rows,
         "calculations": calculations,
     }
-    return block, latest_pe
+    return block, latest_pe, scope, both_sides
+
+
+def _matching_asset_totals(assets: dict[str, Any], liabilities: dict[str, Any]) -> bool:
+    """A split balance sheet needs the same currency and matching totals at each date."""
+    if assets["unit"] != liabilities["unit"]:
+        return False
+
+    def totals(block: dict[str, Any], labels: set[str]) -> dict[str, float]:
+        for row in block["rows"]:
+            if not row["is_abstract"] and _norm_label(row["label"]) in labels:
+                return {cell["end"]: cell["val"] for cell in row["values"]}
+        return {}
+
+    left = totals(assets, {"total assets"})
+    right = totals(liabilities, {"total liabilities and equity", "total liabilities & equity"})
+    return (
+        bool(left)
+        and left.keys() == right.keys()
+        and all(left[end] > 0 and math.isclose(left[end], right[end], rel_tol=1e-5) for end in left)
+    )
+
+
+def _extract_databook_bs_block(
+    wb: Any,
+    *,
+    filing_date: str,
+    fy_end_month: int = 12,
+    default_currency: str = "",
+) -> tuple[dict[str, Any], str] | None:
+    """Extract the best group-scoped Contract A `bs` block + latest period_end from a workbook."""
+    candidates = _find_balance_sheet_candidates(list(wb.sheetnames))
+    if not candidates:
+        return None
+
+    best_score: tuple[str, int, int, int, int, int] | None = None
+    best_result: tuple[dict[str, Any], str] | None = None
+    for sheet_idx, bs_name, tier, requires_le_evidence in candidates:
+        res = _extract_databook_bs_sheet(
+            wb[bs_name],
+            bs_name=bs_name,
+            requires_le_evidence=requires_le_evidence,
+            filing_date=filing_date,
+            fy_end_month=fy_end_month,
+            default_currency=default_currency,
+        )
+        if res is None:
+            continue
+        block, latest_pe, scope, both_sides = res
+        if not both_sides and re.search(r"\bliabilities$", bs_name, re.I):
+            partner = re.sub(r"\bliabilities$", "Assets", bs_name, flags=re.I)
+            if partner in wb.sheetnames:
+                assets = _extract_databook_bs_sheet(
+                    wb[partner],
+                    bs_name=partner,
+                    requires_le_evidence=False,
+                    filing_date=filing_date,
+                    fy_end_month=fy_end_month,
+                    default_currency=default_currency,
+                )
+                if assets and _matching_asset_totals(assets[0], block):
+                    for key in ("rows", "calculations"):
+                        block[key] = assets[0][key] + block[key]
+                    both_sides = 1
+        scope_rank = 1 if scope == "group" else 0
+        score = (
+            latest_pe,
+            scope_rank,
+            tier,
+            both_sides,
+            len(block["calculations"]),
+            -sheet_idx,
+        )
+        if best_score is None or score > best_score:
+            best_score = score
+            best_result = (block, latest_pe)
+    return best_result
 
 
 def extract_databook_balance_sheet_tree(
@@ -774,7 +1025,11 @@ def extract_databook_balance_sheet_tree(
     default_currency: str = "",
 ) -> dict[str, Any] | None:
     """Build a Contract A `statement_tree.json` dict for databook BS and/or P&L tabs, or `None`."""
-    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=False)
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True, read_only=False)
+    except (zipfile.BadZipFile, KeyError, ValueError, OSError, SyntaxError):
+        # A corrupt download must not prevent inspecting another edition.
+        return None
     try:
         statements: dict[str, Any] = {}
         period_ends: list[str] = []
@@ -821,81 +1076,384 @@ def extract_databook_balance_sheet_tree(
         wb.close()
 
 
+def _statement_latest_period_end(stmt_block: dict[str, Any] | None) -> str:
+    if not isinstance(stmt_block, dict):
+        return ""
+    ends = [
+        str(v["end"])
+        for r in stmt_block.get("rows", ())
+        if isinstance(r, dict)
+        for v in r.get("values", ())
+        if isinstance(v, dict) and v.get("end")
+    ]
+    return max(ends) if ends else ""
+
+
+def _doc_hint_period_end(
+    *,
+    title: str,
+    period_end: str,
+    fiscal_period: str,
+    clean_filed: str,
+    fy_end_month: int,
+) -> str:
+    """Best-effort metadata period hint used ONLY to order workbook inspection efficiently."""
+    max_pe = _max_allowed_period_end(clean_filed).isoformat()
+    clean_pe = sanitize_filed_date(period_end)
+    if clean_pe and clean_pe <= max_pe:
+        return clean_pe
+    canonical = databook_document_period(
+        fiscal_period=fiscal_period,
+        title=title,
+        fy_end_month=fy_end_month,
+    )
+    if canonical:
+        end = _canonical_period_end(canonical, fy_end_month)
+        if end is not None and end.isoformat() <= max_pe:
+            return end.isoformat()
+    return ""
+
+
+@dataclass
+class _ProbedWorkbook:
+    doc_id: str
+    sha: str
+    clean_filed: str
+    bs_pe: str
+    pnl_pe: str
+    tree: dict[str, Any] | None = None
+
+
+def _probe_converter_id(clean_filed: str, fy_end_month: int) -> str:
+    return f"{_PROBE_CONVERTER_ID}:{clean_filed or 'undated'}:{fy_end_month}"
+
+
+def _read_cached_probe(
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    *,
+    sha: str,
+    clean_filed: str,
+    fy_end_month: int,
+) -> tuple[str, str] | None:
+    art = store.get_artifact(
+        source_sha256=sha,
+        kind=ArtifactKind.STATEMENT_TREE,
+        converter_id=_probe_converter_id(clean_filed, fy_end_month),
+        converter_version=DATABOOK_TREE_EXTRACTOR_VERSION,
+    )
+    if art is None:
+        return None
+    art_sha = str(art.get("artifact_sha256") or "")
+    if not art_sha or not cas.has(art_sha):
+        return None
+    try:
+        payload = json.loads(cas.get_bytes(art_sha).decode("utf-8"))
+    except Exception:
+        return None
+    if payload.get("clean_filed") != clean_filed or payload.get("fy_end_month") != fy_end_month:
+        return None
+    return str(payload.get("bs_pe") or ""), str(payload.get("pnl_pe") or "")
+
+
+def _write_cached_probe(
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    *,
+    sha: str,
+    clean_filed: str,
+    fy_end_month: int,
+    bs_pe: str,
+    pnl_pe: str,
+) -> None:
+    payload = json.dumps(
+        {
+            "clean_filed": clean_filed,
+            "fy_end_month": fy_end_month,
+            "bs_pe": bs_pe,
+            "pnl_pe": pnl_pe,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    art_sha = cas.put_bytes(payload)
+    with store.transaction():
+        store.put_artifact(
+            source_sha256=sha,
+            kind=ArtifactKind.STATEMENT_TREE,
+            converter_id=_probe_converter_id(clean_filed, fy_end_month),
+            converter_version=DATABOOK_TREE_EXTRACTOR_VERSION,
+            artifact_sha256=art_sha,
+            byte_size=len(payload),
+        )
+
+
+def _filter_tree_statements(tree: dict[str, Any], allowed_kinds: set[str]) -> dict[str, Any] | None:
+    kept = {k: v for k, v in (tree.get("statements") or {}).items() if k in allowed_kinds}
+    if not kept:
+        return None
+    ends = [_statement_latest_period_end(v) for v in kept.values()]
+    ends = [e for e in ends if e]
+    if not ends:
+        return None
+    filtered = dict(tree)
+    filtered["statements"] = kept
+    filtered["period_end"] = max(ends)
+    if not sanitize_filed_date(str(filtered.get("filing_date") or "")):
+        filtered["filing_date"] = filtered["period_end"]
+    return filtered
+
+
 def sync_databook_statement_trees_for_company(
     company: CompanyTarget,
     store: FilingsStore,
     cas: ContentAddressedStore,
 ) -> int:
-    """Extract Contract A Balance Sheet from the newest `.xlsx` databook for `company`."""
+    """Select and sync Contract A databook BS (and P&L) trees by actual valid covered period."""
     rows = store.conn.execute(
         """
-        SELECT document_id, title, filing_date, source_sha256, source_mime
+        SELECT document_id, title, filing_date, period_end, fiscal_period, created_at,
+               source_sha256, source_mime
         FROM documents
         WHERE source_key = ?
           AND LOWER(source_mime) LIKE '%spreadsheetml%'
-        ORDER BY filing_date DESC, created_at DESC, document_id DESC
         """,
         (company.source_key,),
     ).fetchall()
     if not rows:
         return 0
 
-    # Pick newest edition only (older editions drop/restate periods)
-    doc = rows[0]
-    doc_id = str(doc["document_id"])
-    sha = str(doc["source_sha256"] or "")
-    if not sha or not cas.has(sha):
-        return 0
-
-    xlsx_bytes = cas.get_bytes(sha)
-    if not xlsx_bytes.startswith(b"PK"):
-        return 0
-
-    existing = store.get_filing_statement_tree(doc_id)
-    if existing is not None:
-        ex_sha = str(existing.get("tree_sha256") or "")
-        if ex_sha and cas.has(ex_sha):
+    existing_meta: dict[str, dict[str, Any]] = {}
+    existing_tree_json: dict[str, dict[str, Any] | None] = {}
+    higher_priority_doc_ids: set[str] = set()
+    for meta in store.list_filing_statement_trees(company.source_key, limit=500):
+        did = str(meta["document_id"])
+        existing_meta[did] = meta
+        tsha = str(meta.get("tree_sha256") or "")
+        parsed_tree: dict[str, Any] | None = None
+        if tsha and cas.has(tsha):
             try:
-                ex_tree = json.loads(cas.get_bytes(ex_sha).decode("utf-8"))
-                if ex_tree.get("source_method") in _HIGHER_PRIORITY_METHODS:
-                    return 0
-                if ex_tree.get("extractor_version") == DATABOOK_TREE_EXTRACTOR_VERSION:
-                    return 0
+                parsed_tree = json.loads(cas.get_bytes(tsha).decode("utf-8"))
             except Exception:
-                pass
+                parsed_tree = None
+        existing_tree_json[did] = parsed_tree
+        if parsed_tree is not None and parsed_tree.get("source_method") in _HIGHER_PRIORITY_METHODS:
+            higher_priority_doc_ids.add(did)
 
-    tree = extract_databook_balance_sheet_tree(
-        xlsx_bytes,
-        document_id=doc_id,
-        source_key=company.source_key,
-        filing_date=str(doc["filing_date"] or ""),
-        fy_end_month=company.fy_end_month,
-    )
-    if tree is None:
-        return 0
+    # Sort candidates by metadata period hint + real filing date descending (hints only; confirmed by content)
+    candidates: list[tuple[tuple[str, str, str, str], Any, str]] = []
+    retained_xlsx_doc_ids: set[str] = set()
+    for doc in rows:
+        did = str(doc["document_id"])
+        if did in higher_priority_doc_ids:
+            continue
+        sha = str(doc["source_sha256"] or "")
+        if not sha or not cas.has(sha):
+            continue
+        retained_xlsx_doc_ids.add(did)
+        clean_filed = sanitize_filed_date(str(doc["filing_date"] or ""))
+        hint_pe = _doc_hint_period_end(
+            title=str(doc["title"] or ""),
+            period_end=str(doc["period_end"] or ""),
+            fiscal_period=str(doc["fiscal_period"] or ""),
+            clean_filed=clean_filed,
+            fy_end_month=company.fy_end_month,
+        )
+        sort_key = (hint_pe, clean_filed, str(doc["created_at"] or ""), did)
+        candidates.append((sort_key, doc, clean_filed))
 
-    tree_bytes = json.dumps(tree, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    tree_sha = cas.put_bytes(tree_bytes)
-    with store.transaction():
-        store.put_artifact(
-            source_sha256=sha,
-            kind=ArtifactKind.STATEMENT_TREE,
-            converter_id="databook-statement-tree",
-            converter_version=DATABOOK_TREE_EXTRACTOR_VERSION,
-            artifact_sha256=tree_sha,
-            byte_size=len(tree_bytes),
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    best_bs: _ProbedWorkbook | None = None
+    best_bs_key: tuple[str, str, int, str, str] | None = None
+    best_pnl: _ProbedWorkbook | None = None
+    best_pnl_key: tuple[str, str, int, str, str] | None = None
+    probed_by_doc: dict[str, _ProbedWorkbook] = {}
+
+    for _sort_key, doc, clean_filed in candidates:
+        doc_id = str(doc["document_id"])
+        sha = str(doc["source_sha256"] or "")
+        created_at = str(doc["created_at"] or "")
+
+        # Safe branch-and-bound pruning: a dated workbook cannot validly report a period beyond
+        # _max_allowed_period_end(clean_filed), so skip opening it if it cannot beat best BS or P&L.
+        if clean_filed:
+            max_possible_pe = _max_allowed_period_end(clean_filed).isoformat()
+            can_beat_bs = (
+                best_bs is None
+                or max_possible_pe > best_bs.bs_pe
+                or (max_possible_pe == best_bs.bs_pe and clean_filed >= best_bs.clean_filed)
+            )
+            can_beat_pnl = (
+                best_pnl is None
+                or max_possible_pe > best_pnl.pnl_pe
+                or (max_possible_pe == best_pnl.pnl_pe and clean_filed >= best_pnl.clean_filed)
+            )
+            if not can_beat_bs and not can_beat_pnl:
+                continue
+
+        cached = _read_cached_probe(
+            store,
+            cas,
+            sha=sha,
+            clean_filed=clean_filed,
+            fy_end_month=company.fy_end_month,
         )
-        store.upsert_filing_statement_tree(
-            document_id=doc_id,
-            source_key=company.source_key,
-            accession=str(tree["accession"]),
-            form_type=str(tree["form_type"]),
-            filing_date=str(tree["filing_date"]),
-            period_end=str(tree["period_end"]),
-            tree_sha256=tree_sha,
-            statement_kinds=sorted(tree["statements"].keys()),
+        extracted_tree: dict[str, Any] | None = None
+        if cached is not None:
+            bs_pe, pnl_pe = cached
+        else:
+            xlsx_bytes = cas.get_bytes(sha)
+            if not xlsx_bytes.startswith(b"PK"):
+                bs_pe, pnl_pe = "", ""
+            else:
+                extracted_tree = extract_databook_balance_sheet_tree(
+                    xlsx_bytes,
+                    document_id=doc_id,
+                    source_key=company.source_key,
+                    filing_date=clean_filed,
+                    fy_end_month=company.fy_end_month,
+                )
+                stmts = (extracted_tree or {}).get("statements") or {}
+                bs_pe = _statement_latest_period_end(stmts.get("bs"))
+                pnl_pe = _statement_latest_period_end(stmts.get("pnl"))
+            _write_cached_probe(
+                store,
+                cas,
+                sha=sha,
+                clean_filed=clean_filed,
+                fy_end_month=company.fy_end_month,
+                bs_pe=bs_pe,
+                pnl_pe=pnl_pe,
+            )
+
+        if not bs_pe and not pnl_pe:
+            continue
+
+        probed = _ProbedWorkbook(
+            doc_id=doc_id,
+            sha=sha,
+            clean_filed=clean_filed,
+            bs_pe=bs_pe,
+            pnl_pe=pnl_pe,
+            tree=extracted_tree,
         )
-    return 1
+        probed_by_doc[doc_id] = probed
+
+        if bs_pe:
+            bs_key = (bs_pe, clean_filed, 1 if pnl_pe else 0, created_at, doc_id)
+            if best_bs_key is None or bs_key > best_bs_key:
+                best_bs_key = bs_key
+                best_bs = probed
+
+        if pnl_pe:
+            pnl_key = (pnl_pe, clean_filed, 1 if bs_pe else 0, created_at, doc_id)
+            if best_pnl_key is None or pnl_key > best_pnl_key:
+                best_pnl_key = pnl_key
+                best_pnl = probed
+
+    # Determine desired persisted trees: winning BS workbook + preserve P&L where possible
+    desired: dict[str, set[str]] = {}
+    if best_bs is not None:
+        if best_bs.pnl_pe:
+            if (
+                best_pnl is not None
+                and best_pnl.doc_id != best_bs.doc_id
+                and best_pnl.pnl_pe > best_bs.pnl_pe
+            ):
+                desired[best_bs.doc_id] = {"bs"}
+                desired[best_pnl.doc_id] = {"pnl"}
+            else:
+                desired[best_bs.doc_id] = {"bs", "pnl"}
+        else:
+            desired[best_bs.doc_id] = {"bs"}
+            if best_pnl is not None and best_pnl.doc_id != best_bs.doc_id:
+                desired[best_pnl.doc_id] = {"pnl"}
+    elif best_pnl is not None:
+        desired[best_pnl.doc_id] = {"pnl"}
+
+    written = 0
+    for doc_id, desired_kinds in desired.items():
+        probed = probed_by_doc[doc_id]
+        expected_pe = max(
+            pe
+            for kind, pe in (("bs", probed.bs_pe), ("pnl", probed.pnl_pe))
+            if kind in desired_kinds and pe
+        )
+        ex_tree = existing_tree_json.get(doc_id)
+        if (
+            ex_tree is not None
+            and ex_tree.get("source_method") == "databook_xlsx"
+            and ex_tree.get("extractor_version") == DATABOOK_TREE_EXTRACTOR_VERSION
+            and ex_tree.get("source_sha256") == probed.sha
+            and ex_tree.get("edition_key")
+            == _probe_converter_id(probed.clean_filed, company.fy_end_month)
+            and set((ex_tree.get("statements") or {}).keys()) == desired_kinds
+            and str(ex_tree.get("period_end") or "") == expected_pe
+        ):
+            continue
+
+        tree = probed.tree
+        if tree is None:
+            xlsx_bytes = cas.get_bytes(probed.sha)
+            tree = extract_databook_balance_sheet_tree(
+                xlsx_bytes,
+                document_id=doc_id,
+                source_key=company.source_key,
+                filing_date=probed.clean_filed,
+                fy_end_month=company.fy_end_month,
+            )
+        if tree is None:
+            continue
+        final_tree = _filter_tree_statements(tree, desired_kinds)
+        if final_tree is None:
+            continue
+
+        final_tree["source_sha256"] = probed.sha
+        final_tree["edition_key"] = _probe_converter_id(probed.clean_filed, company.fy_end_month)
+        tree_bytes = json.dumps(final_tree, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        tree_sha = cas.put_bytes(tree_bytes)
+        with store.transaction():
+            store.put_artifact(
+                source_sha256=probed.sha,
+                kind=ArtifactKind.STATEMENT_TREE,
+                converter_id=_CONVERTER_ID,
+                converter_version=DATABOOK_TREE_EXTRACTOR_VERSION,
+                artifact_sha256=tree_sha,
+                byte_size=len(tree_bytes),
+            )
+            store.upsert_filing_statement_tree(
+                document_id=doc_id,
+                source_key=company.source_key,
+                accession=str(final_tree["accession"]),
+                form_type=str(final_tree["form_type"]),
+                filing_date=str(final_tree["filing_date"]),
+                period_end=str(final_tree["period_end"]),
+                tree_sha256=tree_sha,
+                statement_kinds=sorted(final_tree["statements"].keys()),
+            )
+        written += 1
+
+    # Repair: delete older invalid or superseded databook_xlsx trees on retained files only,
+    # never touching non-databook trees (ESEF/SEC/PDF/HTML) or unretained files.
+    to_delete = [
+        did
+        for did in existing_meta
+        if did not in desired
+        and did in retained_xlsx_doc_ids
+        and (
+            existing_tree_json.get(did) is None
+            or (existing_tree_json[did] or {}).get("source_method") == "databook_xlsx"
+        )
+    ]
+    if to_delete:
+        with store.transaction():
+            for did in to_delete:
+                store.conn.execute(
+                    "DELETE FROM filing_statement_trees WHERE document_id = ?",
+                    (did,),
+                )
+
+    return written
 
 
 __all__ = [
