@@ -13,7 +13,9 @@ from earnings_watch.engine.cadence import (
     project_expected_earnings,
     with_estimate,
 )
-from earnings_watch.model.events import Event, EventStatus
+from earnings_watch.maintenance import _discover_layer1
+from earnings_watch.model.events import Event, EventStatus, EventType, NoticeDate
+from earnings_watch.providers.asx import _collect_entries
 from earnings_watch.model.sources import PeriodScheme, Source
 from earnings_watch.store.database import Catalogue
 
@@ -49,10 +51,71 @@ def test_the_end_of_a_period_follows_the_fiscal_year(scheme, fy_end, period, end
 def test_notices_between_results_do_not_move_the_estimate() -> None:
     """A foreign issuer files notices all the time; only its results set the rhythm."""
     reported = [_results("2026Q3", date(2026, 11, 12))]
-    notices = [date(2026, 2, 25), *(date(2026, 11, 20) + timedelta(days=5 * n) for n in range(7))]
+    filed = [date(2026, 2, 25), *(date(2026, 11, 20) + timedelta(days=5 * n) for n in range(7))]
+    notices = [NoticeDate(d.year, d.month, d.day) for d in filed]
     estimate = project_expected_earnings(_source(), reported, today=TODAY, historical_dates=notices)
     assert estimate is not None
     assert (estimate.period, estimate.date) == ("2026Q4", date(2027, 2, 24))
+
+
+def test_results_announced_but_not_yet_read_are_not_expected_again() -> None:
+    """The exchange lists the annual results a day before the issuer's page is read."""
+    results = _results("2026H1", date(2026, 2, 26))
+    call = _results("2026H2", date(2026, 8, 20)).model_copy(
+        update={"id": "agm:alpha:2026", "type": EventType.AGM}
+    )
+    estimate = project_expected_earnings(
+        _source("half-year", 6),
+        [results, call],
+        today=date(2026, 8, 21),
+        historical_dates=[date(2026, 2, 26), date(2026, 8, 20)],
+    )
+    assert estimate is not None
+    assert (estimate.period, estimate.date) == ("2027H1", date(2027, 2, 25))
+
+
+def test_late_annual_results_do_not_skip_the_first_quarter() -> None:
+    """They come days before the next quarter ends, which they cannot be about."""
+    estimate = project_expected_earnings(
+        _source(),
+        [_results("2025Q3", date(2025, 10, 23))],
+        today=date(2026, 3, 20),
+        historical_dates=[date(2025, 4, 30), date(2025, 7, 30), date(2026, 3, 19)],
+    )
+    assert estimate is not None
+    assert (estimate.period, estimate.date) == ("2026Q1", date(2026, 4, 29))
+
+
+@pytest.mark.parametrize(
+    ("headline", "results"),
+    [
+        ("Notice of FY26 Full Year Results Release Date and Webcast", False),
+        ("FY26 Full Year Results - Briefing Details", False),
+        ("Alpha to announce Half Year Results on 26 February", False),
+        ("Appendix 4E and Annual Report", True),
+        ("FY26 Full Year Results Presentation", True),
+        ("Half Year Results Announcement", True),
+        ("Appendix 4D and Interim Results to 31 December 2025", True),
+    ],
+)
+def test_a_notice_of_the_results_date_is_no_results_day(headline, results) -> None:
+    day = date(2026, 7, 30)
+    assert _collect_entries([(day, headline)], today=TODAY)[1] == ({day} if results else set())
+
+
+async def test_a_results_day_with_a_notice_stays_a_results_day(settings, monkeypatch) -> None:
+    async def sec(*_: object, **__: object) -> tuple[dict[str, str], list[date]]:
+        return {}, [NoticeDate(2026, 8, 20), NoticeDate(2026, 9, 1)]
+
+    async def asx(*_: object, **__: object) -> tuple[dict[str, str], list[date]]:
+        return {}, [date(2026, 8, 20)]
+
+    monkeypatch.setattr("earnings_watch.providers.sec_edgar.discover_sec", sec)
+    monkeypatch.setattr("earnings_watch.providers.asx.discover_asx", asx)
+    listed = source().model_copy(update={"exchange": "XASX", "sec_cik": 1})
+    asked = settings.model_copy(update={"sec_contact": "tests@example.com"})
+    _, days = await _discover_layer1(listed, None, asked, today=TODAY)  # type: ignore[arg-type]
+    assert [(str(d), type(d)) for d in days] == [("2026-08-20", date), ("2026-09-01", NoticeDate)]
 
 
 @pytest.mark.parametrize(

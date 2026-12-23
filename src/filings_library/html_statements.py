@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-HTML_TREE_EXTRACTOR_VERSION = "html-table-4"
+HTML_TREE_EXTRACTOR_VERSION = "html-table-5"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 
 _SPACER_TOKENS = frozenset({"", "$", "w", "₩", "€", "£", "¥", "us$", "hk$", "a$", "krw", "usd"})
@@ -708,7 +708,8 @@ def _in_tagged_units(
 
     A report can name "€ million" far from its tables. Its balance sheet total then shows by what
     the printed figures have to be multiplied. `must_agree` is for a tagged report, whose own tags
-    say what is right: tables that cannot be held against them are not used.
+    say what is right: tables that cannot be held against them are not used. A statement that
+    names a unit of its own, unlike the balance sheet, has been scaled by it already.
     """
     sheet = (tree.get("statements") or {}).get("bs") or {}
     totals = {
@@ -727,8 +728,11 @@ def _in_tagged_units(
         return None if must_agree else tree
     if factor == 1.0:
         return tree
+    sheet_scale = float(sheet.get("source_scale") or 1.0)
     statements = {
-        kind: {
+        kind: block
+        if float(block.get("source_scale") or 1.0) != sheet_scale
+        else {
             **block,
             "rows": [
                 row

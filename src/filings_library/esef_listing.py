@@ -51,10 +51,15 @@ def _within(moment: str | None, span: timedelta, now: datetime) -> bool:
         return False
 
 
-def _failures(store: FilingsStore) -> tuple[int, str | None]:
-    """How many issuers in a row got no answer, and when the last one did not."""
-    count, _, moment = (store.get_meta(_FAILED_KEY) or "").partition(" ")
-    return (int(count), moment) if count.isdigit() else (0, None)
+def _recent_failures(store: FilingsStore | None, now: datetime) -> list[str]:
+    """The issuers without an answer since the last one that got one, if that was just now."""
+    try:
+        row = json.loads(store.get_meta(_FAILED_KEY) or "{}") if store is not None else {}
+    except ValueError:
+        return []
+    if not isinstance(row, dict) or not _within(row.get("at"), _REST_AFTER_FAILURES, now):
+        return []
+    return [str(lei) for lei in row.get("leis") or ()]
 
 
 async def _ask(client: httpx.AsyncClient, lei: str) -> list[Any]:
@@ -81,8 +86,9 @@ async def fetch_esef_listing(
     known = json.loads(store.get_meta(key) or "null") if store is not None else None
     if known and _within(known["at"], _FRESH, at):
         return list(known["items"])
-    failures, last_failure = _failures(store) if store is not None else (0, None)
-    if failures >= _FAILURES_BEFORE_REST and _within(last_failure, _REST_AFTER_FAILURES, at):
+    failed = _recent_failures(store, at)
+    # An issuer is asked for once in a pass; its later steps share the answer or the silence.
+    if lei in failed or len(failed) >= _FAILURES_BEFORE_REST:
         if known:
             return list(known["items"])
         raise EsefIndexUnavailableError("the ESEF index is silent and left alone for now")
@@ -90,7 +96,8 @@ async def fetch_esef_listing(
         data = await _ask(client, lei)
     except (httpx.HTTPError, ValueError) as exc:
         if store is not None:
-            store.set_meta(_FAILED_KEY, f"{failures + 1} {at.isoformat()}")
+            row = {"leis": [*failed, lei], "at": at.isoformat()}
+            store.set_meta(_FAILED_KEY, json.dumps(row))
         if known:
             return list(known["items"])
         raise EsefIndexUnavailableError(
@@ -108,6 +115,6 @@ async def fetch_esef_listing(
     ]
     if store is not None:
         store.set_meta(key, json.dumps({"at": at.isoformat(), "items": items}))
-        if failures:
-            store.set_meta(_FAILED_KEY, "0")
+        if failed:
+            store.set_meta(_FAILED_KEY, "{}")
     return items

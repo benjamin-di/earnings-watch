@@ -367,8 +367,7 @@ async def sync_esef_json_for_company(
         ts_box[0] = time.monotonic()
 
     written_total = 0
-    written_docs: set[str] = set()
-    written_periods: set[str] = set()
+    written: dict[str, tuple[str, str]] = {}
     silent: EsefIndexUnavailableError | None = None
     async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
         await _throttle()
@@ -473,12 +472,11 @@ async def sync_esef_json_for_company(
                 period_scheme=company.period_scheme,
             )
             written_total += store.upsert_financial_observations(obs)
-            written_docs.add(matched_doc_id)
-            written_periods.add(period_end)
+            written[fxo_id] = (period_end, matched_doc_id)
 
     # The same report in another language or an earlier edition was read by earlier rules, and its
     # figures would go on competing with these.
-    store.delete_sibling_esef_observations(company.source_key, written_docs, written_periods)
+    store.delete_sibling_esef_observations(company.source_key, written)
     if silent is not None:
         raise silent
     return written_total

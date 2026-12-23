@@ -869,6 +869,13 @@ def test_stored_reports_are_read_again_while_the_index_is_silent(tmp_path: Path)
     store.upsert_esef_json_cache(
         fxo, "bank", period_end="2025-12-31", facts_sha256=sha, fact_count=2
     )
+    # A report of another year whose document was never stored has figures all the same.
+    unstored = "JU1U6S0PRUNE00000000-2023-12-31-ESEF-FR-0"
+    before = [{**f, "period": "2023-01-01T00:00:00/2024-01-01T00:00:00"} for f in facts]
+    sha_before = cas.put_bytes(json.dumps(before).encode())
+    store.upsert_esef_json_cache(
+        unstored, "bank", period_end="2023-12-31", facts_sha256=sha_before, fact_count=2
+    )
     for doc, external, period in (
         ("report", fxo, "2025-12-31"),
         ("other-language", "x", "2025-12-31"),
@@ -909,7 +916,8 @@ def test_stored_reports_are_read_again_while_the_index_is_silent(tmp_path: Path)
         "concept": "ifrs-full:ProfitLoss",
     }
     store.upsert_financial_observations(
-        [{**earlier, "document_id": doc} for doc in ("", "report", "other-language")]
+        [{**earlier, "document_id": doc} for doc in ("report", "other-language")]
+        + [{**earlier, "document_id": "", "locator": f"esef:{fxo}"}]
         + [{**earlier, "document_id": "year-before", "fiscal_year": 2024, "value": 50.0}]
     )
 
@@ -931,5 +939,5 @@ def test_stored_reports_are_read_again_while_the_index_is_silent(tmp_path: Path)
         (o["document_id"], o["fiscal_year"], o["value"])
         for o in store.list_financial_observations("bank")
     }
-    assert left == {("report", 2025, 60.0), ("year-before", 2024, 50.0)}
+    assert left == {("report", 2025, 60.0), ("year-before", 2024, 50.0), ("", 2023, 60.0)}
     store.close()

@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
+from earnings_watch.model.events import NoticeDate
 from earnings_watch.model.sources import Source
 from earnings_watch.transport import Transport
 
@@ -421,7 +422,7 @@ async def discover_sec(
             if form == "8-K" and _has_item_202(items):
                 historical.add(filed)
             elif form == "6-K" and not _ROUTINE_6K_RE.search(description):
-                historical.add(filed)
+                historical.add(NoticeDate(filed.year, filed.month, filed.day))
 
     if def14a_candidate is not None:
         _, accession, primary_doc = def14a_candidate

@@ -13,10 +13,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from filings_library.extractor.html_ixbrl import extract_html_ixbrl
-from filings_library.extractor.pdf_extract import EncryptedPdfError, extract_pdf
-from filings_library.extractor.pptx_extract import extract_pptx
-from filings_library.extractor.xlsx_extract import extract_xlsx
+from filings_library.extractor.isolated import (
+    ReaderStoppedError,
+    read_document,
+    read_document_isolated,
+)
+from filings_library.extractor.pdf_extract import EncryptedPdfError
 from filings_library.models import ExtractedDocument
 
 MAX_EXTRACT_BYTES = 250 * 1024 * 1024  # 250 MiB
@@ -100,19 +102,19 @@ async def _extract(request: Request) -> JSONResponse:
         )
 
     try:
-        if kind == "html":
-            extracted = await asyncio.to_thread(extract_html_ixbrl, body)
-        elif kind == "pdf":
-            extracted = await asyncio.to_thread(extract_pdf, body)
-        elif kind == "pptx":
-            extracted = await asyncio.to_thread(extract_pptx, body)
+        if request.app.state.isolate:
+            # One at a time: two large reports together can need more memory than there is.
+            async with request.app.state.one_reader:
+                extracted = await read_document_isolated(kind, body)
         else:
-            extracted = await asyncio.to_thread(extract_xlsx, body)
+            extracted = await asyncio.to_thread(read_document, kind, body)
     except EncryptedPdfError as exc:
         return JSONResponse(
             {"error": "encrypted_pdf", "detail": str(exc)},
             status_code=422,
         )
+    except ReaderStoppedError as exc:
+        return JSONResponse({"error": "reader_stopped", "detail": str(exc)}, status_code=503)
     except Exception as exc:
         return JSONResponse(
             {"error": "extraction_failed", "detail": str(exc)},
@@ -122,14 +124,20 @@ async def _extract(request: Request) -> JSONResponse:
     return JSONResponse(extracted.model_dump())
 
 
-def create_extractor_app() -> Starlette:
-    """Create the stateless Starlette ASGI app for document extraction."""
-    return Starlette(
+def create_extractor_app(*, isolate: bool = False) -> Starlette:
+    """Create the stateless Starlette ASGI app for document extraction.
+
+    `isolate` reads each document in a process of its own, which the long-running service needs.
+    """
+    app = Starlette(
         routes=[
             Route("/health", _health, methods=["GET"]),
             Route("/extract", _extract, methods=["POST"]),
         ]
     )
+    app.state.isolate = isolate
+    app.state.one_reader = asyncio.Semaphore(1)
+    return app
 
 
 class ExtractorClient:

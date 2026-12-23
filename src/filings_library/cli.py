@@ -490,6 +490,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             "documents_ingested": result.documents_ingested,
             "documents_skipped_existing": result.documents_skipped_existing,
             "documents_skipped_quota": result.documents_skipped_quota,
+            "documents_skipped_resting": result.documents_skipped_resting,
             "facts_updated": result.facts_updated,
             "seconds": result.seconds,
             "errors": result.errors,
@@ -963,7 +964,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_extractor(args: argparse.Namespace) -> int:
-    app = create_extractor_app()
+    app = create_extractor_app(isolate=True)
     uvicorn.run(app, host=args.host, port=args.port, timeout_keep_alive=65)
     return 0
 

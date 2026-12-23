@@ -20,6 +20,12 @@ _ASX_RESULTS_RE = re.compile(
     r"|\bappendix\s+4[de]\b",
     re.I,
 )
+# "Notice of FY26 full year results release date and webcast" comes weeks before the results.
+_ASX_ADVANCE_RE = re.compile(
+    r"\b(?:notice\s+of|(?:release|announcement|reporting)\s+dates?|dates?\s+(?:of|for)|"
+    r"key\s+dates?|to\s+(?:announce|release|report)|upcoming|(?:briefing|webcast|call)\s+details)\b",
+    re.I,
+)
 _ASX_MILESTONE_RE = re.compile(
     r"\b(?:results?|appendix\s+4[de]|dividend|distribution|annual\s+general\s+meeting|"
     r"agm|egm|investor\s+day|trading\s+update|guidance|key\s+dates?)\b",
@@ -113,7 +119,11 @@ def _collect_entries(
     lines: list[str] = []
     historical: set[date] = set()
     for ann_date, headline in entries:
-        if ann_date <= today and _ASX_RESULTS_RE.search(headline):
+        if (
+            ann_date <= today
+            and _ASX_RESULTS_RE.search(headline)
+            and not _ASX_ADVANCE_RE.search(headline)
+        ):
             historical.add(ann_date)
         if _ASX_MILESTONE_RE.search(headline):
             lines.append(f"{ann_date.isoformat()} — {headline}")

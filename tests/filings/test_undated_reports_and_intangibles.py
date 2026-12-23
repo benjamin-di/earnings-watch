@@ -397,6 +397,16 @@ def test_equity_by_parts_counts_profit_and_deducts_dividends(lines) -> None:
     assert bridge["tangible_book_value"] == 590.0
 
 
+def test_the_years_profit_alone_is_no_equity() -> None:
+    """A summary sheet can print a "Net equity" that leaves the profit out, on a line below."""
+    with pytest.raises(KeyError):
+        _by_parts(
+            ("html:bs:main:net_equity", "Net equity", 900.0),
+            ("html:bs:main:minority_interests", "Minority interests", 4.0),
+            ("html:bs:main:profit_for_the_period", "Profit for the period", 100.0),
+        )
+
+
 @pytest.mark.parametrize(
     "label",
     [
@@ -450,6 +460,16 @@ def test_an_addition_to_the_parent_line_counts_only_when_it_is_shareholders(
         ("ifrs-full:Equity", "Total equity", 1000.0),
     )
     assert bridge["book_value"] == book
+
+
+def test_other_comprehensive_income_counts_when_it_is_twice_the_minorities() -> None:
+    bridge = _by_parts(
+        ("ifrs-full:EquityAttributableToOwnersOfParent", "Shareholders' funds", 1040.0),
+        ("ext:AccumulatedOci", "Accumulated other comprehensive income", -40.0),
+        ("ifrs-full:NoncontrollingInterests", "Non-controlling interests", 20.0),
+        ("ifrs-full:Equity", "Total equity", 1020.0),
+    )
+    assert bridge["book_value"] == 1000.0
 
 
 def test_minority_interests_in_deficit_leave_the_parent_line_alone() -> None:

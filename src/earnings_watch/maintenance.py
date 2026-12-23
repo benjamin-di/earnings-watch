@@ -22,7 +22,14 @@ from .engine.reconcile import reconcile
 from .engine.verify import check_timing_candidates, rejection_covered, verify_claims
 from .errors import EarningsError
 from .llm.runner import AgentRunner, AgentTask, BudgetRunner, CliRunner
-from .model.events import Event, EventStatus, EventType, ExtractResult, TimingSelection
+from .model.events import (
+    Event,
+    EventStatus,
+    EventType,
+    ExtractResult,
+    NoticeDate,
+    TimingSelection,
+)
 from .model.sources import FetchStrategy
 from .model.urls import apex_domain
 from .providers.generic_ir import capture
@@ -115,7 +122,10 @@ async def _discover_layer1(
             except Exception:
                 pass
 
-    return docs, sorted(set(historical))
+    # A results day stays one when a notice was filed on it too.
+    notices = {day: day for day in historical if isinstance(day, NoticeDate)}
+    results = {day: day for day in historical if not isinstance(day, NoticeDate)}
+    return docs, sorted((notices | results).values())
 
 
 _SAFE_DIAGNOSTIC_MESSAGES = frozenset(

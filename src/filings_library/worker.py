@@ -337,6 +337,7 @@ class SyncResult:
     documents_ingested: int = 0
     documents_skipped_existing: int = 0
     documents_skipped_quota: int = 0
+    documents_skipped_resting: int = 0
     transcriptions_queued: int = 0
     transcriptions_completed: int = 0
     facts_updated: int = 0
@@ -348,6 +349,36 @@ class SyncResult:
 def _make_document_id(source_key: str, adapter: str, external_id: str) -> str:
     raw = f"{source_key}|{adapter}|{external_id}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _rest_key(cand: FilingCandidate) -> str:
+    return f"document_rest:{cand.source_key}:{cand.adapter}:{cand.external_id}"
+
+
+def _is_resting(store: FilingsStore, cand: FilingCandidate) -> bool:
+    """Whether the file at this address was fetched lately for nothing."""
+    try:
+        rest = json.loads(store.get_meta(_rest_key(cand)) or "{}")
+    except ValueError:
+        return False
+    return rest.get("url") == cand.source_url and float(rest.get("until") or 0) > time.time()
+
+
+def _let_rest(store: FilingsStore, cand: FilingCandidate, *, days: float, reason: str) -> None:
+    """Fetching the same unusable file in every pass costs minutes and the issuer's patience."""
+    rest = {
+        "url": cand.source_url,
+        "until": time.time() + days * 86400,
+        "reason": reason[:200],
+    }
+    store.set_meta(_rest_key(cand), json.dumps(rest))
+
+
+def _rest_days(exc: Exception) -> float:
+    """A file of a kind we cannot read stays that way; a reader that stopped may do better."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return {415: 7.0, 503: 0.5}.get(exc.response.status_code, 0.0)
+    return 7.0 if isinstance(exc, ValueError) else 0.0
 
 
 def _filename_from_url(url: str) -> str:
@@ -887,6 +918,9 @@ async def sync_once(
                 continue
             if canon_url:
                 seen_batch_urls.add(canon_url)
+            if _is_resting(store, cand):
+                result.documents_skipped_resting += 1
+                continue
             pending_candidates.append(cand)
 
         # Apply per_issuer_max_docs budget prioritizing non-CURRENT_REPORT filings first
@@ -1099,6 +1133,7 @@ async def sync_once(
 
             raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             if store.has_document_by_sha256(company.source_key, raw_sha256):
+                _let_rest(store, cand, days=7.0, reason="same content as a stored document")
                 result.documents_skipped_existing += 1
                 continue
 
@@ -1126,6 +1161,8 @@ async def sync_once(
                 )
             except Exception as exc:
                 result.errors.append(f"extract {cand.external_id}: {exc}")
+                if days := _rest_days(exc):
+                    _let_rest(store, cand, days=days, reason=str(exc))
                 continue
 
             doc_title = cand.title

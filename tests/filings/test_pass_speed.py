@@ -84,7 +84,8 @@ async def test_an_index_silent_for_three_issuers_is_left_alone_until_the_next_pa
     with pytest.raises(EsefIndexUnavailableError):
         await _ask(index, store, "D", later + timedelta(minutes=30))
     index.up = True
-    assert await _ask(index, store, "D", later + timedelta(minutes=31)), "one failure is no silence"
+    assert await _ask(index, store, "E", later + timedelta(minutes=31)), "one failure is no silence"
+    assert await _ask(index, store, "D", later + timedelta(minutes=31))
     store.close()
 
 
@@ -94,6 +95,19 @@ async def test_one_unlucky_issuer_does_not_cost_the_others(tmp_path) -> None:
     with pytest.raises(EsefIndexUnavailableError):
         await _ask(index, store, "A", NOW)
     assert await _ask(index, store, "B", NOW)
+    store.close()
+
+
+async def test_the_steps_of_one_issuer_count_as_one_failure(tmp_path) -> None:
+    store, index = FilingsStore(tmp_path / "f.sqlite3"), _Index()
+    index.up = False
+    for _step in ("reports", "figures", "statements"):
+        with pytest.raises(EsefIndexUnavailableError):
+            await _ask(index, store, "A", NOW)
+    assert index.asked == ["A"] * 3, "one request and its repeats, shared by the steps"
+    index.up = True
+    assert await _ask(index, store, "B", NOW)
+    assert await _ask(index, store, "A", NOW + timedelta(minutes=30))
     store.close()
 
 

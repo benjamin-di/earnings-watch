@@ -3201,6 +3201,7 @@ def extract_bank_equity_bridge_from_bs_tree(
         parent_eq: float | None = None
         ordinary_explicit: float | None = None
         nci: float | None = None
+        nci_signed = 0.0
         at1: float | None = None
         intang_combined: float | None = None
         goodwill_only: float | None = None
@@ -3301,6 +3302,7 @@ def extract_bank_equity_bridge_from_bs_tree(
             ):
                 if nci is None:
                     nci = abs(val)
+                    nci_signed = val
                 continue
 
             # 5. AT1 / Other equity instruments in equity
@@ -3416,11 +3418,8 @@ def extract_bank_equity_bridge_from_bs_tree(
             parent_eq is not None
             and total_eq is not None
             and _is_beside_parent_equity(
-                [
-                    total_eq - parent_eq - minority - part
-                    for minority in (nci_val, -nci_val)  # losses can turn it negative
-                    for part in (0.0, at1_val)
-                ],
+                # Losses can turn the minorities negative.
+                [total_eq - parent_eq - nci_signed - part for part in (0.0, at1_val)],
                 other_income,
                 abs(total_eq),
             )
@@ -3428,7 +3427,7 @@ def extract_bank_equity_bridge_from_bs_tree(
             # The "parent" line is not all of it: Spanish banks tag shareholders' funds that way
             # and show accumulated other comprehensive income beside them.
             at1_in_parent = False
-            book_val = total_eq - nci_val - at1_val
+            book_val = total_eq - nci_signed - at1_val
         elif parent_eq is not None and total_eq is not None:
             if at1_val > 0:
                 err_excl = abs((parent_eq + at1_val + nci_val) - total_eq)
@@ -3448,8 +3447,9 @@ def extract_bank_equity_bridge_from_bs_tree(
         elif parent_eq is not None:
             book_val = parent_eq
             total_eq = round(parent_eq + nci_val, 2)
-        elif ord_components and has_result:
-            # Without the year's result a name was not recognised, and the sum would be too low.
+        elif has_result and len(ord_components) > 1:
+            # Without the year's result, or with nothing else, a name was not recognised and the
+            # sum would be too low.
             at1_val = at1_val or part_at1 or 0.0
             book_val = round(sum(ord_components), 2)
             total_eq = round(book_val + at1_val + nci_val, 2)

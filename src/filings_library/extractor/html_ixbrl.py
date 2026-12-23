@@ -302,9 +302,17 @@ def _collect_blocks(root: Tag) -> list[tuple[str, str]]:
     return blocks
 
 
+# Pictures and fonts carried inside the page are most of a large report, and none of its text.
+_EMBEDDED_DATA_RE = re.compile(rb"(data:[\w.+/;=-]{1,80};base64,)[A-Za-z0-9+/=\s]{256,}")
+
+
 def extract_html_ixbrl(data: bytes | str) -> ExtractedDocument:
     """Deterministically convert HTML/iXBRL bytes into Markdown and `ExtractedSection`s."""
-    html_text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
+    raw = data if isinstance(data, bytes) else data.encode("utf-8", errors="replace")
+    del data
+    raw = _EMBEDDED_DATA_RE.sub(rb"\1", raw)
+    html_text = raw.decode("utf-8", errors="replace")
+    del raw
     soup = BeautifulSoup(html_text, "lxml")
     _strip_hidden_and_ix_headers(soup)
 

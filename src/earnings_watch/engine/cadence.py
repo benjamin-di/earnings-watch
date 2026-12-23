@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from datetime import date, timedelta
 from typing import Any
 
-from earnings_watch.model.events import Event, EventStatus, EventType
+from earnings_watch.model.events import Event, EventStatus, EventType, NoticeDate
 from earnings_watch.model.sources import PeriodScheme, Source, event_id
 
 ESTIMATE_EVIDENCE = "Estimated from issuer historical reporting cadence"
@@ -104,6 +104,10 @@ def _prior_year_anchor(
     return best[1] if best is not None else None
 
 
+# Nobody reports sooner after the end of a period; a results day before that is the last period's.
+_SOONEST_RESULTS = timedelta(days=10)
+
+
 def project_expected_earnings(
     source: Source,
     events: list[Event] | tuple[Event, ...],
@@ -111,7 +115,47 @@ def project_expected_earnings(
     today: date,
     historical_dates: Iterable[date] = (),
 ) -> Event | None:
-    """Project the next unconfirmed earnings event from an issuer's historical reporting cadence."""
+    """Project the next unconfirmed earnings event from an issuer's historical reporting cadence.
+
+    `historical_dates` can hold results days that `events` do not know yet. A period that ended
+    before such a day has been reported on it, and the estimate moves on to the next one.
+    """
+    history = sorted(historical_dates)
+    known = [ev for ev in events if ev.issuer_key == source.key and ev.type == EventType.EARNINGS]
+    while True:
+        estimate = _project(source, known, today=today, historical_dates=history)
+        end = _period_end(estimate.period, source) if estimate is not None else None
+        if estimate is None or end is None:
+            return estimate
+        latest = max(
+            (ev.date for ev in known if ev.date < today and ev.status != EventStatus.EXPECTED),
+            default=date.min,
+        )
+        reported = next(
+            (
+                day
+                for day in history
+                if not isinstance(day, NoticeDate)
+                and max(end + _SOONEST_RESULTS, latest + timedelta(days=1)) <= day < today
+            ),
+            None,
+        )
+        if reported is None:
+            return estimate
+        known.append(
+            estimate.model_copy(
+                update={"date": reported, "status": EventStatus.PAST, "evidence": "Exchange notice"}
+            )
+        )
+
+
+def _project(
+    source: Source,
+    events: Iterable[Event],
+    *,
+    today: date,
+    historical_dates: Iterable[date],
+) -> Event | None:
     issuer_earnings = [
         ev for ev in events if ev.issuer_key == source.key and ev.type == EventType.EARNINGS
     ]
@@ -126,13 +170,14 @@ def project_expected_earnings(
         and ESTIMATE_EVIDENCE not in ev.evidence
     ]
     past_set: set[date] = {ev.date for ev in real_past_events}
-    past_set.update(d for d in historical_dates if d < today)
+    history = [d for d in historical_dates if d < today]
+    past_set.update(date.fromordinal(d.toordinal()) for d in history)
     if not past_set:
         return None
     past_dates = sorted(past_set)
 
     step_days = 182 if source.period_scheme == PeriodScheme.HALF_YEAR else 91
-    # Known results days first: the other dates include notices a foreign issuer files between them.
+    # Known results days first: a foreign issuer files notices of all kinds between them.
     latest_known = max((ev.date for ev in real_past_events), default=past_dates[-1])
     candidate = latest_known + timedelta(days=step_days)
     while candidate < today - timedelta(days=35):

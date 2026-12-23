@@ -63,7 +63,14 @@ def _tagged(metric: str, value: float, end: str = "2025-12-31") -> dict[str, Any
     }
 
 
-def _read(tmp_path: Path, *, unit: str = "", form: str = "ESEF-AR", total: float | None = 148151e6):
+def _read(
+    tmp_path: Path,
+    *,
+    unit: str = "",
+    form: str = "ESEF-AR",
+    total: float | None = 148151e6,
+    after: str = "",
+):
     store = FilingsStore(tmp_path / "f.sqlite3")
     cas = ContentAddressedStore(tmp_path)
     store.upsert_company(COMPANY)
@@ -100,7 +107,10 @@ def _read(tmp_path: Path, *, unit: str = "", form: str = "ESEF-AR", total: float
         "r",
         [
             ExtractedSection(
-                locator="section:document", title="", ordinal=0, markdown=SHEET.format(unit=unit)
+                locator="section:document",
+                title="",
+                ordinal=0,
+                markdown=SHEET.format(unit=unit) + after,
             )
         ],
     )
@@ -120,6 +130,31 @@ def test_a_report_that_names_its_unit_elsewhere_is_scaled_by_its_tags(tmp_path, 
     assert [v["val"] for v in rows["Total assets"]["values"]] == [148151e6, 141266e6]
     assert inputs["intangibles"] == 987e6
     assert inputs["tangible_book_value"] == pytest.approx(12_401e6, abs=20e6)
+
+
+RESULT = """
+Consolidated Statements of Operations
+for the year ended 31 December 2025
+{unit}
+
+|  | 2025 | 2024 |
+| --- | --- | --- |
+| Net interest income | 4,000 | 3,900 |
+| Net fee income | 2,000 | 1,800 |
+| Total income | 6,000 | 5,700 |
+| Operating expenses | (2,000) | (1,900) |
+| Profit before tax | 4,000 | 3,800 |
+| Income tax | (1,000) | (900) |
+| Net profit | 3,000 | 2,900 |
+"""
+
+
+@pytest.mark.parametrize("unit", ["", "(In millions)"])
+def test_a_statement_with_its_own_unit_is_scaled_once(tmp_path, unit) -> None:
+    tree, _ = _read(tmp_path, after=RESULT.format(unit=unit))
+    assert tree is not None
+    rows = {row["label"]: row for row in tree["statements"]["pnl"]["rows"]}
+    assert rows["Total income"]["values"][0]["val"] == 6000e6
 
 
 @pytest.mark.parametrize("total", [None, 90000e6])

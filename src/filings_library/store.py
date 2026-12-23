@@ -2351,26 +2351,41 @@ class FilingsStore:
         ]
 
     def delete_sibling_esef_observations(
-        self, source_key: str, document_ids: Collection[str], period_ends: Collection[str]
+        self, source_key: str, reports: Mapping[str, tuple[str, str]]
     ) -> None:
-        """Drop ESEF figures of other documents on the same `period_ends`, or of no document."""
-        kept = sorted(set(document_ids) - {""})
-        periods = sorted(period_ends)
-        if not kept or not periods:
-            return
+        """Drop ESEF figures that newly written ones replace.
+
+        `reports` holds the written reports: their index id, with period end and document id. Gone
+        are the figures of other editions on the same period end, and those of the same report
+        under another document, or from before its document was known. A report whose document is
+        not stored has its figures under an empty document id, and keeps them.
+        """
         with self._tx():
-            self._conn.execute(
-                f"""
-                DELETE FROM financial_observations
-                WHERE source_key = ? AND source_method = 'esef_json'
-                  AND document_id NOT IN ({", ".join("?" for _ in kept)})
-                  AND (document_id = '' OR document_id IN (
-                      SELECT document_id FROM documents
-                      WHERE source_key = ? AND period_end IN ({", ".join("?" for _ in periods)})
-                  ))
-                """,
-                (source_key, *kept, source_key, *periods),
-            )
+            for report, (period_end, document_id) in reports.items():
+                self._conn.execute(
+                    """
+                    DELETE FROM financial_observations
+                    WHERE source_key = ? AND source_method = 'esef_json'
+                      AND CASE WHEN locator = ? THEN document_id <> ? ELSE
+                          locator IN (
+                              SELECT 'esef:' || fxo_id FROM esef_json_cache
+                              WHERE source_key = ? AND period_end = ?
+                          )
+                          OR document_id IN (
+                              SELECT document_id FROM documents
+                              WHERE source_key = ? AND period_end = ?
+                          )
+                          OR (locator = '' AND document_id = '')
+                      END
+                    """,
+                    (
+                        source_key,
+                        f"esef:{report}",
+                        document_id,
+                        *(source_key, period_end),
+                        *(source_key, period_end),
+                    ),
+                )
 
     def tagged_total_assets(self, source_key: str) -> dict[str, float]:
         """Total assets by period end, as the issuer tagged them in its regulatory reports."""

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.53.8] - 2026-12-23
+
+### Changed
+- The document reader reads each file in a process of its own, one at a time. Memory no longer adds up over many reports, and a file that needs too much ends its own process instead of the service.
+- Pictures and fonts carried inside a report are dropped before it is read. The text stays the same, and the largest reports need about half the memory.
+- A file that cannot be read, or that equals a stored document, is fetched again after a week instead of in every pass. `documents_skipped_resting` counts them.
+
+### Fixed
+- A bank's profit for the period, printed below a "Net equity" that leaves it out, is no longer taken for its book value.
+- Figures from the ESEF index stay when the report itself is not stored. They were removed again right after they were written, so a company could show an older year than its newest one.
+- One company whose list the index does not deliver no longer counts three times, which made the index rest for all others.
+- A statement that names its own unit is not scaled a second time when the balance sheet beside it has to be. Statements read from HTML tables are read again once.
+- Accumulated losses beside shareholders' funds are deducted from book value also when they are twice the minority interests.
+- Results that the exchange already lists are not estimated again while the issuer's own page has not been read yet.
+- An ASX notice that names a future results date is no longer taken for the results.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.53.7.
+
 ## [0.53.7] - 2026-12-23
 
 ### Fixed

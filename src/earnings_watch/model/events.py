@@ -28,6 +28,10 @@ _TZ_ALIASES: dict[str, str] = {
 }
 
 
+class NoticeDate(Date):
+    """The day of a filing that may be about anything, as foreign issuers' 6-K reports are."""
+
+
 def canonicalize_tz(value: str | None, *, calendar_timezone: str | None = None) -> str | None:
     if value is None:
         return None
