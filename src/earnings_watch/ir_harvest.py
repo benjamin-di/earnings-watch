@@ -1178,6 +1178,113 @@ def _same_page_url(url_a: str | None, url_b: str | None) -> bool:
     )
 
 
+def _menu_urls(page: str, manifest: Sequence[LinkManifestEntry], html_body: str) -> list[str]:
+    """Include navigation links, which are intentionally absent from the document manifest."""
+    from earnings_watch.providers.generic_ir import Links
+
+    urls = [e.url for e in manifest]
+    if html_body:
+        parser = Links(page)
+        parser.feed(html_body)
+        urls.extend(item["url"] for item in parser.links if item.get("url"))
+    return urls
+
+
+def _regulatory_hub(page: str, manifest: Sequence[LinkManifestEntry], html_body: str) -> str | None:
+    for url in _menu_urls(page, manifest, html_body):
+        try:
+            parts = urlsplit(public_url(url))
+        except ValueError:
+            continue
+        section = parts.path.rstrip("/").split("/")[-1].casefold()
+        if parts.hostname == urlsplit(page).hostname and section in {
+            "regulatory-reporting",
+            "pillar-3-disclosures",
+            "3rd-pillar-basel",
+        }:
+            return url
+    return None
+
+
+def _pillar_period(filename: str) -> date | None:
+    """Only bare report names. Entity prefixes can identify a subsidiary."""
+    stem, _, ext = filename.lower().rpartition(".")
+    if ext not in {"pdf", "xlsx"}:
+        return None
+    match = re.fullmatch(r"pillar-3-report-([1-4])q((?:20)?\d{2})", stem)
+    if match:
+        return date.fromisoformat(f"20{match[2][-2:]}-{_QUARTER_END_MMDD[match[1]]}")
+    for pattern, fmt in (
+        (r"pillar3_(\d{8})", "%d%m%Y"),
+        (r"\d{8}-quarterly-pillar-3-disclosures-(\d{1,2}-[a-z]+-\d{4})", "%d-%B-%Y"),
+    ):
+        if match := re.fullmatch(pattern, stem):
+            try:
+                end = datetime.strptime(match[1], fmt).date()
+            except ValueError:
+                return None
+            if end.isoformat()[5:] in _QUARTER_END_MMDD.values():
+                return end
+    return None
+
+
+def _pillar_reports(
+    source: Source,
+    page: str,
+    manifest: Sequence[LinkManifestEntry],
+    today: date,
+    known: set[str],
+) -> list[dict[str, Any]]:
+    """Bound the extra downloads and leave scope verification to the filing reader."""
+    reports: list[dict[str, Any]] = []
+    seen = set(known)
+    for entry in manifest:
+        try:
+            url = public_url(entry.url)
+        except ValueError:
+            continue
+        parts = urlsplit(url)
+        if url in seen or parts.hostname != urlsplit(page).hostname:
+            continue
+        end = _pillar_period(unquote(parts.path.split("/")[-1]))
+        if not end or not 0 <= (today - end).days <= 183:
+            continue
+        label = f"Q{end.month // 3} {end.year}"
+        title = f"{source.name} Pillar 3 Report {label}"
+        # Short download labels may contain no issuer name at all. A different named
+        # entity or an inconsistent quarter must never be relabelled as the parent.
+        text = " ".join(entry.context.split())
+        if not (
+            re.fullmatch(r"PDF(?: [\d,.]+ [KM]B)?|Quarterly disclosures", text, re.I)
+            or text.casefold().removesuffix(" pdf") == title.casefold()
+            or re.fullmatch(
+                r"\d{1,2} [a-z]+ \d{4} Pillar 3 Disclosures \d{4} for the [a-z ]+ ended "
+                + end.strftime("%d %B %Y")
+                + r"(?: [\d,.]+ [KM]B)?",
+                text,
+                re.I,
+            )
+        ):
+            continue
+        seen.add(url)
+        reports.append(
+            dict(
+                id=digest([source.key, url])[:24],
+                source_key=source.key,
+                event_id=None,
+                url=url,
+                category="current_report",
+                role="current_report",
+                title=title,
+                period=end.isoformat(),
+                published_date=None,
+                evidence=text,
+                evidence_url=page,
+            )
+        )
+    return sorted(reports, key=lambda a: a["period"], reverse=True)[:3]
+
+
 def _discover_archive_subhubs(
     source: Source,
     archive_url: str,
@@ -1187,19 +1294,9 @@ def _discover_archive_subhubs(
     html_body: str = "",
 ) -> list[str]:
     """Discover up to `_MAX_ARCHIVE_SUBHUBS` same-apex IR section subpages linked from `archive_url`."""
-    from earnings_watch.providers.generic_ir import Links
-
     archive_path = (urlsplit(archive_url).path or "").rstrip("/")
     visited = {p.rstrip("/") for p in existing_pages}
-    candidate_urls: list[str] = [entry.url for entry in manifest]
-    if html_body:
-        # Sidebar/section menus often sit inside <nav>/<header> stripped from the main manifest.
-        parser = Links(archive_url)
-        parser.feed(html_body)
-        for item in parser.links:
-            u = item.get("url")
-            if isinstance(u, str) and u:
-                candidate_urls.append(u)
+    candidate_urls = _menu_urls(archive_url, manifest, html_body)
     subhubs: list[str] = []
     for cand in candidate_urls:
         if cand.rstrip("/") in visited or not _is_official_page(source, cand):
@@ -1370,6 +1467,7 @@ async def harvest_ir_assets(
     hosts = _source_hosts(source)
     apex_domains = {apex for h in hosts if (apex := apex_domain(h))}
     max_pages = 6 + _MAX_ARCHIVE_SUBHUBS
+    regulatory_hub = None
     page_idx = 0
     while page_idx < len(page_urls) and page_idx < max_pages:
         page_url = page_urls[page_idx]
@@ -1427,6 +1525,30 @@ async def harvest_ir_assets(
                     seen_urls=None,
                     max_links=_MAX_TOP_LEVEL_MANIFEST_LINKS,
                 )
+
+        if page_url == regulatory_hub:
+            if urlsplit(final_url).hostname == urlsplit(page_url).hostname:
+                found.extend(
+                    _pillar_reports(
+                        source,
+                        final_url,
+                        full_manifest,
+                        ref_date,
+                        existing_asset_urls | {a["url"] for a in found},
+                    )
+                )
+            continue
+        if (
+            source.fy_end_month == 12
+            and source.period_scheme == "calendar-q"
+            and _same_page_url(page_url, source.results_url)
+            and urlsplit(final_url).hostname == urlsplit(page_url).hostname
+        ):
+            hub = _regulatory_hub(final_url, full_manifest, html_body)
+            if hub and not any(_same_page_url(hub, u) for u in page_urls):
+                regulatory_hub = hub
+                page_urls.append(hub)
+                max_pages += 1
 
         if _same_page_url(page_url, source.archive_url) or _same_page_url(
             final_url, source.archive_url

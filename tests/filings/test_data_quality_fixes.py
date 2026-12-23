@@ -944,3 +944,80 @@ async def test_worker_asr_adopts_resolved_title_over_generic_and_supersedes_webc
     assert asr_doc.document_id in listed_ids
     assert "stub-webcast-1" not in listed_ids
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "slots,eviction_date", [(2, date(2025, 12, 1)), (6, date(2025, 12, 1)), (6, date(2026, 6, 1))]
+)
+async def test_recent_pillar_report_beats_routine_notices_and_old_backlog(
+    tmp_path: Path,
+    slots: int,
+    eviction_date: date,
+) -> None:
+    store = FilingsStore(tmp_path / "filings.sqlite3")
+    cas = ContentAddressedStore(tmp_path / "cas")
+    company = CompanyTarget(
+        source_key="example",
+        ticker="EX",
+        name="Example Group",
+        ir_assets=[
+            VerifiedDocumentHint(
+                id=key,
+                url=f"https://example.org/{key}.pdf",
+                title=title,
+                category=category,
+                role=category,
+                period=period,
+                published_date=published,
+            )
+            for key, title, period, published, category in [
+                (
+                    "capital",
+                    "Example Group Pillar 3 Report Q3 2025",
+                    "2025-09-30",
+                    None,
+                    "current_report",
+                ),
+                ("label", "Pillar 3 filing", "2025Q1", None, "current_report"),
+                ("prior", "Prior notice", None, "2021-01-02", "current_report"),
+                ("notice", "Board notice", None, "2025-11-08", "current_report"),
+                ("older", "Old accounts", "2022-12-31", "2023-03-08", "annual_report"),
+                ("recent", "New accounts", "2025-09-30", "2025-11-07", "interim_report"),
+            ]
+        ],
+    )
+    res = await sync_once(
+        store=store,
+        cas=cas,
+        targets_client=_FakeTargetsClient([company]),  # type: ignore[arg-type]
+        extractor_client=_FakeExtractorClient(),  # type: ignore[arg-type]
+        config=SyncConfig(per_issuer_max_docs=slots),
+        hkex_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        esef_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        asx_adapter=_FakeAdapter([]),  # type: ignore[arg-type]
+        download_transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                headers={"content-type": "application/pdf"},
+                content=b"%PDF-1.7\n" + req.url.path.encode(),
+            )
+        ),
+        url_resolver=lambda _h, _p: ["93.184.216.34"],
+        today=date(2026, 1, 1),
+    )
+    assert res.documents_ingested == slots
+    assert res.documents_skipped_quota == 6 - slots
+    if slots == 2:
+        assert {d.external_id for d in store.list_documents(["example"])} == {"capital", "recent"}
+        assert store.evict_oldest_current_reports("example", limit=1, today=eviction_date) == 0
+    else:
+        # A fiscal label is not a reporting date. Once protection ends, the
+        # undated disclosure still sorts by its period after the oldest notice.
+        assert store.evict_oldest_current_reports("example", limit=2, today=eviction_date) == 2
+        remaining = {d.external_id for d in store.list_documents(["example"])}
+        assert remaining == {"notice", "capital", "older", "recent"}
+        assert store.evict_oldest_current_reports("example", limit=1, today=eviction_date) == 1
+        kept = {d.external_id for d in store.list_documents(["example"])}
+        assert ("capital" in kept) == (eviction_date.year == 2025)
+    store.close()

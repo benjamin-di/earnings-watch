@@ -113,13 +113,26 @@ Tangible book value is ordinary shareholders' equity less intangible assets.
 - Net income is the part that belongs to the shareholders of the parent. The total including
   minority owners is used only where a report tags no split.
 - Bank Comps shows both dates when net income and the balance sheet cover different periods.
-  Implied cost of equity stays blank until those dates agree.
+  P/E and zero-growth implied cost of equity use trailing ordinary profit and market
+  capitalization in the same currency. When annual and comparative interim statements agree,
+  an adjusted measure can deduct accrued AT1 coupons from parent profit using the same
+  annual plus current year-to-date less prior year-to-date calculation for both. The evidence
+  identifies that adjustment separately from statutory EPS.
+- ROE and RoTBV each require comparable opening and closing balances a year apart. When
+  an interim filing combines tangible and intangible assets, the ordinary equity balances
+  can support ROE while price to tangible book retains its dated annual denominator.
+  A dated consolidated reconciliation can replace a carried intangible deduction when the
+  balance sheet totals, equity components and ordinary book value agree.
 - Phased-in and fully implemented CET1 ratios keep separate reporting bases. For the same
   date and verification status the comparison prefers the phased-in ratio. An issuer's explicit
   distance to the maximum distributable amount (MDA) threshold can include an AT1 shortfall.
   It takes precedence over subtracting the requirement from CET1 if the date, reporting basis
   and arithmetic agree. Conflicting figures leave headroom blank. Repetition by the same
   issuer does not independently verify a figure.
+- For calendar-quarter issuers the results page can lead to one same-host regulatory
+  archive. The reader checks dated group KM1 disclosures in PDFs and spreadsheets. It
+  distinguishes pro forma figures from regulatory figures and uses the tightest supported
+  CET1, Tier 1 or total capital constraint. A future requirement cannot set current headroom.
 - Bank Comps shows the balance sheet date of each bank. After 16 months without a newer one the
   valuation columns stay empty.
 

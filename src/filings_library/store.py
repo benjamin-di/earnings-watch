@@ -24,6 +24,7 @@ from filings_library.models import (
 )
 
 SCHEMA_VERSION = 1
+PILLAR_REPORT_WINDOW = timedelta(days=183)
 DEFAULT_GLOBAL_CAP_BYTES = 100 * 1024 * 1024 * 1024  # 100 GiB
 MIN_QUERY_LIMIT = 1
 MAX_QUERY_LIMIT = 200
@@ -33,6 +34,25 @@ _COMMA_NUMBER_RE = re.compile(r"(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)")
 
 def utc_now_iso() -> str:
     return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def current_report_priority(
+    title: str, period_end: str | None, filing_date: str, today: date
+) -> tuple[bool, str]:
+    """Rank current reports identically for admission and eviction.
+
+    A fiscal label alone cannot date a disclosure. Only a calendar date
+    supports protection or a fallback for an unknown publication date.
+    """
+    published = "" if filing_date == "undated" else filing_date
+    if period_end and "pillar 3" in title.lower():
+        try:
+            end = date.fromisoformat(period_end)
+        except ValueError:
+            return False, published
+        if period_end == end.isoformat() and end <= today:
+            return today - end <= PILLAR_REPORT_WINDOW, published or period_end
+    return False, published
 
 
 def canonicalize_source_url(url: str) -> str:
@@ -1173,24 +1193,31 @@ class FilingsStore:
         ).fetchall()
         return [self._row_to_document(r) for r in rows]
 
-    def evict_oldest_current_reports(self, source_key: str, *, limit: int) -> int:
-        """Delete up to `limit` oldest `current_report` rows for `source_key` to free cap slots."""
+    def evict_oldest_current_reports(
+        self, source_key: str, *, limit: int, today: date | None = None
+    ) -> int:
+        """Keep recent Pillar 3 reports while making room for periodic filings."""
+        ref_date = today or date.today()
         if limit <= 0:
             return 0
         with self._tx():
             rows = self._conn.execute(
                 """
-                SELECT document_id FROM documents
+                SELECT document_id, title, period_end, filing_date FROM documents
                 WHERE source_key = ? AND form_family = 'current_report'
-                ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END ASC,
-                         document_id ASC
-                LIMIT ?
                 """,
-                (source_key, int(limit)),
-            ).fetchall()
-            if not rows:
+                (source_key,),
+            )
+            eligible = []
+            for row in rows:
+                protected, when = current_report_priority(
+                    row["title"], row["period_end"], row["filing_date"], ref_date
+                )
+                if not protected:
+                    eligible.append((when, row["document_id"]))
+            doc_ids = [(doc_id,) for _, doc_id in sorted(eligible)[:limit]]
+            if not doc_ids:
                 return 0
-            doc_ids = [(str(r["document_id"]),) for r in rows]
             self._conn.executemany("DELETE FROM fts_chunks WHERE document_id = ?", doc_ids)
             self._conn.executemany("DELETE FROM sections WHERE document_id = ?", doc_ids)
             self._conn.executemany("DELETE FROM documents WHERE document_id = ?", doc_ids)

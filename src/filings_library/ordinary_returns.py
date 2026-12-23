@@ -68,6 +68,14 @@ def equity_return(income: Row, bridges: Mapping[str, Row], field: str) -> dict[s
         candidates = [b for p, b in bridges.items() if p != "LTM" and b.get("period_end") == when]
         if when == start and income.get("opening") and income["opening"].get("period_end") == when:
             candidates.append(income["opening"])
+        closing = income.get("closing")
+        if (
+            field == "book_value"
+            and when == end
+            and isinstance(closing, Mapping)
+            and closing.get("period_end") == end
+        ):
+            candidates.append(closing)
         amounts = {
             float(b[field])
             for b in candidates

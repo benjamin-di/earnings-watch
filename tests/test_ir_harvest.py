@@ -1666,3 +1666,61 @@ async def test_llm_empty_chunk_does_not_poison_doc_urls_on_dedicated_hub(tmp_pat
     seen = set(cat.state("fetch_state", src.key).get("ir_seen_urls") or [])
     assert nav_link in seen
     assert opaque_pdf not in seen
+
+
+@pytest.mark.asyncio
+async def test_harvest_current_prudential_disclosures_from_official_results(tmp_path: Path) -> None:
+    db = tmp_path / "earnings.db"
+    initialize(db)
+    cat = Catalogue(db)
+    src = _source()
+    cat.put_source(src)
+    visits: list[str] = []
+    hub = "/investor/Regulatory-Reporting/"
+    reports = {
+        "Pillar-3-Report-3Q26.pdf": "Example Corp Pillar 3 Report Q3 2026",
+        "Pillar3_30092026.pdf": "PDF",
+        "20261105-quarterly-pillar-3-disclosures-30-september-2026.xlsx": "Quarterly disclosures",
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        visits.append(path)
+        if path == "/results":
+            body = f'<nav><a href="https://other.example.org/regulatory-reporting">External</a><a href="{hub}">Regulatory reporting</a></nav>'
+        elif path == hub:
+            rows = reports | {
+                "Subsidiary-Pillar-3-Report-3Q26.pdf": "PDF",
+                "Pillar-3-Report-2Q26.pdf": "Example Corp USA Pillar 3 Report Q2 2026",
+                "Pillar3_30092025.pdf": "Older",
+                "Pillar3_31122026.pdf": "Future",
+                "Pillar3_31092026.pdf": "Invalid",
+                "Pillar3_30062026.pdf": "Pillar 3 Report Q1 2026",
+                "https://other.example.org/Pillar3_31032026.pdf": "External",
+            }
+            body = "".join(f'<p><a href="{url}">{label}</a></p>' for url, label in rows.items())
+        else:
+            body = ""
+        return httpx.Response(
+            200, text=f"<html><body>{body}</body></html>", headers={"content-type": "text/html"}
+        )
+
+    transport = Transport(
+        hosts={"investors.example.com"},
+        mock=httpx.MockTransport(respond),
+        resolver=lambda _h, _p, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+        pace=0.0,
+    )
+    found, calls = await harvest_ir_assets(
+        cat, src, transport, today=date(2026, 11, 30), event_id="other-event"
+    )
+    assert calls == 0
+    assert {a["url"].split("/")[-1] for a in found} == set(reports)
+    assert visits.count(hub) == 1
+    for asset in cat.ir_assets(src.key):
+        assert asset["category"] == "current_report"
+        assert asset["period"] == "2026-09-30"
+        assert asset["event_id"] is None
+        assert "Pillar 3" in asset["title"]
+        assert asset["evidence_url"].endswith(hub)
+    assert await harvest_ir_assets(cat, src, transport, today=date(2026, 11, 30)) == ([], 0)

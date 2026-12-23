@@ -6,6 +6,11 @@ import re
 from datetime import date
 from typing import Any
 
+from filings_library.comparative_equity import (
+    accrued_at1_ordinary_income,
+    with_ordinary_balances,
+    reconcile_reclassified_bs_equity,
+)
 from filings_library.store import FilingsStore
 
 
@@ -156,10 +161,17 @@ def supplementary_income(
     bridges: dict[str, dict[str, Any]],
     income: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
+    if currency == "EUR":
+        reconcile_reclassified_bs_equity(store, key, end, currency, bridges)
     year, quarter = int(end[:4]), int(end[5:7]) // 3
     fp, fy = f"{year}Q{quarter}", f"{year - 1}FY"
-    if currency not in ("EUR", "GBP") or (income and (currency != "GBP" or income.get("opening"))):
+    if currency not in ("EUR", "GBP"):
         return income
+    if income:
+        if income.get("opening"):
+            return income
+        if currency == "EUR":
+            return with_ordinary_balances(store, key, end, currency, bridges, income)
     tables: dict[str, list[tuple[str, tuple[float, float, int, int, float]]]] = {fp: [], fy: []}
     candidates = []
     openings = []
@@ -240,4 +252,10 @@ def supplementary_income(
                     detail="Consolidated parent profit less disclosed AT1 coupons (rounded millions). FY + YTD − prior YTD.",
                 )
             )
-    return candidates[0] if len(candidates) == 1 else None
+    if not candidates and currency == "EUR":
+        accrued = accrued_at1_ordinary_income(store, key, end, currency, bridges)
+        if accrued is not None:
+            candidates.append(accrued)
+    if len(candidates) != 1:
+        return None
+    return with_ordinary_balances(store, key, end, currency, bridges, candidates[0])

@@ -36,7 +36,12 @@ from filings_library.models import (
     SourceAdapter,
 )
 from filings_library.six_k import SixK, is_generic_title, read_six_k
-from filings_library.store import DEFAULT_GLOBAL_CAP_BYTES, FilingsStore, canonicalize_source_url
+from filings_library.store import (
+    DEFAULT_GLOBAL_CAP_BYTES,
+    FilingsStore,
+    canonicalize_source_url,
+    current_report_priority,
+)
 from filings_library.targets_client import LibraryTargetsClient
 from filings_library.tls_aia import build_aia_ssl_context, is_missing_issuer_ssl_error
 from filings_library.transcribe import (
@@ -1012,28 +1017,28 @@ async def sync_once(
             sanitized_pending.append(cand)
         pending_candidates = sanitized_pending
 
-        non_current = [c for c in pending_candidates if c.form_family != FormFamily.CURRENT_REPORT]
-        current_reports = [
-            c for c in pending_candidates if c.form_family == FormFamily.CURRENT_REPORT
-        ]
+        # Periodic prudential reports can be filed as current reports. Rank recent
+        # ones alongside dated statements so an old backlog cannot starve them.
+        def priority(c: FilingCandidate) -> tuple[bool, str, str]:
+            if c.form_family == FormFamily.CURRENT_REPORT:
+                periodic, when = current_report_priority(
+                    c.title, c.period_end, c.filing_date, ref_date
+                )
+            else:
+                periodic, when = True, "" if c.filing_date == "undated" else c.filing_date
+            return periodic, when, c.external_id
+
+        periodic_count = sum(priority(c)[0] for c in pending_candidates)
         existing_count = store.count_documents_for_issuer(company.source_key)
         remaining_slots = max(0, cfg.per_issuer_max_docs - existing_count)
-        if non_current and remaining_slots < min(len(non_current), cfg.per_issuer_max_docs):
-            needed = min(len(non_current), cfg.per_issuer_max_docs) - remaining_slots
-            evicted = store.evict_oldest_current_reports(company.source_key, limit=needed)
-            remaining_slots += evicted
+        needed = min(periodic_count, cfg.per_issuer_max_docs) - remaining_slots
+        if needed > 0:
+            remaining_slots += store.evict_oldest_current_reports(
+                company.source_key, limit=needed, today=ref_date
+            )
 
         if len(pending_candidates) > remaining_slots:
-            # Sort non-CURRENT_REPORT newest-first, then CURRENT_REPORT newest-first.
-            non_current.sort(
-                key=lambda c: ("" if c.filing_date == "undated" else c.filing_date, c.external_id),
-                reverse=True,
-            )
-            current_reports.sort(
-                key=lambda c: ("" if c.filing_date == "undated" else c.filing_date, c.external_id),
-                reverse=True,
-            )
-            prioritized = non_current + current_reports
+            prioritized = sorted(pending_candidates, key=priority, reverse=True)
             selected_candidates = prioritized[:remaining_slots]
             result.documents_skipped_quota += len(prioritized) - len(selected_candidates)
         else:

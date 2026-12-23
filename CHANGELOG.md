@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.58.0] - 2026-12-24
+
+### Added
+- Bank comparisons can use dated group capital requirements and Pillar 3 disclosures from regulatory archives, including workbook tables. Calculated headroom identifies the binding capital constraint and distinguishes pro forma results.
+- Trailing ordinary profit can use accrued AT1 coupons when annual and comparative interim disclosures reconcile. The calculation shows the source of each adjustment.
+
+### Fixed
+- Interim ordinary equity can support ROE independently of the last full tangible book value. A reconciled current balance sheet can replace an older intangible deduction.
+- A more precise regulatory CET1 percentage can replace a rounded verified ratio when capital and risk-weighted assets match on the same date.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.57.0.
+
 ## [0.57.0] - 2026-12-23
 
 ### Added

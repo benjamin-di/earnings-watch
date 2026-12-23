@@ -2914,11 +2914,13 @@ def build_ratios_and_valuation_inputs(
             ):
                 selected_income = None
             latest_rotbv_cell = latest_roe_cell = None
-            if selected_income and selected_income["period_end"] == bs_end:
-                latest_rotbv_cell = equity_return(
-                    selected_income, bridge_map, "tangible_book_value"
-                )
-                latest_roe_cell = equity_return(selected_income, bridge_map, "book_value")
+            if selected_income:
+                if selected_income["period_end"] == bs_end:
+                    latest_rotbv_cell = equity_return(
+                        selected_income, bridge_map, "tangible_book_value"
+                    )
+                if selected_income["period_end"] == bs_end or selected_income.get("closing"):
+                    latest_roe_cell = equity_return(selected_income, bridge_map, "book_value")
             diluted_sh = _val("diluted_shares", latest_ni_period) if latest_ni_period else None
             if diluted_sh is None:
                 for p_cand in newest_first:
@@ -2983,6 +2985,7 @@ def build_ratios_and_valuation_inputs(
                 else None,
                 "ordinary_income_evidence": selected_income,
                 "opening_tbv_date": latest_rotbv_cell["opening"] if latest_rotbv_cell else None,
+                "closing_book_date": latest_roe_cell["end"] if latest_roe_cell else None,
                 "opening_book_date": latest_roe_cell["opening"] if latest_roe_cell else None,
                 "income_warning": None
                 if selected_income
@@ -4533,9 +4536,17 @@ def compute_bank_valuation(
 
     def matched_return(metric: str, opening_field: str) -> float | None:
         value = valuation_inputs.get(metric)
+        closing = valuation_inputs.get("bs_period_end")
+        if metric == "avg_roe_pct" and valuation_inputs.get("closing_book_date"):
+            closing = valuation_inputs["closing_book_date"]
+            if closing != valuation_inputs.get("bs_period_end"):
+                evidence = valuation_inputs.get("ordinary_income_evidence") or {}
+                balance = evidence.get("closing") or {}
+                if balance.get("period_end") != closing or balance.get("currency") != rep_ccy:
+                    return None
         if (
             ni is not None
-            and income_end == valuation_inputs.get("bs_period_end")
+            and income_end == closing
             and opening == valuation_inputs.get(opening_field)
             and isinstance(value, (float, int))
             and math.isfinite(value)
@@ -4667,6 +4678,7 @@ def compute_bank_valuation(
                 "ordinary_income_evidence",
                 "opening_tbv_date",
                 "opening_book_date",
+                "closing_book_date",
                 "income_warning",
                 "return_warning",
                 "cet1_scope",
