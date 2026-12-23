@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from filings_library.store import FilingsStore
 
 SOURCE_METHOD = "html_interim"
-INTERIM_READER_VERSION = "interim-1"
+INTERIM_READER_VERSION = "interim-2"
 
 _KINDS = (
     ("bs", re.compile(r"balance\s+sheets?|statements?\s+of\s+financial\s+position", re.I)),
@@ -52,6 +52,47 @@ _OTHER_SCOPE_RE = re.compile(
 )
 _NOT_REPORTED_RE = re.compile(
     r"\b(?:pro[\s-]?forma|adjusted|non[\s-](?:gaap|ifrs)|recast|constant)\b", re.I
+)
+_CONSOLIDATED_SCOPE_RE = re.compile(r"\b(?:consolidated|group)\b", re.I)
+_ENTITY_SCOPE_RE = re.compile(
+    r"\b(?:bank[\s-]only|standalone|stand[\s-]alone|unconsolidated|sub[\s-]?group|"
+    r"subsidiary|statutory\s+bank|solo)\b",
+    re.I,
+)
+_EQUITY_BS_LABELS: tuple[tuple[str, str], ...] = (
+    ("total_assets", r"total\s+assets"),
+    ("total_liabilities", r"total\s+liabilities"),
+    (
+        "total_liabilities_and_equity",
+        r"total\s+liabilities\s+and\s+(?:(?:shareholders['’]?|stockholders['’]?)\s+)?equity",
+    ),
+    (
+        "parent_equity",
+        r"(?:total\s+)?(?:(?:shareholders['’]?|stockholders['’]?)\s+)?equity\s+attributable\s+to\s+"
+        r"(?:(?:the\s+)?(?:equity\s+holders|shareholders|stockholders|owners)\s+of\s+"
+        r"(?:the\s+)?(?:parent(?:\s+company)?|company|bank|group)|(?:the\s+)?parent(?:\s+company)?)",
+    ),
+    ("nci", r"(?:equity\s+attributable\s+to\s+)?(?:non[\s-]?controlling|minority)\s+interests?"),
+    (
+        "at1_equity",
+        r"(?:other\s+equity\s+instruments?|additional\s+tier\s+1(?:\s+(?:capital|instruments?|notes?|securities))?|"
+        r"at1(?:\s+(?:capital|instruments?|notes?|securities))?|"
+        r"perpetual\s+(?:subordinated\s+)?(?:notes?|bonds?|capital\s+securities)|"
+        r"hybrid\s+capital(?:\s+instruments?)?|preferred\s+(?:stock|shares)|preference\s+shares)",
+    ),
+    ("total_shareholders_equity", r"total\s+(?:shareholders['’]?|stockholders['’]?)\s+equity"),
+    ("total_equity", r"total\s+(?:group\s+)?equity"),
+    ("goodwill", r"goodwill"),
+    ("other_intangibles", r"(?:other\s+)?intangible\s+assets(?:\s*,?\s*net)?"),
+    (
+        "_combined_intangibles",
+        r"goodwill\s+and\s+(?:other\s+)?intangible\s+assets(?:\s*,?\s*net)?|"
+        r"(?:other\s+)?intangible\s+assets\s+and\s+goodwill(?:\s*,?\s*net)?",
+    ),
+)
+_EQUITY_BS_MATCHERS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (key, re.compile(rf"(?:{pattern})\s*(?:\(\d\)|\d)?:?\Z", re.I))
+    for key, pattern in _EQUITY_BS_LABELS
 )
 _LABELS: Mapping[str, tuple[tuple[str, str], ...]] = {
     "pnl": (
@@ -150,6 +191,7 @@ _DATE_PARTS = (
     re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?[\s-]+{_MONTH}\b", re.I),
 )
 _NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-([0-3]\d)\b")
 _YEAR_RE = re.compile(r"\b20\d{2}\b")
 _COUNT_RE = re.compile(
     r"\b(three|six|nine|twelve|3|6|9|12)(?=[\s-]+(?:month|and\b|or\b|,))|\b(half|quarter|year)\b",
@@ -188,8 +230,15 @@ def _one_unit(caption: str) -> float | None:
 
 
 def _column_end(text: str) -> str | None:
+    iso = _ISO_DATE_RE.findall(text)
     numeric = _NUMERIC_DATE_RE.findall(text)
-    if numeric:
+    if iso and numeric:
+        return None
+    if iso:
+        if len(iso) != 1:
+            return None
+        year, month, day = (int(part) for part in iso[0])
+    elif numeric:
         if len(numeric) != 1:
             return None
         first, second, year = (int(part) for part in numeric[0])
@@ -495,6 +544,286 @@ def interim_observations(
                 }
             )
     return out
+
+
+@dataclass
+class _EquityTable:
+    currency: str
+    scale: float
+    columns: tuple[Column, ...]
+    values: dict[tuple[str, Column], float] = field(default_factory=dict)
+    decimals: dict[Column, int] = field(default_factory=dict)
+    conflict: bool = False
+
+
+def _equity_reconciles(a: float, b: float, scale: float, decimals: int) -> bool:
+    ulp = float(scale) * (10.0 ** (-max(0, decimals)))
+    diff = abs(a - b)
+    return diff <= 2.0 * ulp + 1e-6 and diff < 0.05 * max(abs(a), abs(b), 1.0)
+
+
+def _equity_row_values(
+    cells: Sequence[str], columns: Sequence[Column], taken: set[int]
+) -> dict[Column, str] | None:
+    """Map every printed number or nil dash on a balance-sheet row to its column."""
+    printed: dict[int, str] = {}
+    for index, cell in enumerate(cells):
+        if index == 0 or index in taken:
+            continue
+        stripped = cell.strip()
+        if not stripped:
+            continue
+        cleaned = re.sub(r"(?:US)?\$|£|€", "", stripped).strip()
+        if parse_printed_number(cleaned) is not None:
+            printed[index] = stripped
+    exact = {c.index: c for c in columns}
+    if printed.keys() == exact.keys():
+        return {exact[i]: text for i, text in printed.items()}
+    signed = bool(printed) and all(re.match(r"\(?(?:US)?[$£€]", text) for text in printed.values())
+    if signed and {i - 1 for i in printed} == exact.keys():
+        return {exact[i - 1]: text for i, text in printed.items()}
+    return None
+
+
+def _read_equity_bs_table(title: str, caption: str, lines: Sequence[str]) -> _EquityTable | None:
+    rows = [_cells(line) for line in lines]
+    rows = [r for r in rows if not all(re.fullmatch(r":?-*:?", c) for c in r)]
+    header: list[list[str]] = []
+    for row in rows[:6]:
+        label = row[0].strip()
+        if label and not label.startswith("(") and any(re.search(r"\d", c) for c in row[1:]):
+            if not any(
+                _YEAR_RE.fullmatch(c.strip())
+                or _NUMERIC_DATE_RE.search(c)
+                or _ISO_DATE_RE.search(c)
+                for c in row[1:]
+            ):
+                break
+        if label and not any(c.strip() for c in row[1:]) and header:
+            break
+        header.append(row)
+    if not header:
+        return None
+    if not _CONSOLIDATED_SCOPE_RE.search(f"{title} {caption}"):
+        return None
+    stated = " ".join([title, caption, *(" ".join(r) for r in header)])
+    scope = re.sub(r"and\s+other\s+comprehensive\s+(?:income|loss)", "", stated, flags=re.I)
+    if (
+        _OTHER_SCOPE_RE.search(scope)
+        or _ENTITY_SCOPE_RE.search(scope)
+        or _NOT_REPORTED_RE.search(stated)
+    ):
+        return None
+    if re.search(r"\b(?:billions?|cents?|pence)\b", stated, re.I):
+        return None
+    currency, unit = _one_currency(stated), _one_unit(stated)
+    columns = _columns(f"{title} {caption}", header, "bs")
+    if currency is None or unit is None or columns is None:
+        return None
+    body = rows[len(header) :]
+    signs = set(_FOREIGN_SIGN_RE.findall(" ".join(" ".join(r[1:]) for r in body)))
+    if any(_one_currency(sign) != currency for sign in signs):
+        return None
+    dated = {c.index for c in columns}
+    taken = {
+        index
+        for row in header
+        for index, cell in enumerate(row)
+        if cell.strip() and index not in dated
+    }
+    table = _EquityTable(currency=currency, scale=unit, columns=columns)
+    seen_keys: set[str] = set()
+    for row in body:
+        label = re.sub(r"\s+", " ", row[0]).strip()
+        key = next((k for k, pattern in _EQUITY_BS_MATCHERS if pattern.fullmatch(label)), None)
+        if key is None:
+            continue
+        if key == "_combined_intangibles":
+            table.conflict = True
+            continue
+        printed = _equity_row_values(row, columns, taken)
+        if printed is None:
+            table.conflict = True
+            continue
+        parsed_row: dict[Column, tuple[float, int]] = {}
+        for column, text in printed.items():
+            number = parse_printed_number(re.sub(r"(?:US)?\$|£|€", "", text).strip())
+            if number is None or number.percent:
+                table.conflict = True
+                parsed_row.clear()
+                break
+            parsed_row[column] = (round(number.preferred_reading * unit, 6), number.decimals)
+        if not parsed_row:
+            continue
+        if key in seen_keys:
+            if any(table.values.get((key, col)) != val for col, (val, _d) in parsed_row.items()):
+                table.conflict = True
+            continue
+        seen_keys.add(key)
+        for col, (val, dec) in parsed_row.items():
+            table.values[(key, col)] = val
+            prev_dec = table.decimals.get(col)
+            table.decimals[col] = dec if prev_dec is None else min(prev_dec, dec)
+    return table if (table.values or table.conflict) else None
+
+
+def _build_equity_records(candidate: _EquityTable) -> list[dict[str, Any]] | None:
+    if candidate.conflict or len(candidate.columns) < 2:
+        return None
+    records: list[dict[str, Any]] = []
+    for column in candidate.columns:
+        get = {k: v for (k, c), v in candidate.values.items() if c == column}
+        dec = candidate.decimals.get(column, 0)
+        scale = candidate.scale
+
+        ta = get.get("total_assets")
+        tl = get.get("total_liabilities")
+        gw = get.get("goodwill")
+        oi = get.get("other_intangibles")
+        te = get.get("total_equity")
+        tse = get.get("total_shareholders_equity")
+        pe = get.get("parent_equity")
+        nci = get.get("nci")
+        at1 = get.get("at1_equity")
+
+        if te is None and tse is not None:
+            te = tse
+        elif te is not None and tse is not None:
+            if pe is None:
+                pe = tse
+            elif not (
+                _equity_reconciles(tse, pe, scale, dec) or _equity_reconciles(tse, te, scale, dec)
+            ):
+                return None
+
+        if ta is None or tl is None or te is None or gw is None or oi is None:
+            return None
+        if pe is None and nci is None:
+            return None
+        if ta <= 0 or tl < 0 or te <= 0 or gw < 0 or oi < 0:
+            return None
+        if at1 is not None and (at1 < 0 or at1 >= te):
+            return None
+
+        if not _equity_reconciles(ta, tl + te, scale, dec):
+            return None
+        tle = get.get("total_liabilities_and_equity")
+        if tle is not None and not _equity_reconciles(ta, tle, scale, dec):
+            return None
+
+        nci_val = 0.0 if nci is None else nci
+        if pe is not None:
+            if at1 is None:
+                if not _equity_reconciles(pe + nci_val, te, scale, dec):
+                    return None
+                book_value = pe
+            else:
+                inside = _equity_reconciles(pe + nci_val, te, scale, dec) and pe >= at1
+                outside = _equity_reconciles(pe + at1 + nci_val, te, scale, dec)
+                if inside and not outside:
+                    book_value = round(pe - at1, 6)
+                elif outside:
+                    book_value = pe
+                else:
+                    return None
+        else:
+            book_value = round(te - nci_val - (at1 or 0.0), 6)
+
+        if book_value <= 0:
+            return None
+        if not _equity_reconciles(book_value + nci_val + (at1 or 0.0), te, scale, dec):
+            return None
+
+        intangibles = round(gw + oi, 6)
+        if intangibles >= ta:
+            return None
+        tangible_book_value = round(book_value - intangibles, 6)
+
+        records.append(
+            {
+                "kind": "interim",
+                "period_end": column.end,
+                "currency": candidate.currency,
+                "scale": scale,
+                "total_equity": te,
+                "nci": nci_val,
+                "at1_equity": at1,
+                "book_value": book_value,
+                "goodwill": gw,
+                "intangibles": intangibles,
+                "tangible_book_value": tangible_book_value,
+                "locator": "section:document",
+            }
+        )
+    records.sort(key=lambda r: str(r["period_end"]), reverse=True)
+    return records
+
+
+def interim_equity_evidence(text: str) -> list[dict[str, Any]]:
+    """Extract self-contained consolidated balance-sheet equity bridges from interim markdown.
+
+    Returns current and comparative records in base units only when the document contains a
+    single unambiguous, internally reconciled consolidated balance sheet with distinct goodwill
+    and other intangible assets; returns ``[]`` on any missing field, scope mismatch, or conflict.
+    """
+    candidates: list[_EquityTable] = []
+    for title, caption, table_lines, kind in _tables(text):
+        if kind != "bs":
+            continue
+        parsed = _read_equity_bs_table(title, caption, table_lines)
+        if parsed is None:
+            continue
+        if candidates:
+            prev = candidates[-1]
+            prev_keys = {k for k, _c in prev.values}
+            curr_keys = {k for k, _c in parsed.values}
+            if (prev.currency, prev.scale, prev.columns) == (
+                parsed.currency,
+                parsed.scale,
+                parsed.columns,
+            ) and not (prev_keys & curr_keys):
+                prev.values |= parsed.values
+                prev.conflict = prev.conflict or parsed.conflict
+                for col, dec in parsed.decimals.items():
+                    prev_dec = prev.decimals.get(col)
+                    prev.decimals[col] = dec if prev_dec is None else min(prev_dec, dec)
+                continue
+        candidates.append(parsed)
+
+    valid: list[tuple[_EquityTable, list[dict[str, Any]]]] = []
+    for candidate in candidates:
+        built = _build_equity_records(candidate)
+        if built is not None:
+            valid.append((candidate, built))
+
+    if not valid:
+        return []
+    first_candidate, first = valid[0]
+    if any(other != first for _cand, other in valid[1:]):
+        return []
+    by_period = {str(rec["period_end"]): rec for rec in first}
+    for candidate in candidates:
+        if candidate is first_candidate:
+            continue
+        for column in candidate.columns:
+            rec = by_period.get(column.end)
+            if rec is None:
+                continue
+            if candidate.currency != rec["currency"]:
+                return []
+            dec = candidate.decimals.get(column, 0)
+            scale = max(candidate.scale, float(rec["scale"]))
+            for key, rec_field in (
+                ("total_equity", "total_equity"),
+                ("nci", "nci"),
+                ("goodwill", "goodwill"),
+            ):
+                other_val = candidate.values.get((key, column))
+                if other_val is not None and not _equity_reconciles(
+                    other_val, float(rec[rec_field]), scale, dec
+                ):
+                    return []
+    return first
 
 
 def sync_interim_tables_for_company(company: CompanyTarget, store: FilingsStore) -> int:

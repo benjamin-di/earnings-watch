@@ -2848,6 +2848,19 @@ def create_app(
                         "npl_coverage_pct": val.get("npl_coverage_pct"),
                         "bs_period": val.get("bs_period") or "",
                         "net_income_period": val.get("net_income_period") or "",
+                        **{
+                            key: val.get(key)
+                            for key in (
+                                "net_income_period_end",
+                                "bs_period_end",
+                                "equity_evidence",
+                                "cet1_ratio_basis",
+                                "cet1_ratios_by_basis",
+                                "cet1_mda_evidence",
+                                "cet1_ratio_estimated",
+                                "cet1_estimate_evidence",
+                            )
+                        },
                         "warn_count": len(warn_msgs),
                         "warn_messages": warn_msgs,
                     }

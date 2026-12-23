@@ -747,19 +747,6 @@ class FilingsService:
                     quarterly_bridge = extract_bank_equity_bridge_from_bs_tree(bs_quarterly)
                     for pkey, bval in quarterly_bridge.items():
                         bank_bs_bridge.setdefault(pkey, bval)
-                    # Whatever went wrong before: equity in other units than the tagged balance
-                    # sheet total never reaches a valuation.
-                    assets = self._store.tagged_total_assets(resolved)
-                    largest = max(assets.values(), default=None)
-                    bank_bs_bridge = {
-                        pkey: bval
-                        for pkey, bval in bank_bs_bridge.items()
-                        if (total := assets.get(str(bval.get("period_end") or ""), largest)) is None
-                        or 0.001 * total < float(bval["book_value"]) < total
-                    }
-                    take_out_perpetual_capital(
-                        bank_bs_bridge, self._store.tagged_perpetual_capital(resolved)
-                    )
                     # Filter out mislabelled bank EBIT rows (e.g. ProfitLossFromOperatingActivities
                     # or databook 'operating result') from operating_income so true Revenue / NBI wins.
                     _bogus_bank_opinc_tokens = (
@@ -833,6 +820,36 @@ class FilingsService:
                             [*all_obs, *fallback_obs], receipts=receipts
                         )
                         withheld.extend(rejected)
+                    # Classify disclosure bases after the last qualification pass so
+                    # adding income lines cannot change the capital arithmetic checks.
+                    if (
+                        company
+                        and company.fy_end_month == 12
+                        and company.period_scheme == "calendar-q"
+                    ):
+                        from filings_library.bank_disclosures import supplement_bank_statements
+
+                        supplement_bank_statements(
+                            self._store,
+                            resolved,
+                            bank_bs_bridge,
+                            bs_quarterly.get("period_meta", {}),
+                            trees,
+                            all_obs,
+                        )
+                    # Whatever went wrong before: equity in other units than the tagged balance
+                    # sheet total never reaches a valuation.
+                    assets = self._store.tagged_total_assets(resolved)
+                    largest = max(assets.values(), default=None)
+                    bank_bs_bridge = {
+                        pkey: bval
+                        for pkey, bval in bank_bs_bridge.items()
+                        if (total := assets.get(str(bval.get("period_end") or ""), largest)) is None
+                        or 0.001 * total < float(bval["book_value"]) < total
+                    }
+                    take_out_perpetual_capital(
+                        bank_bs_bridge, self._store.tagged_perpetual_capital(resolved)
+                    )
             except Exception:
                 logging.getLogger(__name__).exception("Bank equity unavailable for %s", resolved)
                 bank_bs_bridge = None

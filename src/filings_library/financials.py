@@ -272,7 +272,9 @@ def _capital_same_date_rank(
     ver_rank = _VERIFICATION_RANK.get(
         _normalize_verification_status(obs.get("verification_status")), 2
     )
-    basis_pref = 1 if _normalize_reporting_basis(obs.get("basis")) != "derived" else 0
+    basis_pref = {"phased_in": 3, "fully_implemented": 1, "derived": 0}.get(
+        _normalize_reporting_basis(obs.get("basis")), 2
+    )
     exact_period = 1 if (preferred_period and period_key == preferred_period) else 0
     return (
         -ver_rank,
@@ -998,6 +1000,17 @@ def _period_sort_key(period_key: str) -> tuple[int, int]:
     return (0, 0)
 
 
+def _prefer_observation(obs: dict[str, Any], prev: dict[str, Any] | None, period: str) -> bool:
+    if prev is None:
+        return True
+    if obs.get("metric_key") == "cet1_ratio":
+        return _capital_same_date_rank(obs, period) > _capital_same_date_rank(prev, period)
+    return (obs.get("basis") != "derived", _observation_rank(obs)) > (
+        prev.get("basis") != "derived",
+        _observation_rank(prev),
+    )
+
+
 def build_financial_statements(
     observations: Sequence[Mapping[str, Any]],
     *,
@@ -1031,14 +1044,7 @@ def build_financial_statements(
             continue
         slot = (stmt, mkey, fy, fp)
         prev = collapsed.get(slot)
-        # Reported/adjusted beats derived; otherwise standard rank
-        basis_pref = 1 if basis != "derived" else 0
-        prev_pref = 1 if (prev is not None and prev.get("basis") != "derived") else 0
-        if (
-            prev is None
-            or basis_pref > prev_pref
-            or (basis_pref == prev_pref and _observation_rank(obs) > _observation_rank(prev))
-        ):
+        if _prefer_observation(obs, prev, fp):
             collapsed[slot] = obs
 
     # Canonicalize H1 vs Q2 when both exist in the same fiscal year: Q2 represents the same
@@ -1349,13 +1355,7 @@ def _select_best_by_slot(
     for (stmt, mkey, fy, fp, dur, basis), obs in winners.items():
         slot = (stmt, mkey, fy, fp, dur)
         prev = out.get(slot)
-        pref = 1 if basis != "derived" else 0
-        prev_pref = 1 if (prev is not None and prev.get("basis") != "derived") else 0
-        if (
-            prev is None
-            or pref > prev_pref
-            or (pref == prev_pref and _observation_rank(obs) > _observation_rank(prev))
-        ):
+        if _prefer_observation(obs, prev, fp):
             out[slot] = obs
     return out
 
@@ -1813,6 +1813,7 @@ def build_ratios_and_valuation_inputs(
             if (
                 (cur_intang is None or cur_intang == 0)
                 and isinstance(pfy_intang, (int, float))
+                and not raw_b.get("equity_evidence")
                 and "unresolved_fixed_assets" not in raw_b
                 and pfy_intang > 0
                 and pfy_intang < bv
@@ -2166,7 +2167,16 @@ def build_ratios_and_valuation_inputs(
                     require_end=cet1_rat_cand["end"],
                     compatible_basis=cet1_rat_cand["basis"],
                 )
-                if mda_match is not None:
+                headroom = cet1_rat_cand["obs"].get("mda_evidence")
+                if headroom:
+                    mda_headroom_vals[p] = {
+                        "val": headroom["headroom_bps"],
+                        "unit": "bps",
+                        "end": cet1_rat_cand["end"],
+                        "formula": "Issuer-reported CET1 headroom",
+                        "verification_status": "unverified",
+                    }
+                elif mda_match is not None and not cet1_rat_cand["obs"].get("mda_conflict"):
                     mda_pct_p = round(_norm_pct(mda_match["val"]), 2)
                     mda_headroom_vals[p] = {
                         "val": round((cet1_pct_p - mda_pct_p) * 100.0),
@@ -2595,7 +2605,7 @@ def build_ratios_and_valuation_inputs(
             "CET1 MDA Headroom",
             "Capital & Funding",
             "bps",
-            "CET1 Ratio − SREP MDA Requirement (bps)",
+            "Issuer headroom or same-basis CET1 less MDA requirement (bps)",
             mda_headroom_vals,
         )
         _add_ratio_row(
@@ -2825,7 +2835,18 @@ def build_ratios_and_valuation_inputs(
             mda_pct: float | None = None
             mda_headroom_bps: int | None = None
             mda_headroom_verification_status: VerificationStatus | None = None
-            if selected_ratio is not None and selected_mda is not None and cet1_pct is not None:
+            ratio_obs = selected_ratio["obs"] if selected_ratio else {}
+            headroom_evidence = ratio_obs.get("mda_evidence")
+            if headroom_evidence:
+                mda_pct = headroom_evidence["requirement_pct"]
+                mda_headroom_bps = headroom_evidence["headroom_bps"]
+                mda_headroom_verification_status = "unverified"
+            elif (
+                selected_ratio is not None
+                and selected_mda is not None
+                and cet1_pct is not None
+                and not ratio_obs.get("mda_conflict")
+            ):
                 mda_raw = selected_mda["val"]
                 mda_pct = round(_norm_pct(mda_raw), 2)
                 mda_headroom_bps = round((cet1_pct - mda_pct) * 100.0)
@@ -2847,10 +2868,13 @@ def build_ratios_and_valuation_inputs(
                     latest_cet1_cap = best_cap["val"]
                     latest_cet1_period = str(best_cap["period"])
                 elif ratio_cands:
-                    for end_d in sorted({c["end"] for c in ratio_cands}, reverse=True):
-                        r_cand = _best_capital_on_date("cet1_ratio", end_d)
-                        if r_cand is None:
-                            continue
+                    # A different basis on the same date can still have a matching RWA.
+                    for r_cand in sorted(
+                        ratio_cands,
+                        key=lambda c: (c["end"], _capital_same_date_rank(c["obs"], c["period"])),
+                        reverse=True,
+                    ):
+                        end_d = r_cand["end"]
                         w_cand = _best_capital_on_date(
                             "rwa",
                             end_d,
@@ -2891,6 +2915,7 @@ def build_ratios_and_valuation_inputs(
                 "template": "bank",
                 "currency": str(latest_bridge.get("currency") or ""),
                 "bs_period": bp,
+                "equity_evidence": latest_bridge.get("equity_evidence"),
                 "equity_warning": equity_warning,
                 "intangibles_carried_from": latest_bridge.get("intangibles_carried_from"),
                 "bs_period_end": str(latest_bridge.get("period_end") or ""),
@@ -2907,9 +2932,24 @@ def build_ratios_and_valuation_inputs(
                 "latest_cet1_period": latest_cet1_period,
                 "rwa": rwa_v,
                 "cet1_ratio_pct": cet1_pct,
+                "cet1_ratio_basis": selected_ratio["basis"] if selected_ratio else None,
+                "cet1_ratios_by_basis": {
+                    basis: round(_norm_pct(candidate["val"]), 2)
+                    for basis in ("phased_in", "fully_implemented")
+                    if cet1_ratio_period_end
+                    and (
+                        candidate := _best_capital_on_date(
+                            "cet1_ratio", cet1_ratio_period_end, compatible_basis=basis
+                        )
+                    )
+                    is not None
+                },
                 "cet1_ratio_period": cet1_ratio_period,
                 "cet1_ratio_period_end": cet1_ratio_period_end,
                 "cet1_ratio_verification_status": cet1_ratio_verification_status,
+                "cet1_ratio_estimated": bool(ratio_obs.get("estimate_evidence")),
+                "cet1_estimate_evidence": ratio_obs.get("estimate_evidence"),
+                "cet1_mda_evidence": headroom_evidence,
                 "cet1_mda_requirement_pct": mda_pct,
                 "cet1_mda_headroom_bps": mda_headroom_bps,
                 "cet1_mda_headroom_verification_status": mda_headroom_verification_status,
@@ -2927,6 +2967,7 @@ def build_ratios_and_valuation_inputs(
                 "diluted_shares": diluted_sh,
                 "net_income": latest_ni,
                 "net_income_period": latest_ni_period,
+                "net_income_period_end": _end(latest_ni_period) if latest_ni_period else None,
             }
 
         return {
@@ -4493,7 +4534,18 @@ def compute_bank_valuation(
             pe_ltm_nm = True
 
     implied_coe_pct: float | None = None
-    if rotbv_pct is not None and rotbv_pct > 0 and p_to_tbv is not None and p_to_tbv > 0:
+    income_end = valuation_inputs.get("net_income_period_end")
+    balance_end = valuation_inputs.get("bs_period_end")
+    dates_match = "net_income_period_end" not in valuation_inputs or bool(
+        income_end and income_end == balance_end
+    )
+    if (
+        dates_match
+        and rotbv_pct is not None
+        and rotbv_pct > 0
+        and p_to_tbv is not None
+        and p_to_tbv > 0
+    ):
         # g = 0% institutional baseline: Implied CoE = RoTBV / (P/TBV)
         implied_coe_pct = round(rotbv_pct / p_to_tbv, 2)
 
@@ -4594,6 +4646,18 @@ def compute_bank_valuation(
         "rotbv_pct": rotbv_pct,
         "rotbv_basis": valuation_inputs.get("rotbv_basis") or "eop",
         "net_income_period": valuation_inputs.get("net_income_period"),
+        **{
+            key: valuation_inputs.get(key)
+            for key in (
+                "net_income_period_end",
+                "equity_evidence",
+                "cet1_ratio_basis",
+                "cet1_ratios_by_basis",
+                "cet1_mda_evidence",
+                "cet1_ratio_estimated",
+                "cet1_estimate_evidence",
+            )
+        },
         "dividend_yield_pct": div_y,
         "dividend_yield_source": dividend_yield_source if div_y is not None else None,
         "buyback_yield_pct": bb_yield_pct,

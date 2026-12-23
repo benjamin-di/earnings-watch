@@ -27,7 +27,7 @@ from filings_library.financials import BANK_SPEC_BY_KEY, sanitize_filed_date
 from filings_library.periods import iso_date_to_fiscal_period, normalize_fiscal_period
 
 # Bump whenever extraction output can change; stored rows from older versions are rebuilt on sync.
-DATABOOK_EXTRACTOR_VERSION = "databook-obs-5"
+DATABOOK_EXTRACTOR_VERSION = "databook-obs-6"
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
@@ -186,6 +186,18 @@ DEFAULT_DATABOOK_ROW_ALIASES: dict[str, tuple[str, str, str, bool]] = {
     ),
     "customer deposits": ("customer_deposits", "Customer Deposits", "bs", False),
     "deposits (amortised cost)": ("customer_deposits", "Deposits (Amortised Cost)", "bs", False),
+    "common equity tier i phased-in ratio": (
+        "cet1_ratio",
+        "CET1 Ratio (phased in)",
+        "capital",
+        True,
+    ),
+    "common equity tier i fully implemented ratio": (
+        "cet1_ratio",
+        "CET1 Ratio (fully implemented)",
+        "capital",
+        True,
+    ),
     "cet1 ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
     "cet1 ratio (%)": ("cet1_ratio", "CET1 Ratio", "capital", True),
     "common equity tier 1 ratio": ("cet1_ratio", "CET1 Ratio", "capital", True),
@@ -1340,6 +1352,15 @@ def _select_group_series(
     return chosen
 
 
+def _metric_basis(metric_key: str, label: str) -> str:
+    if metric_key == "cet1_ratio":
+        if re.search(r"fully (implemented|loaded)", label):
+            return "fully_implemented"
+        if re.search(r"phase[d -]*in|transitional", label):
+            return "phased_in"
+    return "reported"
+
+
 def _sheet_series(
     ws: Any,
     *,
@@ -1414,7 +1435,7 @@ def _sheet_series(
     )
 
     out: list[_Series] = []
-    seen: dict[tuple[str, int], _Series] = {}
+    seen: dict[tuple[str, int, str], _Series] = {}
     active, block, header_r_idx = col_periods, 0, best_r_idx
     for r_idx, row in enumerate(grid):
         row_lbl = _extract_row_label(row)
@@ -1437,7 +1458,8 @@ def _sheet_series(
         metric_key = str(spec.get("metric_key") or "")
         # The first row of a table is the group; later repeats break it down by division. Only a
         # better-stated line ("Total operating expenses") replaces an earlier component.
-        earlier = seen.get((metric_key, block))
+        row_key = (metric_key, block, _metric_basis(metric_key, row_lbl))
+        earlier = seen.get(row_key)
         if not metric_key or (
             earlier is not None
             and (
@@ -1498,7 +1520,7 @@ def _sheet_series(
         if item.values:
             if earlier is not None:
                 out.remove(earlier)
-            seen[(metric_key, block)] = item
+            seen[row_key] = item
             out.append(item)
     return out
 
@@ -1572,12 +1594,13 @@ def extract_databook_observations(
             item.values = {k: (v * unit, pe) for k, (v, pe) in item.values.items()}
             item.unit = unit
     workbook_ccy = workbook_ccy or _usual_currency(anchors)
-    by_metric: dict[tuple[str, str], list[_Series]] = {}
+    by_metric: dict[tuple[str, str, str], list[_Series]] = {}
     for item in series:
-        by_metric.setdefault((item.statement, item.metric_key), []).append(item)
+        basis = _metric_basis(item.metric_key, item.row_label)
+        by_metric.setdefault((item.statement, item.metric_key, basis), []).append(item)
 
     observations: list[dict[str, Any]] = []
-    for (statement, metric_key), candidates in by_metric.items():
+    for (statement, metric_key, basis), candidates in by_metric.items():
         taken: set[tuple[int, str, str]] = set()
         for item in _select_group_series(candidates, reference.get(metric_key, {})):
             for (fy, fp, dur), (value, period_end) in item.values.items():
@@ -1594,7 +1617,7 @@ def extract_databook_observations(
                         "fiscal_period": fp,
                         "period_end": period_end,
                         "duration": dur,
-                        "basis": "reported",
+                        "basis": basis,
                         "value": value,
                         "currency": "ratio"
                         if item.is_ratio

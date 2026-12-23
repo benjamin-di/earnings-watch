@@ -104,8 +104,22 @@ Tangible book value is ordinary shareholders' equity less intangible assets.
   is insufficient. A French annual report can supply the net intangible amount from a note in
   millions of euros if the date and total match the tagged line and gross less depreciation
   agrees with net. Without a reliable split, tangible book value stays blank.
+- The quarterly reader can reconcile a consolidated balance sheet to the last annual report
+  using a results PDF, the same workbook's group equity table or a standalone 6-K. It checks
+  currency, column dates, the prior year's ordinary and tangible book values and the current
+  equity breakdown. A rounded workbook panel can supply the principal of perpetual instruments.
+  The balance sheet supplies the more precise equity and intangible amounts. A standalone
+  interim balance stays within its filing. It cannot supply missing lines to other statements.
 - Net income is the part that belongs to the shareholders of the parent. The total including
   minority owners is used only where a report tags no split.
+- Bank Comps shows both dates when net income and the balance sheet cover different periods.
+  Implied cost of equity stays blank until those dates agree.
+- Phased-in and fully implemented CET1 ratios keep separate reporting bases. For the same
+  date and verification status the comparison prefers the phased-in ratio. An issuer's explicit
+  distance to the maximum distributable amount (MDA) threshold can include an AT1 shortfall.
+  It takes precedence over subtracting the requirement from CET1 if the date, reporting basis
+  and arithmetic agree. Conflicting figures leave headroom blank. Repetition by the same
+  issuer does not independently verify a figure.
 - Bank Comps shows the balance sheet date of each bank. After 16 months without a newer one the
   valuation columns stay empty.
 

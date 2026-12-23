@@ -354,6 +354,16 @@ assert.ok(compsHtml.includes("P / TBV vs. RoTBV Regression (2 Banks)"), "Scatter
 assert.ok(compsHtml.includes("bank-comps-scatter-svg"), "Scatter SVG should be present");
 assert.ok(compsHtml.includes("Median (2)"), "Median footer row should render");
 
+const dated = app.renderBankCompsPaneHtml({{ data: {{ banks: [
+  {{ source_key: "demo", ticker: "TEST", name: "Test Group", bs_period_end: "2025-09-30",
+     net_income_period_end: "2024-12-31", cet1_ratio_pct: 14.7, cet1_ratio_basis: "phased_in",
+     cet1_ratios_by_basis: {{phased_in: 14.7, fully_implemented: 14.4}}, cet1_ratio_estimated: true,
+     cet1_mda_headroom_bps: 390, cet1_mda_evidence: {{ at1_gap_bps: 10 }} }}
+], medians: {{}} }} }});
+assert.ok(dated.includes("Book 2025-09-30 · Income 2024-12-31 · CoE withheld"));
+assert.ok(dated.includes("phased in · 14.40% fully implemented · estimated"));
+assert.ok(dated.includes("Issuer-reported · unverified · 10 bp AT1 gap"));
+
 // 4. Names in a crowded chart cover neither each other nor a point; followed banks come first
 const crowd = Array.from({{ length: 40 }}, (_, i) => ({{
   cx: 200 + ((i * 37) % 160), cy: 100 + ((i * 53) % 90), label: `BANK${{i}}`, first: i >= 34,

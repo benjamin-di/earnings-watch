@@ -1504,11 +1504,19 @@ export function renderBankCompsScatterSvg(banks, width = 680) {
 
 function cet1Source(row) {
   const date = row.cet1_ratio_period_end || row.cet1_ratio_period || "Date unavailable";
-  return `${date} · ${row.cet1_ratio_verification_status || "unverified"}`;
+  const bases = row.cet1_ratios_by_basis || {};
+  const labels = { phased_in: "phased in", fully_implemented: "fully implemented" };
+  const basis = labels[row.cet1_ratio_basis];
+  const other = Object.entries(labels).filter(([key]) => key !== row.cet1_ratio_basis && bases[key] != null)
+    .map(([key, label]) => `${Number(bases[key]).toFixed(2)}% ${label}`);
+  return [date, basis, ...other, row.cet1_ratio_estimated ? "estimated" : "", row.cet1_ratio_verification_status || "unverified"].filter(Boolean).join(" · ");
 }
 
 function mdaSource(row) {
-  return row.cet1_mda_headroom_verification_status || "unverified";
+  const evidence = row.cet1_mda_evidence;
+  const status = row.cet1_mda_headroom_verification_status || "unverified";
+  const gap = evidence?.at1_gap_bps ? ` · ${evidence.at1_gap_bps} bp AT1 gap` : "";
+  return evidence ? `Issuer-reported · ${status}${gap}` : `Calculated · ${status}`;
 }
 
 export function renderBankCompsPaneHtml({
@@ -1616,6 +1624,8 @@ export function renderBankCompsPaneHtml({
               : ""
           }
           <div class="xbrl-sub">${esc(b.name)}${b.bs_period ? ` · ${esc(b.bs_period)}` : ""}</div>
+          ${b.net_income_period_end && b.bs_period_end && b.net_income_period_end !== b.bs_period_end
+            ? `<div class="xbrl-sub">Book ${esc(b.bs_period_end)} · Income ${esc(b.net_income_period_end)} · CoE withheld</div>` : ""}
         </td>
         ${cols.slice(1).map((c) => fmtCell(b[c.key], c.fmt, b, c.key)).join("")}
       </tr>
@@ -2177,7 +2187,7 @@ export function renderRatiosValuationPaneHtml(
   if (!isCorp && valuation && valuation.template === "bank") {
     const tiles = [
       valuation.p_to_tbv != null
-        ? { k: "P / TBV", v: `${Number(valuation.p_to_tbv).toFixed(2)}x`, sub: `BS ${valuation.bs_period || ""}` }
+        ? { k: "P / TBV", v: `${Number(valuation.p_to_tbv).toFixed(2)}x`, sub: `BS ${valuation.bs_period_end || valuation.bs_period || ""}` }
         : null,
       valuation.p_to_bv != null
         ? { k: "P / BV", v: `${Number(valuation.p_to_bv).toFixed(2)}x`, sub: `Ordinary equity` }
@@ -2193,7 +2203,7 @@ export function renderRatiosValuationPaneHtml(
         ? {
             k: "RoTBV",
             v: `${Number(valuation.rotbv_pct).toFixed(1)}%`,
-            sub: `${valuation.net_income_period || "Annual"} · ${valuation.rotbv_basis === "avg" ? "avg TBV" : "eop TBV"}`,
+            sub: `${valuation.net_income_period_end || valuation.net_income_period || "Annual"} · ${valuation.rotbv_basis === "avg" ? "avg TBV" : "eop TBV"}`,
           }
         : null,
       valuation.pe_ltm != null || valuation.pe_ltm_nm

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.56.0] - 2026-12-23
+
+### Added
+- Bank comparisons can use quarterly group equity disclosures from results PDFs, workbooks and standalone 6-K reports when they reconcile to the previous annual report.
+- Bank comparisons distinguish phased-in and fully implemented CET1 ratios, flag issuer estimates and show reported MDA headroom including disclosed capital shortfalls.
+
+### Fixed
+- Implied cost of equity stays blank when the earnings date differs from the balance sheet date. Both dates appear in the comparison.
+- The PDF reader recognises pound and euro unit headings and distinguishes a continued section from a continued balance sheet.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.55.1.
+
 ## [0.55.1] - 2026-12-23
 
 ### Fixed

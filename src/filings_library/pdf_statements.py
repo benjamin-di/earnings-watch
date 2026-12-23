@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-9"
+PDF_TREE_EXTRACTOR_VERSION = "pdf-layout-10"
 _HIGHER_PRIORITY_METHODS = frozenset({"sec_xbrl", "esef_xbrl"})
 _DOT_LEADER_RE = re.compile(r"(?:\s*\u045e)+")
 _STUB_MONTH_WORDS: dict[str, int] = {
@@ -99,7 +99,10 @@ _DAY_MONTH_RE = re.compile(
     re.I,
 )
 
-_TITLE_DATE_RE = re.compile(r"^\s*(?:as\s+)?at\s+[^\d]*\d{0,2}[^\d]*20\d{2}\s*$", re.I)
+_TITLE_DATE_RE = re.compile(
+    r"^\s*(?:as\s+)?at\s+[^\d]*\d{0,2}[^\d]*20\d{2}(?:\s*\(?(?:un)?audited\)?)?\s*$",
+    re.I,
+)
 
 _MONTH_DAYS: dict[int, int] = {
     1: 31,
@@ -196,7 +199,16 @@ _SECTION_HEADERS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _SPACE_MINUS_RE = re.compile(r"(?<=\s)([–—−-])[ \t](?=\d)")
 _NOTE_PAREN_RE = re.compile(r"\s*\(note[s]?\s+[0-9a-z().,\s-]+\)", re.I)
 _TRAILING_NOTE_REF_RE = re.compile(r"\s+\d{1,2}(?:\([a-z0-9]+\))*(?:,\s*\d{1,2})?$")
-_BS_ASSETS_SECTION_RE = re.compile(r"^(?:(?:non-?)?current\s+)?assets?$", re.I)
+_INLINE_UNIT_TOK = (
+    r"(?:\(?(?:(?:usd|us\$|rmb|cny|hkd|hk\$|aud|a\$|eur|gbp|chf|jpy|krw|sek|nok|dkk|[€£$¥])"
+    r"\s*[’'`]?(?:000|m|mn|million|bn|billion)?|000)\)?)"
+)
+_BS_ASSETS_SECTION_RE = re.compile(
+    rf"^(?:(?:non-?)?current\s+)?assets?(?:\s+{_INLINE_UNIT_TOK})*$",
+    re.I,
+)
+_BS_HEADING_PAT = next(pat for kind, pat in _STMT_HEADING_PATTERNS if kind == "bs")
+_CONTINUED_RE = re.compile(r"\(\s*continued\s*\)", re.I)
 _BS_LIAB_OR_EQUITY_SECTION_RE = re.compile(
     r"^(?:(?:(?:non-?)?current\s+)?liabilit(?:y|ies)|capital\s+and\s+reserves|equity|deficits?"
     r"|shareholders['’]?\s+(?:equity|deficits?)|liabilities\s+and\s+(?:shareholders['’]?\s+)?equity)$",
@@ -261,9 +273,25 @@ def _is_bs_continuation_only_page(text: str) -> bool:
         for ln in (text or "").splitlines()
         if ln.strip() and not ln.strip().startswith("<!--")
     ]
-    head = " ".join(non_empty[:10])
-    if re.search(r"\(\s*continued\s*\)", head, re.I):
-        return True
+    top = non_empty[:10]
+    matched_single = False
+    for idx, ln in enumerate(top):
+        if _BS_HEADING_PAT.search(ln):
+            matched_single = True
+            if _CONTINUED_RE.search(ln):
+                return True
+            if idx + 1 < len(top) and _CONTINUED_RE.fullmatch(top[idx + 1]):
+                return True
+            break
+    if not matched_single:
+        for idx in range(len(top) - 1):
+            pair = f"{top[idx]} {top[idx + 1]}"
+            if _BS_HEADING_PAT.search(pair):
+                if _CONTINUED_RE.search(pair):
+                    return True
+                if idx + 2 < len(top) and _CONTINUED_RE.fullmatch(top[idx + 2]):
+                    return True
+                break
     has_assets = any(_BS_ASSETS_SECTION_RE.match(ln) for ln in non_empty)
     has_liab_or_equity = any(_BS_LIAB_OR_EQUITY_SECTION_RE.match(ln) for ln in non_empty)
     return has_liab_or_equity and not has_assets
@@ -878,6 +906,9 @@ def _parse_statement_pages(
                     if matched_sec:
                         break
                 if matched_sec:
+                    continue
+                if stmt_kind == "bs" and _BS_ASSETS_SECTION_RE.match(stripped):
+                    pending_label = []
                     continue
 
                 if page_idx == 0 and not in_body and ln_idx < 14:

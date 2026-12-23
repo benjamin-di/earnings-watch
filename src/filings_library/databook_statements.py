@@ -38,12 +38,13 @@ from filings_library.databook_extract import (
 from filings_library.databook_layout import SheetScope, classify_sheet_scope
 from filings_library.financials import sanitize_filed_date
 from filings_library.models import ArtifactKind, CompanyTarget
+from filings_library.workbook_equity import extract_workbook_equity_evidence
 
 if TYPE_CHECKING:
     from filings_library.cas import ContentAddressedStore
     from filings_library.store import FilingsStore
 
-DATABOOK_TREE_EXTRACTOR_VERSION = "databook-stmts-5"
+DATABOOK_TREE_EXTRACTOR_VERSION = "databook-stmts-6"
 
 _CONVERTER_ID = "databook-statement-tree"
 _PROBE_CONVERTER_ID = "databook-statement-tree-probe"
@@ -1040,9 +1041,17 @@ def extract_databook_balance_sheet_tree(
             fy_end_month=fy_end_month,
             default_currency=default_currency,
         )
+        equity_evidence: list[dict[str, Any]] = []
         if bs_res is not None:
             statements["bs"], bs_pe = bs_res
             period_ends.append(bs_pe)
+            equity_evidence = extract_workbook_equity_evidence(
+                wb,
+                bs_block=statements["bs"],
+                filing_date=filing_date,
+                fy_end_month=fy_end_month,
+                default_currency=default_currency,
+            )
 
         pnl_res = _extract_databook_pnl_block(
             wb,
@@ -1059,7 +1068,7 @@ def extract_databook_balance_sheet_tree(
 
         latest_pe = max(period_ends)
         clean_filed = sanitize_filed_date(filing_date) or latest_pe
-        return {
+        tree: dict[str, Any] = {
             "schema_version": 1,
             "source_method": "databook_xlsx",
             "extractor_version": DATABOOK_TREE_EXTRACTOR_VERSION,
@@ -1072,6 +1081,9 @@ def extract_databook_balance_sheet_tree(
             "period_end": latest_pe,
             "statements": statements,
         }
+        if equity_evidence:
+            tree["equity_evidence"] = equity_evidence
+        return tree
     finally:
         wb.close()
 
@@ -1198,6 +1210,8 @@ def _filter_tree_statements(tree: dict[str, Any], allowed_kinds: set[str]) -> di
     filtered = dict(tree)
     filtered["statements"] = kept
     filtered["period_end"] = max(ends)
+    if "bs" not in kept:
+        filtered.pop("equity_evidence", None)
     if not sanitize_filed_date(str(filtered.get("filing_date") or "")):
         filtered["filing_date"] = filtered["period_end"]
     return filtered

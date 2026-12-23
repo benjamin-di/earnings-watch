@@ -180,3 +180,57 @@ def test_other_assets_including_intangibles_are_not_a_deduction():
         dict(has_as_reported=True, periods=["FY2024"], unit="GBP", rows=rows)
     )
     assert b["FY2024"]["tangible_book_value"] is None
+
+
+def test_new_quarter_reconciles_to_annual_and_replacing_sections_invalidates_it(bank):
+    _note(bank, NOTE)
+    text = """
+Interim Consolidated Balance Sheet as of 30 September 2025 and 31 December 2024
+(EUR millions)
+|  | 30 September 2025 | 31 December 2024 |
+| --- | --- | --- |
+| Cash and balances | 1,950 | 1,755 |
+| Goodwill | 20 | 18 |
+| Other intangible assets | 30 | 27 |
+| Total assets | 2,000 | 1,800 |
+| Total liabilities | 1,550 | 1,400 |
+| Other equity instruments | 35 | 30 |
+| Equity attributable to owners of the parent | 425 | 380 |
+| Non-controlling interests | 25 | 20 |
+| Total equity | 450 | 400 |
+| Total liabilities and equity | 2,000 | 1,800 |
+"""
+    body = text.encode().ljust(100000)
+    bank.store.upsert_document(
+        DocumentRecord(
+            document_id="quarter",
+            source_key="bank",
+            adapter=SourceAdapter.SEC_EDGAR,
+            external_id="quarter",
+            form_type="6-K",
+            form_family=FormFamily.RESULTS_RELEASE,
+            title="Interim",
+            period_end="2025-09-30",
+            filing_date="2025-11-03",
+            source_url="https://example.org/interim",
+            source_sha256=bank._cas.put_bytes(body),
+            source_bytes=len(body),
+            source_mime="text/html",
+        )
+    )
+
+    def replace(content):
+        bank.store.replace_sections(
+            "quarter", [ExtractedSection(locator="section:document", ordinal=1, markdown=content)]
+        )
+
+    replace(text)
+    line = bank_line(_read(bank))
+    v = line["inputs"]
+    assert (v["bs_period"], v["book_value"], v["tangible_book_value"]) == ("2025-Q3", 390e6, 340e6)
+    assert v["equity_evidence"]["document_id"] == "quarter"
+    write_bank_snapshot(bank.store, "bank", line)
+    assert stale_bank_snapshots(bank.store, {"bank"}) == []
+    replace(text.replace("30 | 27", "30 | 26"))
+    assert stale_bank_snapshots(bank.store, {"bank"}) == ["bank"]
+    assert _read(bank)["valuation_inputs"]["bs_period"] == "FY2024"

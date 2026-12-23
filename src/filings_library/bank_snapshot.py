@@ -14,6 +14,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from filings_library.bank_disclosures import REPORTS
 from filings_library.store import FilingsStore
 
 _META = "bank_snapshot:"
@@ -32,7 +33,8 @@ def _data_version(store: FilingsStore, source_key: str) -> str:
     """A digest of the company's figures and statements, the time of writing having whole seconds."""
     digest = hashlib.sha256()
     for query in (
-        "SELECT id, metric_key, fiscal_year, fiscal_period, duration, value, currency, tier,"
+        REPORTS,
+        "SELECT id, metric_key, fiscal_year, fiscal_period, period_end, duration, basis, value, currency, tier,"
         " verification_status, updated_at FROM financial_observations WHERE source_key = ?"
         " ORDER BY id",
         # Replacing a report's sections gives them new IDs even if the XBRL tree is unchanged.

@@ -81,7 +81,12 @@ async def test_a_reader_that_takes_too_long_is_stopped_with_its_tools(
     assert not list(files.iterdir()), "a stopped reader leaves no files"
     state = Path(f"/proc/{tool.read_text().strip()}/stat")
     for _ in range(50):
-        if not state.exists() or state.read_text().split()[2] == "Z":
+        # The process can be reaped even after procfs opens its stat file.
+        try:
+            status = state.read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        if status.split()[2] == "Z":
             return
         await asyncio.sleep(0.1)
     pytest.fail("the tool outlived its reader")

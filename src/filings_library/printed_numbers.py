@@ -74,14 +74,14 @@ _UNIT_HEADER_PATTERNS: tuple[tuple[re.Pattern[str], str, float], ...] = (
     (re.compile(r"\b(?:RMB|CNY)\s*[’'`]?\s*000\b", re.I), "CNY", 1_000.0),
     (re.compile(r"\b(?:HKD|HK\$)\s*[’'`]?\s*000\b", re.I), "HKD", 1_000.0),
     (re.compile(r"\b(?:AUD|A\$)\s*[’'`]?\s*000\b", re.I), "AUD", 1_000.0),
-    (re.compile(r"\b(?:EUR|€)\s*[’'`]?\s*000\b", re.I), "EUR", 1_000.0),
-    (re.compile(r"\b(?:GBP|£)\s*[’'`]?\s*000\b", re.I), "GBP", 1_000.0),
+    (re.compile(r"(?:\bEUR|€)\s*[’'`]?\s*000\b", re.I), "EUR", 1_000.0),
+    (re.compile(r"(?:\bGBP|£)\s*[’'`]?\s*000\b", re.I), "GBP", 1_000.0),
     (re.compile(r"(?:^|\s)\$\s*[’'`]?\s*000\b", re.I), "", 1_000.0),
     (re.compile(r"\b(?:USD|US\$)\s*(?:m|mn|million)\b", re.I), "USD", 1_000_000.0),
     (re.compile(r"\b(?:RMB|CNY)\s*(?:m|mn|million)\b", re.I), "CNY", 1_000_000.0),
-    (re.compile(r"\b(?:EUR|€)\s*(?:m|mn|million)\b", re.I), "EUR", 1_000_000.0),
+    (re.compile(r"(?:\bEUR|€)\s*(?:m|mn|million)\b", re.I), "EUR", 1_000_000.0),
     (re.compile(r"\b(?:AUD|A\$)\s*(?:m|mn|million)\b", re.I), "AUD", 1_000_000.0),
-    (re.compile(r"\b(?:GBP|£)\s*(?:m|mn|million)\b", re.I), "GBP", 1_000_000.0),
+    (re.compile(r"(?:\bGBP|£)\s*(?:m|mn|million)\b", re.I), "GBP", 1_000_000.0),
 )
 
 
@@ -142,6 +142,8 @@ def parse_printed_number(value: str) -> PrintedNumber | None:
     if parenthesized and sign_tok is not None:
         return None
     magnitude = match.group("number")
+    if re.fullmatch(r"0{2,}", magnitude):
+        return None
 
     unsigned: set[float] = set()
     grouped = _integer_digits(magnitude)
