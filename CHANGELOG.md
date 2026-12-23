@@ -11,6 +11,10 @@
 - Equity returns require comparable balances one year apart. Interim PDF balance sheets match comparative dates by column position.
 - The comparison workbook respects the selected scope and preserves withheld values, sources and medians.
 
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.56.0.
+
 ## [0.56.0] - 2026-12-23
 
 ### Added
