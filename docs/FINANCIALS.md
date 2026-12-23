@@ -93,12 +93,17 @@ Tangible book value is ordinary shareholders' equity less intangible assets.
 - Ordinary equity leaves out minority interests and perpetual capital instruments (AT1). Where a
   bank prints no total, it is the sum of its parts: capital, premium, reserves and the year's
   profit, less interim dividends and treasury shares.
+- If only reported equity is available without a balance sheet breakdown, it can support a
+  return on reported equity. Ordinary book value and its price multiple stay blank.
 - Some banks, among them French ones, print perpetual capital inside another equity line. It is then
   taken from the statement of changes in equity of the annual report, where the bank tags it. Between
   two annual reports, or without such a tag, it stays in ordinary equity, which makes tangible book
   value too high and the price multiple on it too low.
 - Intangible assets are the bank's own total line, or goodwill plus every other intangible line,
-  software included. If none is found, tangible book value is unknown and is not shown.
+  software included. When a bank groups tangible and intangible fixed assets, goodwill alone
+  is insufficient. A French annual report can supply the net intangible amount from a note in
+  millions of euros if the date and total match the tagged line and gross less depreciation
+  agrees with net. Without a reliable split, tangible book value stays blank.
 - Net income is the part that belongs to the shareholders of the parent. The total including
   minority owners is used only where a report tags no split.
 - Bank Comps shows the balance sheet date of each bank. After 16 months without a newer one the

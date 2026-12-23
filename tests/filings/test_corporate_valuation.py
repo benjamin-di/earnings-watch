@@ -302,8 +302,11 @@ def test_bank_equity_bridge_at1_placement_tieout_and_socgen_guard() -> None:
         ],
     }
     sg_bridge = extract_bank_equity_bridge_from_bs_tree(sg_bs)["FY2025"]
-    assert sg_bridge["intangibles"] == 5.08e9
-    assert sg_bridge["tangible_book_value"] > 50e9
+    # Goodwill alone omits the intangible part of the mixed line.
+    assert sg_bridge["goodwill"] == 5.08e9
+    assert sg_bridge["book_value"] == 60.38e9
+    assert sg_bridge["intangibles"] is None
+    assert sg_bridge["tangible_book_value"] is None
 
     # 4. Bank valuation multiples + CET1 bridge + dividend & buyback yield
     val = compute_bank_valuation(

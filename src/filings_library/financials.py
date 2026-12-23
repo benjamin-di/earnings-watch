@@ -1813,6 +1813,7 @@ def build_ratios_and_valuation_inputs(
             if (
                 (cur_intang is None or cur_intang == 0)
                 and isinstance(pfy_intang, (int, float))
+                and "unresolved_fixed_assets" not in raw_b
                 and pfy_intang > 0
                 and pfy_intang < bv
             ):
@@ -1888,13 +1889,17 @@ def build_ratios_and_valuation_inputs(
         loans_stock: dict[str, float] = {}
         for pk in all_stock_periods:
             b = _bridge_for(pk)
-            bv_v = b.get("book_value")
-            if bv_v is None and not b.get("missing_deductions"):
-                bv_v = _any_val("stockholders_equity", pk)
+            # Without an ownership breakdown, reported equity only supports a reported RoE.
+            bv_v = b.get("book_value") if bridge_map else _any_val("stockholders_equity", pk)
             if isinstance(bv_v, (int, float)) and math.isfinite(bv_v) and bv_v > 0:
                 bv_stock[pk] = float(bv_v)
             tbv_v = b.get("tangible_book_value")
-            if tbv_v is None and not b.get("missing_deductions"):
+            if (
+                tbv_v is None
+                and b.get("book_value") is not None
+                and "unresolved_fixed_assets" not in b
+                and not b.get("missing_deductions")
+            ):
                 tbv_v = _any_val("tangible_equity", pk)
             if isinstance(tbv_v, (int, float)) and math.isfinite(tbv_v) and tbv_v > 0:
                 tbv_stock[pk] = float(tbv_v)
@@ -2082,21 +2087,25 @@ def build_ratios_and_valuation_inputs(
                 b.get("currency") or _unit("stockholders_equity", p) or _unit("net_income", p) or ""
             )
             b_end = str(b.get("period_end") or _end(p))
-            if b.get("total_equity") is not None:
-                tot_eq_vals[p] = {"val": float(b["total_equity"]), "unit": b_ccy, "end": b_end}
+            total = b.get("total_equity") if bridge_map else _val("stockholders_equity", p)
+            if total is not None:
+                tot_eq_vals[p] = {"val": float(total), "unit": b_ccy, "end": b_end}
             if b.get("nci") is not None:
                 nci_vals[p] = {"val": float(b["nci"]), "unit": b_ccy, "end": b_end}
             if b.get("at1_equity") is not None:
                 at1_vals[p] = {"val": float(b["at1_equity"]), "unit": b_ccy, "end": b_end}
             bv = b.get("book_value")
-            if bv is None and not b.get("missing_deductions"):
-                bv = _val("stockholders_equity", p)
             if bv is not None:
                 bv_vals[p] = {"val": float(bv), "unit": b_ccy, "end": b_end}
             if b.get("intangibles") is not None:
                 intang_vals[p] = {"val": float(b["intangibles"]), "unit": b_ccy, "end": b_end}
             tbv = b.get("tangible_book_value")
-            if tbv is None and not b.get("missing_deductions"):
+            if (
+                tbv is None
+                and b.get("book_value") is not None
+                and "unresolved_fixed_assets" not in b
+                and not b.get("missing_deductions")
+            ):
                 tbv = _val("tangible_equity", p)
             if tbv is not None:
                 tbv_vals[p] = {"val": float(tbv), "unit": b_ccy, "end": b_end}
@@ -2406,13 +2415,14 @@ def build_ratios_and_valuation_inputs(
                         "Ordinary Net Profit (post-AT1)" if at1_cpn is not None else "Net Profit"
                     )
                     avg_bv, bv_basis = _avg_stock(bv_stock, p)
+                    equity_label = "Book Value" if bridge_map else "Reported Equity"
                     if avg_bv is not None and avg_bv > 0:
                         roe_vals[p] = {
                             "val": round(ord_ni / avg_bv * 100.0, 2),
                             "unit": "%",
                             "end": b_end,
                             "basis": bv_basis,
-                            "formula": f"{num_lbl} / {'Avg' if bv_basis == 'avg' else 'EoP'} Book Value",
+                            "formula": f"{num_lbl} / {'Avg' if bv_basis == 'avg' else 'EoP'} {equity_label}",
                         }
                     avg_tbv, tbv_basis = _avg_stock(tbv_stock, p)
                     if avg_tbv is not None and avg_tbv > 0:
@@ -2535,7 +2545,9 @@ def build_ratios_and_valuation_inputs(
             "Return on Equity (RoE)",
             "Profitability & Efficiency",
             "pct",
-            "Ordinary Net Profit / Average Book Value",
+            "Ordinary Net Profit / Average Book Value"
+            if bridge_map
+            else "Net Profit / Average Reported Equity",
             roe_vals,
         )
         _add_ratio_row(
@@ -2713,19 +2725,21 @@ def build_ratios_and_valuation_inputs(
             if newest != latest_p:
                 missing = " and ".join(bridge_map[newest]["missing_deductions"])
                 equity_warning = f"Using {latest_p} book value because {newest} omits {missing}."
-        elif bv_vals:
-            latest_p = max(bv_vals.keys(), key=_period_sort_key)
+            if "unresolved_fixed_assets" in latest_bridge:
+                warning = "Tangible book value is unavailable because the statement groups intangible assets with other assets."
+                equity_warning = f"{equity_warning} {warning}" if equity_warning else warning
+
+        elif tot_eq_vals:
+            # Keep the dated statement and earnings, never assume AT1 and minorities are zero.
+            latest_p = max(tot_eq_vals, key=_period_sort_key)
+            reported = tot_eq_vals[latest_p]
             latest_bridge = {
                 "bs_period": latest_p,
-                "period_end": bv_vals[latest_p].get("end", ""),
-                "currency": bv_vals[latest_p].get("unit", ""),
-                "total_equity": bv_vals[latest_p]["val"],
-                "nci": 0.0,
-                "at1_equity": 0.0,
-                "book_value": bv_vals[latest_p]["val"],
-                "intangibles": None,
-                "tangible_book_value": tbv_vals[latest_p]["val"] if latest_p in tbv_vals else None,
+                "period_end": reported["end"],
+                "currency": reported["unit"],
+                "total_equity": reported["val"],
             }
+            equity_warning = "Ordinary book value is unavailable without an equity breakdown."
 
         bank_val_inputs: dict[str, Any] | None = None
         if latest_bridge is not None:
@@ -3594,6 +3608,8 @@ def extract_bank_equity_bridge_from_bs_tree(
         at1: float | None = None
         spanish_at1: float | None = None
         intang_combined: float | None = None
+        mixed_assets: float | None = None
+        other_assets_include_intangibles = False
         goodwill_only: float | None = None
         other_intang: float | None = None
         named_intang: dict[str, float] = {}
@@ -3737,9 +3753,15 @@ def extract_bank_equity_bridge_from_bs_tree(
                 continue
 
             # 6. Pure Intangibles & Goodwill (STRICTLY reject combined tangible+intangible lines!)
-            if re.search(r"\btangible\b", lbl) and "intangible" in lbl:
+            if (
+                "tangibleandintangible" in local
+                or "tangibleintangiblefixedassets" in local
+                or (re.search(r"\btangible\b", lbl) and "intangible" in lbl)
+            ):
+                mixed_assets = abs(val)
                 continue
-            if "tangibleandintangible" in local:
+            if "other assets" in lbl and "intangible" in lbl:
+                other_assets_include_intangibles = True
                 continue
             if local == "intangibleassetsotherthangoodwill":
                 # Labelled "Intangible assets" by issuers who show goodwill on its own line.
@@ -3870,6 +3892,16 @@ def extract_bank_equity_bridge_from_bs_tree(
             named = sum(named_intang.values()) if other_intang is None else 0.0
             intang_val = (goodwill_only or 0.0) + (other_intang or 0.0) + named
 
+        # Goodwill sits outside a mixed fixed-asset line. It cannot stand in for both.
+        incomplete = (
+            (mixed_assets is not None or other_assets_include_intangibles)
+            and intang_combined is None
+            and other_intang is None
+            and not named_intang
+        )
+        if incomplete:
+            intang_val = None
+
         # Without its intangibles a book value is not a tangible one: say nothing.
         tbv_val = round(book_val - intang_val, 2) if intang_val is not None else None
         total_cust_credit: float | None = None
@@ -3881,6 +3913,16 @@ def extract_bank_equity_bridge_from_bs_tree(
             "total_equity": round(total_eq, 2) if total_eq is not None else None,
             "nci": round(nci_val, 2) if nci is not None else None,
             "at1_equity": round(at1_val, 2) if at1 is not None or part_at1 is not None else None,
+            **(
+                {
+                    "unresolved_fixed_assets": None
+                    if other_assets_include_intangibles
+                    else mixed_assets,
+                    "goodwill": goodwill_only,
+                }
+                if incomplete
+                else {}
+            ),
             "ordinary_equity_independent": ordinary_explicit is not None
             or (parent_eq is None and not has_total),
             "at1_in_parent_equity": at1_in_parent,

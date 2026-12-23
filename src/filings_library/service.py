@@ -19,6 +19,7 @@ from filings_library.financials import (
     PeriodicityKind,
     build_financial_statements,
 )
+from filings_library.fixed_assets import intangible_component
 from filings_library.guidance import add_guidance
 from filings_library.models import FormFamily
 from filings_library.results_summary import summarize_results
@@ -539,6 +540,31 @@ class FilingsService:
 
         return await self._run_db(_query)
 
+    def _annual_bank_equity(
+        self, sheet: dict[str, Any], documents: set[str]
+    ) -> dict[str, dict[str, Any]]:
+        from filings_library.financials import extract_bank_equity_bridge_from_bs_tree
+
+        bridge = extract_bank_equity_bridge_from_bs_tree(sheet)
+        for period, row in bridge.items():
+            if row.get("unresolved_fixed_assets") is None or row.get("goodwill") is None:
+                continue
+            meta = sheet["period_meta"][period]
+            doc_id = meta.get("document_id")
+            if meta.get("form_type") != "ESEF" or doc_id not in documents:
+                continue
+            other = intangible_component(
+                self._store.get_sections(doc_id),
+                end=row["period_end"],
+                currency=row["currency"],
+                fixed_assets=row["unresolved_fixed_assets"],
+            )
+            if other is not None:
+                row.pop("unresolved_fixed_assets")
+                row["intangibles"] = row["goodwill"] + other
+                row["tangible_book_value"] = row["book_value"] - row["intangibles"]
+        return bridge
+
     def statements_sync(
         self,
         allowed: set[str],
@@ -693,7 +719,8 @@ class FilingsService:
                         period_scheme=company.period_scheme if company else "calendar-q",
                         max_periods=8,
                     )
-                    bank_bs_bridge = extract_bank_equity_bridge_from_bs_tree(bs_annual)
+                    documents = {str(m["document_id"]) for m in meta_rows}
+                    bank_bs_bridge = self._annual_bank_equity(bs_annual, documents)
                     # A very wide workbook can win on cell count even when its FY
                     # comparator omits instruments broken out in the annual report.
                     reports = [t for t in trees if t.get("source_method") != "databook_xlsx"]
@@ -707,7 +734,7 @@ class FilingsService:
                             max_periods=8,
                         )
                         bank_bs_bridge = restore_annual_equity_breakdown(
-                            bank_bs_bridge, extract_bank_equity_bridge_from_bs_tree(annual_reports)
+                            bank_bs_bridge, self._annual_bank_equity(annual_reports, documents)
                         )
                     bs_quarterly = stitch_as_reported_statement(
                         trees,
@@ -807,6 +834,7 @@ class FilingsService:
                         )
                         withheld.extend(rejected)
             except Exception:
+                logging.getLogger(__name__).exception("Bank equity unavailable for %s", resolved)
                 bank_bs_bridge = None
 
         stmts = build_financial_statements(

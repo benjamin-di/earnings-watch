@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.55.1] - 2026-12-23
+
+### Fixed
+- Bank valuations now include net intangible assets disclosed in a matching French annual report note when the balance sheet groups them with tangible assets. If the split is unclear, tangible book value stays blank.
+- Bank valuations no longer treat reported total equity as ordinary book value when the equity breakdown is unavailable.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.55.0.
+
 ## [0.55.0] - 2026-12-23
 
 ### Added

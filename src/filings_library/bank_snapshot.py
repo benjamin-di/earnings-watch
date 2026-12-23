@@ -35,8 +35,10 @@ def _data_version(store: FilingsStore, source_key: str) -> str:
         "SELECT id, metric_key, fiscal_year, fiscal_period, duration, value, currency, tier,"
         " verification_status, updated_at FROM financial_observations WHERE source_key = ?"
         " ORDER BY id",
-        "SELECT document_id, tree_sha256 FROM filing_statement_trees WHERE source_key = ?"
-        " ORDER BY document_id",
+        # Replacing a report's sections gives them new IDs even if the XBRL tree is unchanged.
+        "SELECT t.document_id, t.tree_sha256, (SELECT MAX(s.id) FROM sections s"
+        " WHERE s.document_id = t.document_id AND t.form_type = 'ESEF')"
+        " FROM filing_statement_trees t WHERE t.source_key = ? ORDER BY t.document_id",
     ):
         for row in store.conn.execute(query, (source_key,)):
             digest.update(repr(tuple(row)).encode())
