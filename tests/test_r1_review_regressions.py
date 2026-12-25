@@ -583,7 +583,18 @@ async def test_p2_2_official_documents_bounded_and_passed_on_researched_path(set
 
     runner = AsyncMock()
     runner.run.side_effect = fake_run
-    transport = Transport({"issuer.example"}, resolver=_public_resolver, pace=0)
+
+    # Layer 1 and the model are synthetic. Keep the ancillary HTTP probes
+    # offline too, exercising the same timeout path without real network I/O.
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("synthetic timeout", request=request)
+
+    transport = Transport(
+        {"issuer.example", "api.gleif.org"},
+        resolver=_public_resolver,
+        mock=httpx.MockTransport(offline),
+        pace=0,
+    )
     await Maintenance(settings, runner=runner, transport=transport).sweep(force=True)
 
     assert len(prompts) == 1
@@ -591,6 +602,7 @@ async def test_p2_2_official_documents_bounded_and_passed_on_researched_path(set
     assert isinstance(injected, dict) and injected
     assert all(len(v) <= 15_000 for v in injected.values())
     assert sum(len(v) for v in injected.values()) <= 60_000
+    assert injected == {url: text[:15_000] for url, text in list(big_docs.items())[:4]}
 
 
 # ---------------------------------------------------------------------------

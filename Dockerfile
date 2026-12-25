@@ -10,13 +10,13 @@ WORKDIR /app
 FROM base AS dependencies
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,target=/home/earnings/.cache/uv \
     uv sync --locked --no-dev --extra filings --no-install-project
 COPY src ./src
 COPY scripts/stamp-build-identity.py scripts/check-build-identity.py /tmp/
 ARG SOURCE_REVISION
 ARG PRODUCT_VERSION
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,target=/home/earnings/.cache/uv \
     test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
     python /tmp/stamp-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION" --root /app && \
     uv sync --locked --no-dev --extra filings --no-editable && \
@@ -32,13 +32,13 @@ CMD ["serve", "--http", "--host", "0.0.0.0"]
 FROM base AS worker-deps
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,target=/home/earnings/.cache/uv \
     uv sync --locked --no-dev --extra filings --extra market --no-install-project
 COPY src ./src
 COPY scripts/stamp-build-identity.py scripts/check-build-identity.py /tmp/
 ARG SOURCE_REVISION
 ARG PRODUCT_VERSION
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,target=/home/earnings/.cache/uv \
     test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
     python /tmp/stamp-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION" --root /app && \
     uv sync --locked --no-dev --extra filings --extra market --no-editable && \
@@ -61,13 +61,13 @@ CMD ["worker"]
 FROM base AS filings-deps
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,target=/home/earnings/.cache/uv \
     uv sync --locked --no-dev --extra filings --extra extractor --no-install-project
 COPY src ./src
 COPY scripts/stamp-build-identity.py scripts/check-build-identity.py /tmp/
 ARG SOURCE_REVISION
 ARG PRODUCT_VERSION
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,target=/home/earnings/.cache/uv \
     test -n "$SOURCE_REVISION" && test -n "$PRODUCT_VERSION" && \
     python /tmp/stamp-build-identity.py --revision "$SOURCE_REVISION" --version "$PRODUCT_VERSION" --root /app && \
     uv sync --locked --no-dev --extra filings --extra extractor --no-editable && \
