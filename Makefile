@@ -1,15 +1,17 @@
 .PHONY: bootstrap check test live conformance ci-check ci-package ci-images
 JUNIT_XML ?=
+TEST_XDIST ?= -n auto --dist worksteal
 bootstrap:
 	uv sync --locked --extra filings --extra extractor
 check: bootstrap
 	@if test -f .public-source.toml; then uv run --locked python scripts/check-public-source.py; fi
-	uv lock --check
-	uv run --locked ruff check src tests scripts
-	uv run --locked ruff format --check src tests scripts
-	uv run --locked mypy src
-	uv run --locked python scripts/check-boundaries.py
-	uv run --locked pytest -m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	(uv lock --check & p1=$$!; \
+	 uv run --locked ruff check src tests scripts & p2=$$!; \
+	 uv run --locked ruff format --check src tests scripts & p3=$$!; \
+	 uv run --locked mypy src & p4=$$!; \
+	 uv run --locked python scripts/check-boundaries.py & p5=$$!; \
+	 wait $$p1 && wait $$p2 && wait $$p3 && wait $$p4 && wait $$p5)
+	uv run --locked pytest $(TEST_XDIST) -m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 	python3 scripts/ci-package.py
 	git diff --check
 

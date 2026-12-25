@@ -312,9 +312,14 @@ def test_docker_build_uses_real_stamper_and_requires_both_inputs(
 ):
     root, environment = source
     dockerfile = (ROOT / "Dockerfile").read_text()
-    command = re.search(r'RUN test -n "\$SOURCE_REVISION".*?(?=\nFROM)', dockerfile, re.S)
+    command = re.search(
+        r'RUN(?:\s+--mount=\S+|\s*\\\n)+\s*test -n "\$SOURCE_REVISION".*?(?=\nFROM)',
+        dockerfile,
+        re.S,
+    )
     assert command is not None
-    stamp = re.split(r"&&\s+uv sync", command.group()[4:].replace("\\\n", " "), maxsplit=1)[0]
+    body = command.group()[command.group().index('test -n "$SOURCE_REVISION"') :]
+    stamp = re.split(r"&&\s+uv sync", body.replace("\\\n", " "), maxsplit=1)[0]
     # Execute the Docker RUN's real stamping segment; Docker execution is a separate CI gate.
     stamp = stamp.replace(
         "/tmp/stamp-build-identity.py", shlex.quote(str(root / "scripts/stamp-build-identity.py"))
@@ -405,10 +410,13 @@ def test_public_image_acceptance_checks_candidate_digest_and_source_labels(tmp_p
         "${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}"
     )
     promote_step = next(step for step in workflow["jobs"]["promote"]["steps"] if "run" in step)
+    assert set(workflow["jobs"]["promote"]["needs"]) == {"test", "images"}
     assert '"$image@$amd64_digest" "$image@$arm64_digest"' in promote_step["run"]
-    step = next(step for step in workflow["jobs"]["smoke"]["steps"] if "run" in step)
-    (tmp_path / "digests").mkdir()
-    (tmp_path / "digests/earnings-watch-worker.amd64").write_text("sha256:" + "1" * 64)
+    step = next(
+        step
+        for step in workflow["jobs"]["images"]["steps"]
+        if step.get("name") == "Smoke pushed digest natively"
+    )
     calls = tmp_path / "calls.jsonl"
     docker = tmp_path / "docker"
     docker.write_text(f"""#!/usr/bin/env python3
@@ -425,9 +433,7 @@ if sys.argv[1:3] == ['image', 'inspect']:
             "bash",
             "-e",
             "-c",
-            step["run"]
-            .replace("${{ matrix.image }}", "earnings-watch-worker")
-            .replace("${{ matrix.arch }}", "amd64"),
+            step["run"],
         ],
         cwd=tmp_path,
         env=os.environ
@@ -435,6 +441,8 @@ if sys.argv[1:3] == ['image', 'inspect']:
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
             "CALLS": str(calls),
             "IMAGE": "ghcr.io/example/earnings-watch-worker",
+            "IMAGE_NAME": "earnings-watch-worker",
+            "DIGEST": "sha256:" + "1" * 64,
             "ARCH": "amd64",
             "GITHUB_REPOSITORY": "example/earnings-watch",
             "EXPECTED_SHA": REVISION,
