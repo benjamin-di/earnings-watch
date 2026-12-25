@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify both image targets on one disposable, bounded builder per architecture."""
+"""Qualify one native matrix cell or all local targets on a bounded builder."""
 
 import argparse
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ import uuid
 
 # Resolve the manifest list once; never follow a moving builder image at runtime.
 BUILDKIT = "moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea"
+TARGETS = ("serve", "worker", "filings")
 BUILD_TIMEOUT = 1200
 SMOKE_TIMEOUT = 300
 BUILD_CONFIG = """[worker.oci]
@@ -96,7 +97,7 @@ def progress_summary(path):
 
 
 class Qualification:
-    def __init__(self, root, arch, sha, reports):
+    def __init__(self, root, arch, sha, reports, target=None):
         self.root, self.arch, self.sha = root, arch, sha
         self.version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
         if not re.fullmatch(
@@ -110,8 +111,12 @@ class Qualification:
         }
         self.reports = reports
         self.reports.mkdir(parents=True, exist_ok=True)
-        self.report = reports / f"{arch}.json"
+        self.target = target
+        self.prefix = f"{arch}-{target}" if target else arch
+        self.report = reports / f"{self.prefix}.json"
         key = hashlib.sha256(arch.encode() + BUILDKIT.encode())
+        if target:
+            key.update(target.encode())
         for name in ("Dockerfile", "pyproject.toml", "uv.lock"):
             key.update(name.encode() + b"\0" + (root / name).read_bytes())
         self.record = {
@@ -122,7 +127,7 @@ class Qualification:
             "builder_image": BUILDKIT,
             "input_key": key.hexdigest(),
             "started_at": datetime.now(timezone.utc).isoformat(),
-            "builder_cache": "fresh; reused only between serve and worker in this invocation",
+            "builder_cache": "fresh; scoped to this invocation",
             "phases": [],
             "cells": {},
             "result": "running",
@@ -138,7 +143,7 @@ class Qualification:
         temporary.replace(self.report)
 
     def phase(self, name, command, timeout, required=True):
-        log = self.reports / f"{self.arch}-{name}.log"
+        log = self.reports / f"{self.prefix}-{name}.log"
         started = time.monotonic()
         status = 127
         print(f"[{self.arch}/{name}] start (timeout {timeout}s)", flush=True)
@@ -236,7 +241,7 @@ class Qualification:
                     ["docker", "buildx", "inspect", "--bootstrap", builder],
                     300,
                 )
-                for target in ("serve", "worker", "filings"):
+                for target in (self.target,) if self.target else TARGETS:
                     image = f"earnings-qualification:{self.sha}-{target}-{self.arch}-{token}"
                     images.append(image)
                     archive = scratch / f"{target}.tar"
@@ -265,15 +270,22 @@ class Qualification:
                             "--progress=rawjson",
                             "--tag",
                             image,
-                            "--output",
-                            f"type=docker,dest={archive}",
+                            # Native matrix jobs load directly into their isolated runner.
+                            *(
+                                ["--load"]
+                                if self.target
+                                else ["--output", f"type=docker,dest={archive}"]
+                            ),
                             ".",
                         ],
                         BUILD_TIMEOUT,
                     )
                     self.record["cells"][target].update(progress_summary(log))
-                    self.phase(f"{target}-load", ["docker", "load", "--input", str(archive)], 300)
-                    archive.unlink()
+                    if not self.target:
+                        self.phase(
+                            f"{target}-load", ["docker", "load", "--input", str(archive)], 300
+                        )
+                        archive.unlink()
                     architecture, _ = self.phase(
                         f"{target}-architecture",
                         ["docker", "image", "inspect", "--format", "{{.Architecture}}", image],
@@ -415,6 +427,9 @@ class Qualification:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True, choices=("amd64", "arm64"))
+    parser.add_argument(
+        "--target", choices=TARGETS, help="Qualify just this native image and load it directly"
+    )
     args = parser.parse_args()
     root = Path.cwd()
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -423,7 +438,7 @@ def main():
     for variable in ("FLEET_SHA", "GITHUB_SHA"):
         if os.environ.get(variable) and os.environ[variable] != sha:
             parser.error(f"{variable} differs from the selected source SHA")
-    qualification = Qualification(root, args.arch, sha, root / "reports/images")
+    qualification = Qualification(root, args.arch, sha, root / "reports/images", args.target)
     if os.environ.get("FLEET_VERSION") and os.environ["FLEET_VERSION"] != qualification.version:
         parser.error("Expected release version differs from the selected source")
 

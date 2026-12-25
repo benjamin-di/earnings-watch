@@ -40,13 +40,14 @@ jobs:
           if-no-files-found: error
           overwrite: true
   images:
-    name: Images (${{ matrix.arch }})
+    name: Images (${{ matrix.arch }}, ${{ matrix.target }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
+        target: [worker, filings, serve]
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -60,12 +61,13 @@ jobs:
       - name: Qualify images
         env:
           ARCH: ${{ matrix.arch }}
-        run: python3 scripts/ci-images.py --arch "$ARCH"
+          TARGET: ${{ matrix.target }}
+        run: python3 scripts/ci-images.py --arch "$ARCH" --target "$TARGET"
       - name: Retain image evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ matrix.arch }}
+          name: images-${{ matrix.arch }}-${{ matrix.target }}
           path: |
             reports/images/*.json
             reports/images/*.log
