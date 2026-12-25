@@ -22,12 +22,15 @@ class PublicCIContract(unittest.TestCase):
         self.assertIn("pull_request", workflow["on"])
         jobs = workflow["jobs"]
         self.assertEqual(set(jobs), {"source", "images"})
-        self.assertEqual(jobs["images"]["strategy"]["matrix"], {"arch": ["amd64", "arm64"]})
+        self.assertEqual(
+            jobs["images"]["strategy"]["matrix"],
+            {"arch": ["amd64", "arm64"], "target": ["worker", "filings", "serve"]},
+        )
         self.assertEqual(jobs["images"]["strategy"]["fail-fast"], "false")
         self.assertTrue(any(step.get("run") == "make ci-check" for step in jobs["source"]["steps"]))
         self.assertTrue(
             any(
-                step.get("run") == 'python3 scripts/ci-images.py --arch "$ARCH"'
+                step.get("run") == 'python3 scripts/ci-images.py --arch "$ARCH" --target "$TARGET"'
                 for step in jobs["images"]["steps"]
             )
         )
@@ -65,6 +68,16 @@ class PublicCIContract(unittest.TestCase):
             self.assertEqual(artifact["with"]["overwrite"], "true")
         source_report = jobs["source"]["steps"][-1]["with"]
         self.assertEqual(source_report["path"], "reports/junit/check.xml")
+        image_step = next(
+            step for step in jobs["images"]["steps"] if step["name"] == "Qualify images"
+        )
+        self.assertEqual(
+            image_step["env"], {"ARCH": "${{ matrix.arch }}", "TARGET": "${{ matrix.target }}"}
+        )
+        self.assertEqual(
+            jobs["images"]["steps"][-1]["with"]["name"],
+            "images-${{ matrix.arch }}-${{ matrix.target }}",
+        )
         image_report = jobs["images"]["steps"][-1]["with"]["path"]
         self.assertIn("reports/images/*.json", image_report)
         self.assertIn("reports/images/*.log", image_report)

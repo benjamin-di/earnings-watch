@@ -36,8 +36,11 @@ if args[:2] == ['image', 'rm'] and os.environ.get('SLOW_CLEANUP'):
 if args[:2] == ['buildx', 'build']:
     target = args[args.index('--target') + 1]
     if os.environ.get('FAIL_PHASE') == target + '-build': sys.exit(19)
-    destination = args[args.index('--output') + 1].split('dest=', 1)[1]
-    pathlib.Path(destination).write_text('synthetic image')
+    if '--load' in args:
+        if os.environ.get('FAIL_PHASE') == 'load': sys.exit(20)
+    else:
+        destination = args[args.index('--output') + 1].split('dest=', 1)[1]
+        pathlib.Path(destination).write_text('synthetic image')
     labels = dict(args[index + 1].split('=', 1) for index, value in enumerate(args) if value == '--label')
     pathlib.Path(os.environ['FAKE_LABELS']).write_text(json.dumps(labels))
     print(json.dumps({'id':'deps', 'name':'RUN uv sync', 'cached':target=='worker',
@@ -224,6 +227,50 @@ class RunnerTests(unittest.TestCase):
                 )
                 self.assertEqual(receipt["cells"]["worker"]["cached_vertices"], 1)
                 self.assertEqual(receipt["cells"]["serve"]["export_vertices"][0]["seconds"], 2)
+
+    def test_matrix_matches_the_complete_local_image_gate(self):
+        for arch in ("amd64", "arm64"):
+            for target, probes in (
+                ("worker", ["sh", "claude", "codex"]),
+                ("filings", ["sh", "sh"]),
+                ("serve", ["sh", "sh"]),
+            ):
+                with self.subTest(arch=arch, target=target):
+                    self.calls_path.unlink(missing_ok=True)
+                    result = self.invoke(
+                        "ci-images.py", "--arch", arch, "--target", target, FAKE_ARCH=arch
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = [c["args"] for c in self.calls()]
+                    builds = [c for c in commands if c[:2] == ["buildx", "build"]]
+                    self.assertEqual(len(builds), 1)
+                    build = builds[0]
+                    self.assertEqual(build[build.index("--target") + 1], target)
+                    self.assertIn("--load", build)
+                    self.assertNotIn("--push", build)
+                    self.assertNotIn("--output", build)
+                    self.assertFalse(any(c[0] == "load" for c in commands))
+                    runs = [c for c in commands if c[0] == "run"]
+                    self.assertEqual([c[c.index("--entrypoint") + 1] for c in runs], probes)
+                    for c in runs:
+                        self.assertEqual(c[c.index("--network") + 1], "none")
+                        self.assertEqual(c[c.index("--platform") + 1], "linux/" + arch)
+                        self.assertIn("--read-only", c)
+                    self.assertIn("check-build-identity.py", runs[0][-1])
+                    report = self.report(f"{arch}-{target}")
+                    self.assertEqual(list(report["cells"]), [target])
+                    self.assertEqual(report["result"], "passed")
+                    self.assertEqual(commands[-1][:3], ["buildx", "rm", "--force"])
+
+    def test_matrix_load_failure_is_fatal_and_cleans_up(self):
+        result = self.invoke(
+            "ci-images.py", "--arch", "amd64", "--target", "worker", FAIL_PHASE="load"
+        )
+        self.assertEqual(result.returncode, 20)
+        self.assertEqual(self.report("amd64-worker")["result"], "failed")
+        commands = [c["args"] for c in self.calls()]
+        self.assertFalse(any(c[0] == "run" for c in commands))
+        self.assertEqual(commands[-1][:3], ["buildx", "rm", "--force"])
 
     def test_failed_cli_smoke_propagates_and_cleans_owned_resources(self):
         result = self.invoke("ci-images.py", "--arch", "amd64", FAIL_PHASE="codex")
