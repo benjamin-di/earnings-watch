@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.58.2] - 2026-12-26
+
+### Fixed
+- Show how a confirmed publication time changes the calendar and how to read a quarterly comparison. Include a local example for comparing two short filing excerpts with the existing Python package.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.58.1.
+
 ## [0.58.1] - 2026-12-26
 
 ### Fixed

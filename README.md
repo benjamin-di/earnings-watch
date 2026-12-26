@@ -2,37 +2,83 @@
 
 <!-- mcp-name: io.github.benjamin-di/earnings-watch -->
 
-**When will a company publish results? When is the call?** Earnings Watch checks
-each answer against the company's own words. Follow a watchlist, see which dates
-are confirmed, and open the original announcement behind each event.
+**Know when your companies report and what changed in their filings.**
 
-Self-hosted · Python 3.12+ · [MIT](https://github.com/benjamin-di/earnings-watch/blob/main/LICENSE) · [PyPI](https://pypi.org/project/earnings-watch/) · [Quickstart](#quickstart) · [MCP setup](#connect-an-ai-assistant) · [Self-hosting](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md)
+Earnings Watch is a self-hosted earnings calendar. Follow a watchlist, tell
+confirmed dates from estimates and open the announcement behind each event.
+After results land, compare financial statements and spot changes in filings.
+
+[Quickstart](#quickstart) · [Track your own companies](#track-your-own-companies) · [MCP setup](#connect-an-ai-assistant) · [Self-hosting](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md) · [Python 3.12+](https://pypi.org/project/earnings-watch/) · [MIT](https://github.com/benjamin-di/earnings-watch/blob/main/LICENSE)
 
 ![Calendar showing separate results and call entries for Example Components, plus confirmed and estimated dates](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/calendar.svg)
 
-*Calendar view with fictional companies, shown in New York time. Example Components
-confirmed the date for its results. Only the call has a time.*
+*Fictional companies, New York time. Example Components has a 9 a.m. call.
+When will the results come out? The company has only confirmed the date.*
 
 ## Quickstart
 
-Use [uv](https://github.com/astral-sh/uv) to check a fictional announcement. No account, database or model
-is needed. The first run downloads the example and Python dependencies.
+Try either example with [uv](https://github.com/astral-sh/uv). The first run
+downloads the script and its dependencies. Both run locally with fictional data
+and need no account, database or model.
 
-> Q3 2026 results will be published on 28 December 2026. The investor call starts at 09:00 America/New_York.
+### When should I check for results?
+
+Example Components announces Monday results and a 9 a.m. call. A later notice
+adds a publication time. Here’s how the two notices appear on your calendar.
+
+| What the company says | Results | Investor call |
+| --- | --- | --- |
+| “Results on Monday. Call at 9 a.m.” | Monday, all day | Monday, 9 a.m. |
+| “Results on Monday at 7 a.m. Call at 9 a.m.” | Monday, 7 a.m. | Monday, 9 a.m. |
 
 ```sh
 uv run https://github.com/benjamin-di/earnings-watch/raw/main/examples/timing.py
 ```
 
-```text
-2026-12-28  earnings       time unknown
-2026-12-28  earnings-call  09:00 America/New_York
+The [timing example](https://github.com/benjamin-di/earnings-watch/blob/main/examples/timing.py)
+deliberately proposes 9 a.m. for both events in the first notice. The verifier
+keeps that time only for the call. It accepts 7 a.m. for results once the company
+says so.
+
+### What changed in the filing?
+
+One number changed in the customer disclosure. The largest customer now
+accounts for more than a quarter of sales.
+
+```sh
+uv run https://github.com/benjamin-di/earnings-watch/raw/main/examples/changes.py
 ```
 
-The [example](https://github.com/benjamin-di/earnings-watch/blob/main/examples/timing.py)
-deliberately proposes 09:00 for both events. The verifier keeps that time only
-for the call. In a calendar feed the results stay all-day. To experiment offline
-after the first run, save the script and run `uv run --offline timing.py`.
+```text
+Our largest customer represented [-12%-] {+27%+} of sales.
+```
+
+**Try your own excerpts.** Save [changes.py](https://github.com/benjamin-di/earnings-watch/raw/main/examples/changes.py)
+and copy the same section from two filings into UTF-8 text files, older first.
+After the sample run, you can compare them offline.
+
+```sh
+uv run --offline changes.py older.txt newer.txt
+```
+
+Use up to 10,000 characters per file. The example shows changed passages only.
+If the comparison reaches 250 change blocks, it asks for shorter excerpts.
+
+### Did higher sales translate into profit?
+
+For the same fictional company, revenue grew 20% year over year while
+operating income fell 10%. The company swung from a profit to a loss.
+
+| Example Components | Q3 2025 | Q3 2026 | Year over year |
+| --- | ---: | ---: | ---: |
+| Revenue | $100m | $120m | +20% |
+| Operating income | $20m | $18m | −10% |
+| Net income | $12m | −$3m | Profit to loss |
+
+To get this comparison for a company you follow, install the `filings` extra,
+[populate the filings library](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#filings-and-financials)
+and request quarterly results with `earnings_company_brief`. Coverage depends
+on the statements available for both periods.
 
 ## Track your own companies
 
@@ -114,7 +160,7 @@ while answering. See the [13 tools, four prompts and calendar resource](https://
 - **Company research.** With a populated [filings library](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#filings-and-financials),
   `earnings_company_brief` can compare results with the same period last year.
   Explore available filings, transcripts and [financial statements](https://github.com/benjamin-di/earnings-watch/blob/main/docs/FINANCIALS.md).
-  Filing search and redlines require the separate filings tools.
+  To search and compare archived filings over MCP, use the separate filings tools.
 - **Python and Docker.** [Run from source or use Compose](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#run-from-source)
   to build your own workflow.
 
