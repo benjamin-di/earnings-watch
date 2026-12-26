@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.59.0] - 2026-12-26
+
+### Added
+- Check a value against previously extracted numeric tokens with `filings_library.financials.number_occurs_in_tokens` (#37).
+
+### Fixed
+- Validate repeated observations from the same filing section without parsing its numbers for every observation (#37).
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.58.2.
+
 ## [0.58.2] - 2026-12-26
 
 ### Fixed
