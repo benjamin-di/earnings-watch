@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
+from unittest.mock import call, patch
 
 import openpyxl
 
+from filings_library import financials
 from filings_library.databook_extract import (
     compute_databook_signature,
     extract_databook_observations,
@@ -220,3 +222,83 @@ def test_tier3_llm_literal_number_verification_flags_hallucinations() -> None:
     assert by_key["revenue"]["verification_status"] == "verified"
     assert by_key["kpi:backlog"]["verification_status"] == "verified"
     assert by_key["net_income"]["verification_status"] == "unverified"
+
+
+def test_tier3_reuses_only_recent_sections_within_each_validation() -> None:
+    sections = {"a": "(66.9) and 1,234", "b": "77", "c": "none", "d": "88", "e": "99", "f": ""}
+    item = dict(
+        statement="capital",
+        metric_key="rwa",
+        fiscal_year=2025,
+        fiscal_period="FY",
+        duration="instant",
+        period_end="2025-12-31",
+    )
+    items = [
+        dict(item, locator="a", value=-66.9),
+        dict(item, locator="b", value=-66.9),
+        dict(item, locator="a", value=12_340, scale=10),
+        dict(item, locator="c", value=77),
+        dict(item, locator="c", value=88),
+        dict(item, locator="d", value=88),
+        dict(item, locator="e", value=99),
+        dict(item, locator="b", value=77),
+        dict(item, locator="f", value=77),
+        dict(item, locator="missing", value=77),
+        dict(item, locator="a", value=float("nan")),
+    ]
+    with patch.object(
+        financials, "extract_all_numeric_tokens", wraps=financials.extract_all_numeric_tokens
+    ) as extract:
+        for _ in range(2):
+            validated = validate_llm_extracted_observations(
+                items,
+                source_key="synthetic",
+                document_id="test",
+                filed_date="2026-01-02",
+                sections_by_locator=sections,
+            )
+            assert [obs["verification_status"] for obs in validated] == [
+                "verified",
+                "unverified",
+                "verified",
+                "unverified",
+                "unverified",
+                "verified",
+                "verified",
+                "verified",
+                "unverified",
+                "unverified",
+            ]
+            # Touching a twice makes b the oldest entry when e arrives.
+            assert extract.call_args_list == [call(sections[key]) for key in "abcdeb"]
+            extract.reset_mock()
+
+
+def test_tier3_tie_out_only_downgrades_verified_numbers() -> None:
+    item = dict(
+        statement="bs",
+        fiscal_year=2025,
+        fiscal_period="FY",
+        locator="a",
+        duration="instant",
+        period_end="2025-12-31",
+    )
+    validated = validate_llm_extracted_observations(
+        [
+            dict(item, metric_key="total_assets", value=100),
+            dict(item, metric_key="total_liabilities", value=50),
+            dict(item, metric_key="stockholders_equity", value=25),
+            dict(item, metric_key="inventory", value=12),
+        ],
+        source_key="synthetic",
+        document_id="test",
+        filed_date="2026-01-02",
+        sections_by_locator={"a": "100 50 25"},
+    )
+    assert [obs["verification_status"] for obs in validated] == [
+        "mismatch",
+        "mismatch",
+        "mismatch",
+        "unverified",
+    ]

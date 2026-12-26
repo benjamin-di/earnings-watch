@@ -6,17 +6,18 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from filings_library import financials
 from filings_library.financials import (
     BANK_METRICS,
     CORPORATE_METRICS,
     LEGACY_STATEMENT_MAP,
     TemplateKind,
     build_financial_statements,
-    number_occurs_in_text,
     sanitize_filed_date,
 )
 
@@ -138,6 +139,8 @@ def validate_llm_extracted_observations(
     """
     clean_filed = sanitize_filed_date(filed_date)
     validated: list[dict[str, Any]] = []
+    # Both Tier 3 selectors normally return at most four sections per document.
+    tokens_for = lru_cache(maxsize=4)(financials.extract_all_numeric_tokens)
 
     for item in raw_items:
         if not isinstance(item, Mapping):
@@ -170,7 +173,9 @@ def validate_llm_extracted_observations(
         if scale <= 0:
             scale = 1
         section_text = sections_by_locator.get(locator, "")
-        literal_ok = bool(section_text) and number_occurs_in_text(val, section_text, scale=scale)
+        literal_ok = bool(section_text) and financials.number_occurs_in_tokens(
+            val, tokens_for(section_text), scale=scale
+        )
         status = "verified" if literal_ok else "unverified"
         decimals = -int(round(math.log10(scale))) if scale >= 10 else None
 
@@ -199,6 +204,7 @@ def validate_llm_extracted_observations(
             }
         )
 
+    tokens_for.cache_clear()
     # Run arithmetic tie-out checks and mark periods with failed checks as 'mismatch'
     if validated:
         built = build_financial_statements(validated, periodicity="combined")

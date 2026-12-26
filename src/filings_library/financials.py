@@ -352,8 +352,12 @@ def number_occurs_in_text(value: float, text: str, *, scale: int = 1) -> bool:
     """Return True if `value` (or `value / scale` in reported display units) literally occurs in `text`."""
     if not math.isfinite(value) or not text:
         return False
-    tokens = extract_all_numeric_tokens(text)
-    if not tokens:
+    return number_occurs_in_tokens(value, extract_all_numeric_tokens(text), scale=scale)
+
+
+def number_occurs_in_tokens(value: float, tokens: set[str], *, scale: int = 1) -> bool:
+    """Check a value against a section's already normalized numeric tokens."""
+    if not tokens or not math.isfinite(value):
         return False
     scales = [scale] if scale > 0 else [1]
     if 1 not in scales:
@@ -4736,6 +4740,7 @@ __all__ = [
     "format_period_key",
     "list_template_sections",
     "number_occurs_in_text",
+    "number_occurs_in_tokens",
     "sanitize_filed_date",
     "select_winning_observations",
     "take_out_perpetual_capital",
