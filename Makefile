@@ -1,6 +1,18 @@
 .PHONY: bootstrap check test live conformance ci-check ci-package ci-images
 JUNIT_XML ?=
 TEST_XDIST ?= -n auto --dist worksteal
+# SQLite-heavy fixtures spend most of their time syncing temporary files.
+# Give pytest a private directory only on hosts with enough shared memory.
+define run_tests
+@set -e; \
+if [ -w /dev/shm ] && df -Pk /dev/shm | awk 'NR == 2 { ok = $$4 >= 1048576 } END { exit !ok }' && \
+    tmp=$$(mktemp -d /dev/shm/earnings-watch.XXXXXXXX); then \
+    trap 'rm -rf -- "$$tmp"' EXIT; \
+    set -- --basetemp="$$tmp/tests"; \
+fi; \
+uv run --locked pytest $(1) "$$@"
+endef
+
 bootstrap:
 	uv sync --locked --extra filings --extra extractor
 check: bootstrap
@@ -11,12 +23,12 @@ check: bootstrap
 	 uv run --locked mypy src & p4=$$!; \
 	 uv run --locked python scripts/check-boundaries.py & p5=$$!; \
 	 status=0; for pid in $$p1 $$p2 $$p3 $$p4 $$p5; do wait "$$pid" || status=$$?; done; exit "$$status")
-	uv run --locked pytest $(TEST_XDIST) -m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(call run_tests,$(TEST_XDIST) -m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)))
 	python3 scripts/ci-package.py
 	git diff --check
 
 test:
-	uv run --locked pytest -q
+	$(call run_tests,-q)
 live:
 	uv run --locked pytest -m live private/ -q
 
