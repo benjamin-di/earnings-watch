@@ -1,5 +1,109 @@
 # Operations
 
+## Start a watchlist
+
+After [installation](../README.md#track-your-own-companies), you can register
+known pages yourself. Copy [the fictional source](../examples/sources.yaml) to
+`sources.yaml` and replace its issuer, ticker, exchange, calendar and results
+URLs, fiscal year end and period scheme. Choose a stable, unique key.
+Run the commands below from the directory containing your configuration file.
+Substitute the same ticker and exchange you put in the file.
+
+```sh
+earnings-watch sources validate sources.yaml
+earnings-watch sources import sources.yaml
+earnings-watch watch TICKER --exchange MIC
+earnings-watch watchlist
+```
+
+Importing a source registers the company without fetching any dates. To populate
+a fresh calendar, configure a model and run `earnings-watch sweep`. Use
+`earnings-watch upcoming --format json` to inspect times, uncertainty and URLs,
+`earnings-watch show EVENT_ID` for evidence, or
+`earnings-watch upcoming --format ics` for a calendar snapshot.
+
+## Model setup
+
+Use a signed-in CLI for registration and date extraction. Set `backends` to
+`["claude-code"]` or `["codex"]` to use just one. To try multiple backends
+in order, put this in `earnings-watch.toml`.
+
+```toml
+[llm]
+backends = ["claude-code", "codex", "none"]
+max_calls_per_run = 20
+```
+
+Supported minimum versions are Claude Code 2.1.312 and Codex 0.164.0. Run `earnings-watch doctor --live` to check capabilities and an optional model canary. The package has no login flow. Model usage follows your CLI account's limits and terms. Only an explicit sign-in or account-limit refusal, or a configured Codex endpoint that is unreachable or failing before any output, tries the next backend. A timed-out run is not repeated in the same tick.
+
+Codex runs with `--ignore-user-config`. To send it through an OpenAI Responses-compatible endpoint, set both `codex_base_url` and `codex_key_env` (the name of the environment variable holding its key) under `[llm]`. The key itself never goes in the file. Use `https://` for any endpoint that is not on the local host. Claude Code receives `ANTHROPIC_BASE_URL` and `CLAUDE_CODE_MAX_RETRIES` from the environment, so a bounded retry count lets an unavailable endpoint fail before the task timeout.
+
+## Filings and financials
+
+For a new tool installation with filings support, use
+`uv tool install 'earnings-watch[filings]'` in place of the base install.
+Use `[filings,extractor]` for additional PDF and slide extraction dependencies.
+Run `filings-library sync --help` for acquisition options. Installing the
+dependencies alone leaves the library empty.
+
+1. Configure the Earnings Watch HTTP service with `[serve] library_targets_tokens_env`
+   listing the names of environment variables holding dedicated service tokens.
+   Keep the internal company list private.
+2. Give the filings worker the service base URL in `FILINGS_TARGETS_URL` and
+   a matching private token file in `FILINGS_TARGETS_TOKEN_FILE`. For EDGAR,
+   set `FILINGS_SEC_USER_AGENT` with a monitored contact address.
+3. Run `filings-library sync --data-dir PATH` and point Earnings Watch at the
+   populated directory with `EARNINGS_WATCH_FILINGS_DATA_DIR`. The earnings
+   service reads `filings.sqlite3` there. Availability varies by issuer and period.
+
+See [financial verification](FINANCIALS.md) for the distinction between verified,
+unverified and withheld values. The optional `market` extra supplies additional
+dependencies for `earnings-watch market-sync`.
+
+## Run from source
+
+From a checkout, run `make bootstrap` and use `uv run earnings-watch` for
+the CLI. After initialization, the same local database is available in Python.
+
+```python
+from earnings_watch import Settings, open as open_earnings
+
+service = open_earnings(Settings())
+print(service.upcoming(days=7)["events"])
+```
+
+`Settings()` uses the default data directory. For a custom TOML configuration
+or environment overrides, use `earnings_watch.settings.load()` instead.
+
+## Docker Compose
+
+Build both images from a clean Git checkout. The build records the full
+source revision and package version. Run the following from the repository
+root with Python 3.12+ and Docker Compose. Keep your existing configuration
+if you have already created one.
+
+```sh
+test -f earnings-watch.toml || cp earnings-watch.example.toml earnings-watch.toml
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+docker compose build \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+  --build-arg PRODUCT_VERSION="$version"
+docker compose run --rm server init
+docker compose run --rm server users add example
+docker compose up -d --no-build --pull never
+```
+
+Save the returned token privately and use it only on that person's HTTP path. The server binds to loopback by default. Both images run as uid 1000; Compose drops capabilities, prevents privilege escalation and mounts the root filesystem read-only. The worker image includes pinned model CLIs. Their auth volume is optional with `backends=["none"]`. Configure CLI sign-in outside the read-only worker before enabling model maintenance. Protect auth files and the data volume from other users.
+
+Use `--config PATH`, `--person ID`, and `--json` with the CLI. Settings come from TOML and `EARNINGS_WATCH_*` environment variables. See [architecture](ARCHITECTURE.md), [providers](PROVIDERS.md), [financial figures](FINANCIALS.md) and [design decisions](DESIGN.md).
+
+## Development
+
+`make check` verifies lock drift, lint, formatting, types, dependency boundaries, offline tests and wheel/source builds. Tests use synthetic issuers and fake network/model/account boundaries. Real-model and real-page checks are separate operator gates. Read [CONTRIBUTING.md](../CONTRIBUTING.md) and [SECURITY.md](../SECURITY.md).
+
+See [implementation status](IMPLEMENTATION.md) for completed capabilities,
+release gates and the production adapter work still required before cutover.
+
 ## Build identity
 
 Connections pages, native MCP server information and retained diagnostics use the

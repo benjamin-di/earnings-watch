@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.58.1] - 2026-12-26
+
+### Fixed
+- Show how to verify a call time separately from a results date with a runnable example. Clarify what a fresh install provides and how to enable date discovery, calendar subscriptions and filings research.
+- Document all 13 earnings tools and four prompts for MCP clients.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible with 0.58.0.
+
 ## [0.58.0] - 2026-12-24
 
 ### Added

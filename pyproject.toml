@@ -4,10 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "earnings-watch"
-version = "0.58.0"
-description = "Verified issuer earnings calendars and results documents, through CLI and MCP"
+version = "0.58.1"
+description = "Self-hosted earnings calendar with source-verified dates, investor calls and results documents for Python, CLI and MCP"
 requires-python = ">=3.12"
 license = "MIT"
+keywords = ["earnings-calendar", "investor-relations", "sec-edgar", "mcp", "financial-research"]
 license-files = ["LICENSE", "NOTICE"]
 readme = "README.md"
 authors = [{name = "benjamin-di"}]
@@ -26,6 +27,8 @@ filings-library = "filings_library.cli:main"
 Homepage = "https://github.com/benjamin-di/earnings-watch"
 Repository = "https://github.com/benjamin-di/earnings-watch"
 Issues = "https://github.com/benjamin-di/earnings-watch/issues"
+Documentation = "https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md"
+Changelog = "https://github.com/benjamin-di/earnings-watch/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1088 568" width="1088" height="568" font-family="system-ui, sans-serif">
+<title>Tracked companies and alert preferences for a fictional watchlist</title>
+<rect width="1088" height="568" rx="14" fill="#f6f5f2"/>
+<text x="20" y="34.6" font-size="12" font-weight="650" fill="#656b75" textLength="121.1" lengthAdjust="spacingAndGlyphs">EARNINGS WATCH</text>
+<text x="20" y="70" font-size="24" font-weight="650" fill="#17191d" textLength="221.9" lengthAdjust="spacingAndGlyphs">Tracked companies</text>
+<text x="20" y="99" font-size="15.5" fill="#5d636d" textLength="77.5" lengthAdjust="spacingAndGlyphs">6 watchlist</text>
+<rect x="830.1" y="21" width="128.5" height="36" rx="9" fill="#17191d" stroke="#17191d"/>
+<text x="843.1" y="43.5" font-size="13.4" font-weight="550" fill="#f6f5f2" textLength="102.5" lengthAdjust="spacingAndGlyphs">+ Add company</text>
+<rect x="966.6" y="21" width="101.4" height="36" rx="9" fill="#ffffff" stroke="#d3d0c9"/>
+<text x="979.6" y="43.5" font-size="13.4" font-weight="550" fill="#17191d" textLength="75.4" lengthAdjust="spacingAndGlyphs">Import CSV</text>
+<rect x="20" y="131.6" width="59.1" height="30" rx="15" fill="#17191d" stroke="#17191d"/>
+<text x="32" y="151.1" font-size="12.5" font-weight="550" fill="#f6f5f2" textLength="35.1" lengthAdjust="spacingAndGlyphs">All (6)</text>
+<rect x="84.7" y="131.6" width="101.6" height="30" rx="15" fill="#ffffff" stroke="#d3d0c9"/>
+<text x="96.7" y="151.1" font-size="12.5" font-weight="550" fill="#5d636d" textLength="77.6" lengthAdjust="spacingAndGlyphs">Watchlist (6)</text>
+<rect x="191.9" y="131.6" width="83.6" height="30" rx="15" fill="#ffffff" stroke="#d3d0c9"/>
+<text x="203.9" y="151.1" font-size="12.5" font-weight="550" fill="#5d636d" textLength="59.6" lengthAdjust="spacingAndGlyphs">Muted (0)</text>
+<rect x="684" y="124.6" width="292.8" height="44" rx="8" fill="#ffffff" stroke="#d3d0c9"/>
+<text x="697" y="151.5" font-size="13.5" fill="#656b75">Filter by company, ticker, or MIC…</text>
+<text x="987.2" y="151.4" font-size="13.6" fill="#5d636d" textLength="80.8" lengthAdjust="spacingAndGlyphs">6 companies</text>
+<rect x="20" y="182.2" width="1048" height="365.6" rx="14" fill="#ffffff" stroke="#e6e4df"/>
+<path d="M21 220V196.2q0 -13 13 -13h1020q13 0 13 13V220Z" fill="#fbfaf8"/>
+<path d="M21 219.7h1046" stroke="#e6e4df"/>
+<text x="37" y="205.2" font-size="11.5" font-weight="650" fill="#656b75" textLength="63.1" lengthAdjust="spacingAndGlyphs">COMPANY</text>
+<text x="425" y="205.2" font-size="11.5" font-weight="650" fill="#656b75" textLength="76.5" lengthAdjust="spacingAndGlyphs">NEXT EVENT</text>
+<text x="895" y="205.2" font-size="11.5" font-weight="650" fill="#656b75" textLength="45.7" lengthAdjust="spacingAndGlyphs">ALERTS</text>
+<path d="M21 274.4h1046" stroke="#e6e4df"/>
+<text x="37" y="252.1" font-size="14.7" font-weight="650" fill="#17191d" textLength="141.3" lengthAdjust="spacingAndGlyphs">Aster Vale Robotics</text>
+<text x="186.3" y="251.1" font-size="12.5" font-weight="600" fill="#5d636d" textLength="76.8" lengthAdjust="spacingAndGlyphs">AVRB · XNAS</text>
+<text x="425" y="251.9" font-size="13.4" fill="#17191d" textLength="235" lengthAdjust="spacingAndGlyphs">Wed 30 Dec · 2026Q4 Trading Update</text>
+<rect x="873" y="229" width="91.2" height="36" rx="18" fill="#e6f5ea" stroke="#b5dfc0"/>
+<text x="886" y="251.4" font-size="13.1" font-weight="600" fill="#0a6b1f" textLength="65.2" lengthAdjust="spacingAndGlyphs">Alerts: On</text>
+<text x="984.4" y="251.6" font-size="13.4" font-weight="550" fill="#5d636d" textLength="53.6" lengthAdjust="spacingAndGlyphs">Remove</text>
+<path d="M21 328.9h1046" stroke="#e6e4df"/>
+<text x="37" y="306.7" font-size="14.7" font-weight="650" fill="#17191d" textLength="142.7" lengthAdjust="spacingAndGlyphs">Cinder Peak Energy</text>
+<text x="187.7" y="305.7" font-size="12.5" font-weight="600" fill="#5d636d" textLength="75" lengthAdjust="spacingAndGlyphs">CPEK · XNAS</text>
+<text x="425" y="306.5" font-size="13.4" fill="#17191d" textLength="341" lengthAdjust="spacingAndGlyphs">Tue 29 Dec, 02:30 America/New_York · 2026Q3 Results</text>
+<rect x="873" y="283.6" width="91.2" height="36" rx="18" fill="#e6f5ea" stroke="#b5dfc0"/>
+<text x="886" y="306" font-size="13.1" font-weight="600" fill="#0a6b1f" textLength="65.2" lengthAdjust="spacingAndGlyphs">Alerts: On</text>
+<text x="984.4" y="306.1" font-size="13.4" font-weight="550" fill="#5d636d" textLength="53.6" lengthAdjust="spacingAndGlyphs">Remove</text>
+<path d="M21 383.5h1046" stroke="#e6e4df"/>
+<text x="37" y="361.3" font-size="14.7" font-weight="650" fill="#17191d" textLength="117.8" lengthAdjust="spacingAndGlyphs">Emberfield Labs</text>
+<text x="162.8" y="360.3" font-size="12.5" font-weight="600" fill="#5d636d" textLength="73.3" lengthAdjust="spacingAndGlyphs">EFLB · XNAS</text>
+<text x="425" y="361.1" font-size="13.4" fill="#17191d" textLength="174.4" lengthAdjust="spacingAndGlyphs">Thu 07 Jan · 2026Q4 Results</text>
+<rect x="873" y="338.2" width="91.2" height="36" rx="18" fill="#e6f5ea" stroke="#b5dfc0"/>
+<text x="886" y="360.6" font-size="13.1" font-weight="600" fill="#0a6b1f" textLength="65.2" lengthAdjust="spacingAndGlyphs">Alerts: On</text>
+<text x="984.4" y="360.7" font-size="13.4" font-weight="550" fill="#5d636d" textLength="53.6" lengthAdjust="spacingAndGlyphs">Remove</text>
+<path d="M21 438.1h1046" stroke="#e6e4df"/>
+<text x="37" y="415.8" font-size="14.7" font-weight="650" fill="#17191d" textLength="159.5" lengthAdjust="spacingAndGlyphs">Example Components</text>
+<text x="204.5" y="414.8" font-size="12.5" font-weight="600" fill="#5d636d" textLength="101.5" lengthAdjust="spacingAndGlyphs">EXAMPLE · XNAS</text>
+<text x="425" y="415.7" font-size="13.4" fill="#17191d" textLength="385" lengthAdjust="spacingAndGlyphs">Mon 28 Dec, 09:00 America/New_York · 2026Q3 Earnings Call</text>
+<rect x="873" y="392.8" width="91.2" height="36" rx="18" fill="#e6f5ea" stroke="#b5dfc0"/>
+<text x="886" y="415.2" font-size="13.1" font-weight="600" fill="#0a6b1f" textLength="65.2" lengthAdjust="spacingAndGlyphs">Alerts: On</text>
+<text x="984.4" y="415.3" font-size="13.4" font-weight="550" fill="#5d636d" textLength="53.6" lengthAdjust="spacingAndGlyphs">Remove</text>
+<path d="M21 492.7h1046" stroke="#e6e4df"/>
+<text x="37" y="470.4" font-size="14.7" font-weight="650" fill="#17191d" textLength="145.8" lengthAdjust="spacingAndGlyphs">Juniper Arc Systems</text>
+<text x="190.8" y="469.4" font-size="12.5" font-weight="600" fill="#5d636d" textLength="72.9" lengthAdjust="spacingAndGlyphs">JARC · XNAS</text>
+<text x="425" y="470.2" font-size="13.4" fill="#17191d" textLength="342" lengthAdjust="spacingAndGlyphs">Wed 06 Jan, 08:00 America/New_York · 2026Q4 Results</text>
+<rect x="873" y="447.4" width="91.2" height="36" rx="18" fill="#e6f5ea" stroke="#b5dfc0"/>
+<text x="886" y="469.8" font-size="13.1" font-weight="600" fill="#0a6b1f" textLength="65.2" lengthAdjust="spacingAndGlyphs">Alerts: On</text>
+<text x="984.4" y="469.9" font-size="13.4" font-weight="550" fill="#5d636d" textLength="53.6" lengthAdjust="spacingAndGlyphs">Remove</text>
+<text x="37" y="525" font-size="14.7" font-weight="650" fill="#17191d" textLength="97.7" lengthAdjust="spacingAndGlyphs">Sable &amp; Finch</text>
+<text x="142.7" y="524" font-size="12.5" font-weight="600" fill="#5d636d" textLength="76.5" lengthAdjust="spacingAndGlyphs">SAFN · XNAS</text>
+<text x="425" y="524.8" font-size="13.4" fill="#17191d" textLength="173" lengthAdjust="spacingAndGlyphs">Tue 05 Jan · 2026Q4 Results</text>
+<rect x="873" y="502" width="91.2" height="36" rx="18" fill="#e6f5ea" stroke="#b5dfc0"/>
+<text x="886" y="524.4" font-size="13.1" font-weight="600" fill="#0a6b1f" textLength="65.2" lengthAdjust="spacingAndGlyphs">Alerts: On</text>
+<text x="984.4" y="524.5" font-size="13.4" font-weight="550" fill="#5d636d" textLength="53.6" lengthAdjust="spacingAndGlyphs">Remove</text>
+</svg>

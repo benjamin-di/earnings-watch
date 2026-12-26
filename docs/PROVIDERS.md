@@ -8,7 +8,7 @@
 
 All provider requests pass through one transport: exact-host allowlist, public-address DNS checks, IP pinning, per-hop redirect checks, response limits, pacing, request budgets and a persisted 403/429 circuit breaker. Small validator-bearing responses use conditional GET. Large documents are downloaded explicitly and hashed.
 
-Release polling starts at T−1 and ends at T+7, with at most 48 attempts per event. It polls every ten minutes through T+2, then thirty minutes, two hours and daily. Attempts are reserved before I/O so restarts cannot bypass the cap. Official release detection works with the model backend disabled.
+Release polling starts at T−1 and ends at T+7, with at most 650 attempts per event. It polls every ten minutes through T+2, then thirty minutes, two hours and daily. Attempts are reserved before I/O so restarts cannot bypass the cap. Official release detection works with the model backend disabled.
 
 Document verification requires official-host provenance, consistent period, role evidence and a verbatim quote. A link's presence is evidence of a document association, not an audit of its financial contents. Downloads are opt-in; unverified documents require an additional explicit opt-in. Dynamic pages and inaccessible documents may require operator assistance.
 

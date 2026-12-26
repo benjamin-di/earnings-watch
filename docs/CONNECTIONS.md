@@ -30,6 +30,8 @@ personal-calendar entry. A verified publication clock is an instant without an
 assumed duration in the subscription feed; an event without a verified clock
 occupies its whole date.
 
+![Tracked companies, next events and per-company alerts for a fictional watchlist](images/watchlist.svg)
+
 ## Operator setup
 
 Initialize private persistent state with `earnings-watch init` before serving.

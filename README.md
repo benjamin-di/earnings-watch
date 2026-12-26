@@ -2,101 +2,123 @@
 
 <!-- mcp-name: io.github.benjamin-di/earnings-watch -->
 
-Verified issuer earnings calendars and results documents through a CLI, Python API and MCP server. Models propose dates; deterministic checks require quoted evidence and consistent issuer, period and timing. A call time never silently becomes a publication time.
+**When will a company publish results? When is the call?** Earnings Watch checks
+each answer against the company's own words. Follow a watchlist, see which dates
+are confirmed, and open the original announcement behind each event.
 
-Calendar updates are optional. Earnings Watch produces an operation plan; your MCP client uses its external Outlook app to apply it and acknowledges confirmed writes. No Microsoft credentials or calendar SDK are required by this package.
+Self-hosted · Python 3.12+ · [MIT](https://github.com/benjamin-di/earnings-watch/blob/main/LICENSE) · [PyPI](https://pypi.org/project/earnings-watch/) · [Quickstart](#quickstart) · [MCP setup](#connect-an-ai-assistant) · [Self-hosting](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md)
 
-Maintained source and contributions: [benjamin-di/earnings-watch](https://github.com/benjamin-di/earnings-watch). See [Source and releases](docs/SOURCE.md).
+![Calendar showing separate results and call entries for Example Components, plus confirmed and estimated dates](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/calendar.svg)
 
-Requires Python 3.12+. Install the published package with `uv tool install earnings-watch`, or develop from a source checkout:
+*Calendar view with fictional companies, shown in New York time. Example Components
+confirmed the date for its results. Only the call has a time.*
 
-```sh
-make bootstrap
-uv run earnings-watch init
-uv run earnings-watch doctor
-uv run earnings-watch sources import examples/sources.yaml
-uv run earnings-watch watch EXAMPLE
-uv run earnings-watch upcoming --format json
-```
+## Quickstart
 
-The example uses reserved domains and fictional data; replace its source URLs and issuer metadata before fetching. There is no bundled issuer universe or market-data subscription.
+Use [uv](https://github.com/astral-sh/uv) to check a fictional announcement. No account, database or model
+is needed. The first run downloads the example and Python dependencies.
 
-## Maintenance and models
-
-Serving reads SQLite and updates personal follows/ledgers; it never fetches issuer pages or calls a model. Run maintenance separately:
+> Q3 2026 results will be published on 28 December 2026. The investor call starts at 09:00 America/New_York.
 
 ```sh
-uv run earnings-watch sweep --dry-run
-uv run earnings-watch sweep
-uv run earnings-watch sweep --docs-only
-uv run earnings-watch worker
+uv run https://github.com/benjamin-di/earnings-watch/raw/main/examples/timing.py
 ```
 
-The default backend is `none`: it preserves existing dates and still polls official release providers. To extract new dates, install and sign into your own Claude Code or Codex CLI, then configure it in `earnings-watch.toml`:
+```text
+2026-12-28  earnings       time unknown
+2026-12-28  earnings-call  09:00 America/New_York
+```
+
+The [example](https://github.com/benjamin-di/earnings-watch/blob/main/examples/timing.py)
+deliberately proposes 09:00 for both events. The verifier keeps that time only
+for the call. In a calendar feed the results stay all-day. To experiment offline
+after the first run, save the script and run `uv run --offline timing.py`.
+
+## Track your own companies
+
+Install the CLI and initialize your local SQLite database once.
+
+```sh
+uv tool install earnings-watch
+earnings-watch init
+earnings-watch doctor
+```
+
+A new database starts empty. You supply the companies to follow. There is no
+bundled company list or market data subscription.
+
+**To discover new dates**, sign in to your own Codex or Claude Code CLI and
+choose it in `earnings-watch.toml` in the current directory. For example, with
+Codex already signed in, use the following settings.
 
 ```toml
 [llm]
-backends = ["claude-code", "codex", "none"]
+backends = ["codex"]
 max_calls_per_run = 20
 ```
 
-Supported minimum versions are Claude Code 2.1.312 and Codex 0.164.0. Run `earnings-watch doctor --live` to check capabilities and an optional model canary. The package has no login flow. Model usage follows your CLI account's limits and terms. Only an explicit sign-in or account-limit refusal, or a configured Codex endpoint that is unreachable or failing before any output, tries the next backend; a timed-out run is not repeated in the same tick.
-
-Codex runs with `--ignore-user-config`. To send it through an OpenAI Responses-compatible endpoint, set both `codex_base_url` and `codex_key_env` (the name of the environment variable holding its key) under `[llm]`; the key itself never goes in the file. Use `https://` for any endpoint that is not on the local host. Claude Code receives `ANTHROPIC_BASE_URL` and `CLAUDE_CODE_MAX_RETRIES` from the environment, so a bounded retry count lets an unavailable endpoint fail before the task timeout.
-
-## MCP
-
-A local client configuration, after initialization:
-
-```json
-{"mcpServers":{"earnings":{"command":"earnings-watch","args":["serve","--stdio"]}}}
-```
-
-| Tool | Purpose |
-| --- | --- |
-| `earnings_upcoming` | Bounded upcoming dates with timing uncertainty |
-| `earnings_get_events` | Evidence, revisions and recent history |
-| `earnings_documents` | Official result-document links and verification status |
-| `earnings_changes` | Cursor-based public change feed |
-| `earnings_watchlist` | Your follows and registration states |
-| `earnings_watch` | Follow an issuer; queue registration or resolve ambiguity |
-| `earnings_unwatch` | Remove a manual follow |
-| `earnings_calendar_plan` | Plan optional external calendar operations |
-| `earnings_calendar_ack` | Record confirmed operations from a signed plan |
-| `earnings_status` | Catalogue and maintenance status |
-
-Prompts: `earnings_briefing`, `results_brief`, `sync_to_my_outlook`. Resource: `earnings://upcoming.ics`. Exact times require verified clock and timezone evidence; otherwise calendar entries are all-day. Outlook operations never include attendees.
-
-HTTP standalone mode uses a separate bearer token per person at `/users/<id>/mcp`. Gateway mode accepts a configured backend bearer and an immutable subject header from the admission gateway at `/mcp`. These modes are separate trust boundaries; see [permissions](docs/PERMISSIONS.md).
-
-## Connections page and notifications
-
-The optional [Connections page](docs/CONNECTIONS.md) provides Upcoming, Your
-companies, Notifications and Calendar in one place. Sign in, add companies or
-preview a holdings import, then subscribe to your private calendar feed. Facts
-are shared; holdings, watchlists, mutes, preferences and receipts are personal.
-
-Results-out notifications are enabled for new people. Daily briefs and urgent
-changes are optional. Mail submission requires a separately configured transport;
-the server and acquisition worker never send messages themselves.
-
-## Docker Compose
+Replace `TICKER` and `MIC` with the company's symbol and exchange code.
+The sweep uses your model account and may incur usage charges.
 
 ```sh
-cp earnings-watch.example.toml earnings-watch.toml
-docker compose build
-docker compose run --rm server init
-docker compose run --rm server users add example
-docker compose up -d
+earnings-watch watch TICKER --exchange MIC
+earnings-watch sweep
+earnings-watch watchlist
+earnings-watch upcoming --format json
 ```
 
-Save the returned token privately and use it only on that person's HTTP path. The server binds to loopback by default. Both images run as uid 1000; Compose drops capabilities, prevents privilege escalation and mounts the root filesystem read-only. The worker image includes pinned model CLIs; their auth volume is optional with `backends=["none"]`. Configure CLI sign-in outside the read-only worker before enabling model maintenance. Protect auth files and the data volume from other users.
+An unknown ticker starts as `queued`. Check the watchlist for registration
+status. A registered company appears in the calendar once a date in the
+requested window has supporting evidence. If you already know the official
+pages, you can [import sources](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#start-a-watchlist).
 
-Use `--config PATH`, `--person ID`, and `--json` with the CLI. Settings come from TOML and `EARNINGS_WATCH_*` environment variables. See [operations](docs/OPERATIONS.md), [architecture](docs/ARCHITECTURE.md), [providers](docs/PROVIDERS.md), [financial figures](docs/FINANCIALS.md) and [design decisions](docs/DESIGN.md).
+**Without a model**, the default `none` backend keeps existing dates and can
+check official releases around known events. It skips registration and new date
+extraction. Run `earnings-watch worker` for recurring checks. See
+[model setup](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#model-setup)
+and [source coverage](https://github.com/benjamin-di/earnings-watch/blob/main/docs/PROVIDERS.md)
+for issuer pages, SEC EDGAR and HKEX.
 
-## Development
+## Connect an AI assistant
 
-`make check` verifies lock drift, lint, formatting, types, dependency boundaries, offline tests and wheel/source builds. Tests use synthetic issuers and fake network/model/account boundaries. Real-model and real-page checks are separate operator gates. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+After `earnings-watch init`, add this server to a local MCP client that can
+find `earnings-watch` on its PATH. Use the same data directory as the CLI.
 
-See [implementation status](docs/IMPLEMENTATION.md) for completed capabilities,
-release gates and the production adapter work still required before cutover.
+```json
+{
+  "mcpServers": {
+    "earnings": {
+      "command": "earnings-watch",
+      "args": ["serve", "--stdio"]
+    }
+  }
+}
+```
+
+First ask **“How many companies and events are in my earnings database?”**
+The `earnings_status` tool works even on an empty database. Once your worker
+has collected events and documents, try these questions.
+
+- Which companies report next week? Separate confirmed dates from estimates and cite the announcements.
+- Which dates changed since my last check? Show the previous dates.
+- Find the latest results release and presentation for a company I follow. Which links are verified?
+
+The server reads local data. It never runs a model or fetches company pages
+while answering. See the [13 tools, four prompts and calendar resource](https://github.com/benjamin-di/earnings-watch/blob/main/docs/MCP.md).
+
+## Calendar, alerts and research
+
+- **Calendar and alerts.** [Set up browser sign-in](https://github.com/benjamin-di/earnings-watch/blob/main/docs/CONNECTIONS.md)
+  to import a watchlist, manage alerts and subscribe to a private calendar feed.
+  Email delivery needs a separate transport. Outlook updates are optional.
+- **Company research.** With a populated [filings library](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#filings-and-financials),
+  `earnings_company_brief` can compare results with the same period last year.
+  Explore available filings, transcripts and [financial statements](https://github.com/benjamin-di/earnings-watch/blob/main/docs/FINANCIALS.md).
+  Filing search and redlines require the separate filings tools.
+- **Python and Docker.** [Run from source or use Compose](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#run-from-source)
+  to build your own workflow.
+
+[Architecture](https://github.com/benjamin-di/earnings-watch/blob/main/docs/ARCHITECTURE.md) ·
+[Security](https://github.com/benjamin-di/earnings-watch/blob/main/SECURITY.md) ·
+[Contributing](https://github.com/benjamin-di/earnings-watch/blob/main/CONTRIBUTING.md) ·
+[Releases](https://github.com/benjamin-di/earnings-watch/releases)

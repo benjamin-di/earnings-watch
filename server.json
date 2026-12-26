@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.benjamin-di/earnings-watch",
-  "description": "Verified issuer earnings calendars and results documents",
+  "description": "Track earnings dates, investor calls and results with evidence from official announcements.",
   "repository": {
     "url": "https://github.com/benjamin-di/earnings-watch",
     "source": "github"
   },
-  "version": "0.58.0",
+  "version": "0.58.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "earnings-watch",
-      "version": "0.58.0",
+      "version": "0.58.1",
       "transport": {
         "type": "stdio"
       },
