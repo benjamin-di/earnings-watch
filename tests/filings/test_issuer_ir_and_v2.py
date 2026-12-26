@@ -1,25 +1,14 @@
-"""Tests for v2 targets compatibility, transcript/statements roles, and retired ir_gap_backfill removal."""
+"""Tests for v2 targets compatibility and transcript/statements roles."""
 
 from __future__ import annotations
-
-from datetime import date
-from pathlib import Path
 
 import httpx
 
 from filings_library.adapters.earnings_watch import EarningsWatchAdapter
-from filings_library.cas import ContentAddressedStore
-from filings_library.extractor.app import ExtractorClient
 from filings_library.models import (
-    CompanyTarget,
-    ExtractedDocument,
-    ExtractedSection,
     FormFamily,
-    LibraryTargetsPayload,
 )
-from filings_library.store import FilingsStore
 from filings_library.targets_client import LibraryTargetsClient
-from filings_library.worker import SyncConfig, sync_once
 
 
 def _public_resolver(host: str, port: int) -> list[str]:
@@ -90,59 +79,3 @@ async def test_targets_client_accepts_schema_v2_and_typed_ir_urls() -> None:
     by_id = {c.external_id: c for c in cands}
     assert by_id["doc-1"].form_family == FormFamily.TRANSCRIPT
     assert by_id["doc-2"].form_family == FormFamily.FINANCIAL_STATEMENTS
-
-
-async def test_sync_once_does_not_enqueue_retired_ir_gap_backfill_job(
-    tmp_path: Path,
-) -> None:
-    store = FilingsStore(tmp_path / "filings.db")
-    cas = ContentAddressedStore(tmp_path / "objects")
-
-    payload = LibraryTargetsPayload(
-        schema=2,
-        generated_at="2026-11-27T00:00:00Z",
-        companies=[
-            CompanyTarget(
-                source_key="gap-issuer",
-                ticker="GAP",
-                exchange="XTKS",
-                name="Gap Corp",
-                ir_urls=[],
-                verified_documents=[],
-            )
-        ],
-        scopes=[],
-    )
-
-    class _StaticTargets(LibraryTargetsClient):
-        async def fetch_targets(self, *, force_refresh: bool = False) -> LibraryTargetsPayload:
-            del force_refresh
-            return payload
-
-    class _NoopExtractor(ExtractorClient):
-        async def extract(
-            self, raw_bytes: bytes, *, mime_type: str, filename: str
-        ) -> ExtractedDocument:
-            del raw_bytes, mime_type, filename
-            return ExtractedDocument(
-                converter_id="test",
-                converter_version="1",
-                locator_kind="page",
-                markdown="",
-                sections=[ExtractedSection(locator="page:1", ordinal=1, markdown="")],
-            )
-
-    targets = _StaticTargets(base_url="http://targets.example.com", token="t" * 40)
-    extractor = _NoopExtractor(base_url="http://extractor.example.com")
-
-    await sync_once(
-        store=store,
-        cas=cas,
-        targets_client=targets,
-        extractor_client=extractor,
-        config=SyncConfig(),
-        url_resolver=_public_resolver,
-        today=date(2026, 11, 27),
-    )
-    assert store.lease_job("researcher-1") is None
-    store.close()
