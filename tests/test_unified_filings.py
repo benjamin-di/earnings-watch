@@ -614,6 +614,7 @@ async def test_company_brief_calendar_fields_and_unified_api_companies(tmp_path:
     from datetime import date, timedelta
 
     from earnings_watch.model.events import Event
+    from earnings_watch.store.market import upsert_bars, upsert_instrument
 
     settings, _, _ = _seed_dual_dbs(tmp_path)
     settings = settings.model_copy(update={"directory_required": False})
@@ -636,6 +637,39 @@ async def test_company_brief_calendar_fields_and_unified_api_companies(tmp_path:
     PersonalStore(settings.db, "alice").watch("GAMMA", "XLON", origin="manual")
 
     today = date.today()
+    # An overlapping adjusted quote cannot substitute for the preferred raw close.
+    upsert_instrument(
+        settings.market_db,
+        source_key="acme",
+        market_symbol="ACME.L",
+        market_exchange="XLON",
+        currency="GBP",
+        status="ok",
+        market_cap=None,
+        shares_outstanding=None,
+        provider="lse",
+        updated_at=today.isoformat() + "T00:00:00+00:00",
+    )
+    yesterday = (today - timedelta(days=1)).isoformat()
+    upsert_bars(
+        settings.market_db,
+        "acme",
+        [
+            {"trade_date": yesterday, "close_raw": 100, "provider": "lse", "basis": "unadjusted"},
+            {
+                "trade_date": yesterday,
+                "close_raw": 50,
+                "provider": "yfinance",
+                "basis": "split_adjusted",
+            },
+            {
+                "trade_date": today.isoformat(),
+                "close_raw": 50,
+                "provider": "yfinance",
+                "basis": "split_adjusted",
+            },
+        ],
+    )
     upcoming_day = today + timedelta(days=5)
     cat.commit_issuer(
         "acme",
@@ -733,6 +767,11 @@ async def test_company_brief_calendar_fields_and_unified_api_companies(tmp_path:
         assert names == ["Acme Corp", "Beta Inc", "Gamma Holdings"]
 
         by_key = {c["source_key"]: c for c in payload["companies"]}
+        market = (await client.get("/api/companies/acme/market")).json()
+        assert market["status"] == "adjusted_unavailable" and market["series"] == []
+        for summary in (market["summary"], by_key["acme"]["market"]):
+            assert summary["status"] == "adjusted_unavailable"
+            assert summary["price_basis"] == "unavailable" and summary["close"] is None
         assert by_key["acme"]["is_holding"] is False
         assert by_key["acme"]["is_watchlist"] is True
         assert by_key["acme"]["document_count"] == 2

@@ -1421,3 +1421,25 @@ def test_slice_a_pdf_page_url_pre_highlight_reconciliation_and_proof_dock() -> N
         assert.ok(dockHtml.includes('<pre class="pdf-layout-pre">'));
         """
     )
+
+
+def test_market_price_chart_mixed_basis_and_controls() -> None:
+    _run_node(
+        """
+        const flat = {status: "ok", price_basis: "split_adjusted", summary: {currency: "GBP"},
+          series: [{date:"2026-06-01", close:50}, {date:"2026-06-02", close:50}], markers:[]};
+        assert.ok(app.renderMarketChartSvg(flat).includes('aria-label="Split-adjusted EOD price chart"'));
+        const raw = app.renderMarketChartSvg({...flat, price_basis: "unadjusted"});
+        assert.ok(raw.includes('aria-label="Unadjusted EOD price chart"'));
+        const unavailable = {...flat, status: "adjusted_unavailable", price_basis: "unavailable"};
+        for (const render of [app.renderMarketChartSvg, app.renderMarketHeaderStrip]) {
+          for (const data of [unavailable, {summary: {status: "adjusted_unavailable", close: null}},
+              {summary: {price_basis: "unavailable"}}, {...flat, price_basis: "unavailable"}]) {
+            const html = render(data);
+            assert.ok(html.includes('role="status"') && html.includes("unavailable"));
+            assert.ok(!html.includes("<svg"));
+          }
+        }
+        assert.equal(app.renderMarketHeaderStrip({status: "unmapped"}), "");
+        """
+    )

@@ -2517,7 +2517,7 @@ def create_app(
 
             from .engine.market import build_market_payload
             from .store.market import (
-                read_bars,
+                read_bars_checked,
                 read_corporate_actions,
                 read_fx_rate,
                 read_instrument,
@@ -2540,7 +2540,7 @@ def create_app(
 
             def _load_market() -> tuple[dict, dict | None]:
                 instrument = read_instrument(settings.market_db, source_key)
-                bars = read_bars(settings.market_db, source_key)
+                bar_res = read_bars_checked(settings.market_db, source_key)
                 actions = read_corporate_actions(settings.market_db, source_key)
                 events = [
                     ev
@@ -2550,11 +2550,12 @@ def create_app(
                 mkt = build_market_payload(
                     source_key=source_key,
                     instrument=instrument,
-                    bars=bars,
+                    bars=bar_res.bars,
                     actions=actions,
                     events=events,
                     release_times=LibraryReader(settings.db).release_times(),
                     range_key=range_key,
+                    basis_mismatch=bar_res.basis_mismatch,
                 )
                 return mkt, instrument
 
@@ -2734,7 +2735,7 @@ def create_app(
 
             from .engine.market import build_market_payload
             from .store.market import (
-                read_bars,
+                read_bars_checked,
                 read_corporate_actions,
                 read_fx_rate,
                 read_instrument,
@@ -2747,15 +2748,16 @@ def create_app(
 
                 def _load_mkt(key: str = sk) -> tuple[dict[str, Any], dict[str, Any] | None]:
                     inst = read_instrument(settings.market_db, key)
-                    bars = read_bars(settings.market_db, key)
+                    bar_res = read_bars_checked(settings.market_db, key)
                     actions = read_corporate_actions(settings.market_db, key)
                     mkt = build_market_payload(
                         source_key=key,
                         instrument=inst,
-                        bars=bars,
+                        bars=bar_res.bars,
                         actions=actions,
                         events=[],
                         range_key="1y",
+                        basis_mismatch=bar_res.basis_mismatch,
                     )
                     return mkt, inst
 
@@ -3148,13 +3150,15 @@ def create_app(
                 from .engine.market import build_market_summary
                 from .store.market import (
                     read_all_actions_for_summary,
-                    read_all_bars_for_summary,
+                    read_all_bars_checked_for_summary,
                     read_all_instruments,
                 )
 
                 since_iso = (datetime.now(timezone.utc).date() - timedelta(days=400)).isoformat()
                 mkt_instruments = read_all_instruments(settings.market_db)
-                mkt_bars = read_all_bars_for_summary(settings.market_db, since_date=since_iso)
+                mkt_bars = read_all_bars_checked_for_summary(
+                    settings.market_db, since_date=since_iso
+                )
                 mkt_actions = read_all_actions_for_summary(settings.market_db, since_date=since_iso)
 
                 merged = sorted(
@@ -3164,9 +3168,15 @@ def create_app(
                 for c in merged:
                     sk = str(c.get("source_key") or "")
                     inst = mkt_instruments.get(sk)
-                    bars = mkt_bars.get(sk, [])
+                    bar_res = mkt_bars.get(sk)
+                    bars = bar_res.bars if bar_res is not None else []
                     acts = mkt_actions.get(sk, [])
-                    summary = build_market_summary(inst, bars, acts)
+                    summary = build_market_summary(
+                        inst,
+                        bars,
+                        acts,
+                        basis_mismatch=bar_res is not None and bar_res.basis_mismatch,
+                    )
                     if summary is not None:
                         c["market"] = summary
                 return {

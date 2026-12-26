@@ -121,6 +121,11 @@ def compute_adjusted_series(
     # Walk backwards from most recent bar so the latest bar has factor == 1.0.
     # Only apply split ratios when bars are unadjusted (split_adjusted bars from
     # ReadStore/yfinance are already expressed in post-split share units).
+    explicit_bases = {str(b.get("basis") or "unadjusted") for b in ordered}
+    if len(explicit_bases) > 1:
+        raise ValueError(
+            f"Cannot compute adjusted series from mixed bar bases: {sorted(explicit_bases)}"
+        )
     already_split_adjusted = all(b.get("basis") == "split_adjusted" for b in ordered)
     cum_split = 1.0
     cum_tr = 1.0
@@ -438,14 +443,17 @@ def build_market_summary(
     instrument: dict[str, Any] | None,
     bars: list[dict[str, Any]],
     actions: list[dict[str, Any]],
+    *,
+    basis_mismatch: bool = False,
 ) -> dict[str, Any] | None:
     """Compact market snapshot for `/api/companies` and `earnings_company_brief`."""
-    if instrument is None and not bars:
+    if instrument is None and not bars and not basis_mismatch:
         return None
     status = str((instrument or {}).get("status") or ("ok" if bars else "unmapped"))
-    if not bars:
+    if basis_mismatch or not bars:
         return {
-            "status": status,
+            "status": "adjusted_unavailable" if basis_mismatch else status,
+            "price_basis": "unavailable" if basis_mismatch else None,
             "market_symbol": (instrument or {}).get("market_symbol") or None,
             "market_exchange": (instrument or {}).get("market_exchange") or None,
             "currency": (instrument or {}).get("currency") or None,
@@ -501,6 +509,7 @@ def build_market_summary(
 
     return {
         "status": status,
+        "price_basis": "split_adjusted",
         "market_symbol": (instrument or {}).get("market_symbol") or None,
         "market_exchange": (instrument or {}).get("market_exchange") or None,
         "currency": currency or None,
@@ -529,20 +538,22 @@ def build_market_payload(
     events: list[dict[str, Any]],
     range_key: str = "1y",
     release_times: Mapping[str, str] | None = None,
+    basis_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Build full JSON payload for `GET /api/companies/{source_key}/market`."""
     clean_range = range_key.strip().lower()
     if clean_range not in _RANGE_DAYS:
         clean_range = "1y"
 
-    if not bars:
+    if basis_mismatch or not bars:
         status = str((instrument or {}).get("status") or "unmapped")
         return {
             "source_key": source_key,
-            "status": status,
+            "status": "adjusted_unavailable" if basis_mismatch else status,
+            "price_basis": "unavailable" if basis_mismatch else None,
             "range": clean_range,
             "instrument": instrument,
-            "summary": build_market_summary(instrument, [], []),
+            "summary": build_market_summary(instrument, [], [], basis_mismatch=basis_mismatch),
             "series": [],
             "markers": [],
             "reactions": [],
@@ -633,6 +644,7 @@ def build_market_payload(
     return {
         "source_key": source_key,
         "status": "ok",
+        "price_basis": "split_adjusted",
         "range": clean_range,
         "instrument": {
             "market_symbol": (instrument or {}).get("market_symbol"),

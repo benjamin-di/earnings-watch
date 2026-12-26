@@ -6,6 +6,7 @@ from pathlib import Path
 
 from earnings_watch.engine.market import (
     build_market_payload,
+    build_market_summary,
     compute_adjusted_series,
     compute_earnings_reactions,
     compute_returns_and_range,
@@ -429,3 +430,121 @@ def test_read_fx_rate_normalizes_rmb_to_cny(tmp_path: Path):
     assert abs(res_src[0] - (1.0 / 0.92)) < 1e-9
 
     assert read_fx_rate(db, "RMB", "CNY") == (1.0, "")
+
+
+def _seed_split(db: Path, key: str, providers: tuple[str, str]) -> None:
+    init_market_db(db)
+    upsert_instrument(
+        db,
+        source_key=key,
+        market_symbol="MIXD.L",
+        market_exchange="XLON",
+        currency="GBP",
+        status="ok",
+        market_cap=1_000_000_000.0,
+        shares_outstanding=20_000_000.0,
+        provider=providers[0],
+        updated_at="2026-06-03T00:00:00+00:00",
+    )
+    upsert_bars(
+        db,
+        key,
+        [
+            {
+                "trade_date": f"2026-06-0{day}",
+                "close_raw": 100.0 if day == 1 and provider == "lse" else 50.0,
+                "provider": provider,
+                "basis": "unadjusted" if provider == "lse" else "split_adjusted",
+            }
+            for day, provider in enumerate(providers, 1)
+        ],
+    )
+    upsert_corporate_actions(
+        db,
+        key,
+        [{"action_date": "2026-06-02", "kind": "split", "value": 2.0, "provider": "yfinance"}],
+    )
+
+
+def test_mixed_basis_across_2_for_1_split_never_returns_raw_as_adjusted(tmp_path: Path):
+    import pytest
+
+    from earnings_watch.store.market import read_all_bars_checked_for_summary
+
+    db = tmp_path / "market.sqlite3"
+    _seed_split(db, "mixed", ("lse", "yfinance"))
+    assert read_bars(db, "mixed") == []
+    for provider in ("lse", "yfinance"):
+        _seed_split(db, provider, (provider, provider))
+        bars = read_bars(db, provider)
+        assert [b["close_raw"] for b in bars] == [50, 50]
+        payload = build_market_payload(
+            source_key=provider,
+            instrument=read_instrument(db, provider),
+            bars=bars,
+            actions=read_corporate_actions(db, provider),
+            events=[],
+        )
+        assert [p["close"] for p in payload["series"]] == [50, 50]
+        assert payload["summary"]["change_1d_pct"] == 0
+    summaries = read_all_bars_checked_for_summary(db, since_date="2026-01-01")
+    assert summaries["mixed"].basis_mismatch and not summaries["mixed"].bars
+    assert not summaries["lse"].basis_mismatch
+    with pytest.raises(ValueError, match="mixed bar bases"):
+        compute_adjusted_series(
+            [
+                {"trade_date": "2026-06-01", "close_raw": 100.0, "basis": "unadjusted"},
+                {"trade_date": "2026-06-02", "close_raw": 50.0, "basis": "split_adjusted"},
+            ],
+            [],
+        )
+
+
+def test_mcp_market_data_reports_adjusted_unavailable_on_mixed_basis(tmp_path: Path):
+    """MCP market endpoints surface adjusted_unavailable rather than a false -50% drop."""
+    import asyncio
+
+    from earnings_watch.mcp_server import create, person_context
+    from earnings_watch.settings import Settings
+    from earnings_watch.store.database import Catalogue, add_person, initialize, sync_holdings
+
+    settings = Settings(data_dir=tmp_path)
+    initialize(settings.db)
+    add_person(settings.db, "alice")
+    src = _source(key="mixed-co", ticker="MIXD", name="Mixed Corp", isin="GB0000000001")
+    Catalogue(settings.db).put_source(src)
+    sync_holdings(settings.db, "alice", "portfolio", [{"ticker": "MIXD", "exchange": ""}])
+
+    _seed_split(settings.market_db, "mixed-co", ("lse", "yfinance"))
+
+    server = create(settings)
+    token = person_context.set("alice")
+    try:
+        mkt_tool = asyncio.run(server.get_tool("earnings_market_data"))
+        brief_tool = asyncio.run(server.get_tool("earnings_company_brief"))
+        assert mkt_tool is not None and brief_tool is not None
+
+        mkt = mkt_tool.fn(company="MIXD", period="1y")
+        assert mkt["status"] == "adjusted_unavailable"
+        assert mkt["price_basis"] == "unavailable"
+        assert mkt["series"] == []
+        assert mkt["summary"]["close"] is None
+
+        brief = brief_tool.fn(company="MIXD")
+        assert brief["market"]["available"] is False
+        assert brief["market"]["status"] == "adjusted_unavailable"
+        assert brief["market"]["price_basis"] == "unavailable"
+        assert brief["market"]["summary"]["price_basis"] == "unavailable"
+    finally:
+        person_context.reset(token)
+
+
+def test_basis_mismatch_takes_precedence_over_stale_bars():
+    bars = [{"trade_date": "2026-06-01", "close_raw": 100.0}]
+    summary = build_market_summary(None, bars, [], basis_mismatch=True)
+    payload = build_market_payload(
+        source_key="mixed", instrument=None, bars=bars, actions=[], events=[], basis_mismatch=True
+    )
+    assert summary == payload["summary"]
+    assert summary and summary["price_basis"] == "unavailable" and summary["close"] is None
+    assert payload["status"] == "adjusted_unavailable" and payload["series"] == []

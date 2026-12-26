@@ -635,11 +635,11 @@ def create(settings: Settings) -> FastMCP:
         if want_market:
             from .engine.market import build_market_payload
             from .store.database import LibraryReader as _MktLibraryReader
-            from .store.market import read_bars, read_corporate_actions, read_instrument
+            from .store.market import read_bars_checked, read_corporate_actions, read_instrument
 
             mkt_inst = read_instrument(settings.market_db, source_key)
-            mkt_bars = read_bars(settings.market_db, source_key)
-            if mkt_inst is not None or mkt_bars:
+            mkt_bar_res = read_bars_checked(settings.market_db, source_key)
+            if mkt_inst is not None or mkt_bar_res.bars or mkt_bar_res.basis_mismatch:
                 mkt_acts = read_corporate_actions(settings.market_db, source_key)
                 mkt_events = [
                     ev
@@ -649,15 +649,17 @@ def create(settings: Settings) -> FastMCP:
                 mkt_payload = build_market_payload(
                     source_key=source_key,
                     instrument=mkt_inst,
-                    bars=mkt_bars,
+                    bars=mkt_bar_res.bars,
                     actions=mkt_acts,
                     events=mkt_events,
                     release_times=_MktLibraryReader(settings.db).release_times(),
                     range_key="1y",
+                    basis_mismatch=mkt_bar_res.basis_mismatch,
                 )
                 brief["market"] = {
                     "available": mkt_payload["status"] == "ok",
                     "status": mkt_payload["status"],
+                    "price_basis": mkt_payload["price_basis"],
                     "summary": mkt_payload["summary"],
                     "avg_abs_earnings_move_pct": mkt_payload["avg_abs_earnings_move_pct"],
                     "recent_reactions": mkt_payload["reactions"][:4],
@@ -723,14 +725,14 @@ def create(settings: Settings) -> FastMCP:
         """Return EOD market summary, price series, and BMO/AMC earnings reactions for a company."""
         from .engine.market import build_market_payload
         from .store.database import LibraryReader as _MktLibraryReader
-        from .store.market import read_bars, read_corporate_actions, read_instrument
+        from .store.market import read_bars_checked, read_corporate_actions, read_instrument
 
         cal_brief = service().company_brief_calendar(company)
         source_key = str((cal_brief.get("company") or {}).get("source_key") or "").strip()
         if not source_key:
             return {"status": "not_found"}
         mkt_inst = read_instrument(settings.market_db, source_key)
-        mkt_bars = read_bars(settings.market_db, source_key)
+        mkt_bar_res = read_bars_checked(settings.market_db, source_key)
         mkt_acts = read_corporate_actions(settings.market_db, source_key)
         mkt_events = [
             ev
@@ -740,11 +742,12 @@ def create(settings: Settings) -> FastMCP:
         payload = build_market_payload(
             source_key=source_key,
             instrument=mkt_inst,
-            bars=mkt_bars,
+            bars=mkt_bar_res.bars,
             actions=mkt_acts,
             events=mkt_events,
             release_times=_MktLibraryReader(settings.db).release_times(),
             range_key=period,
+            basis_mismatch=mkt_bar_res.basis_mismatch,
         )
         # Keep MCP response compact while preserving full metrics and reactions.
         if len(payload.get("series", [])) > 90:

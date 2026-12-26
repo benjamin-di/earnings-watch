@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.60.0] - 2026-12-27
+
+### Added
+
+- Market responses identify the price basis. Charts and company briefs report `adjusted_unavailable` when providers mix incompatible price histories.
+
+### Fixed
+
+- Prevent a stock split from appearing as a price loss when providers disagree about whether they have already adjusted prices. Require eod-market-data 0.13.6 or later to preserve history during incomplete split refreshes.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 0.59.0 storage. Older readers can display incorrect changes for mixed price histories.
+
 ## [0.59.0] - 2026-12-26
 
 ### Added

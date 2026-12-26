@@ -3696,10 +3696,20 @@ function formatSignedPct(val) {
   return `${sign}${num.toFixed(2)}%`;
 }
 
-function renderMarketChartSvg(marketData) {
+function adjustmentUnavailable(data) {
+  return [data, data?.summary].some(
+    item => item?.status === "adjusted_unavailable" || item?.price_basis === "unavailable"
+  );
+}
+
+export function renderMarketChartSvg(marketData) {
+  if (adjustmentUnavailable(marketData)) {
+    return '<div class="doc-sub" role="status">Split-adjusted prices are unavailable because providers use different adjustment methods.</div>';
+  }
   if (state.marketChartLoading && !Array.isArray(marketData?.series)) {
     return `<div class="doc-sub">Loading price chart…</div>`;
   }
+  const basis = marketData?.price_basis ?? marketData?.summary?.price_basis;
   const series = Array.isArray(marketData?.series) ? marketData.series : [];
   if (series.length < 2) {
     return `<div class="doc-sub">Not enough historical bars to plot chart.</div>`;
@@ -3763,8 +3773,13 @@ function renderMarketChartSvg(marketData) {
   const midDate = series[Math.floor(series.length / 2)].date;
   const lastDate = series[series.length - 1].date;
 
+  const chartLabel =
+    basis === "unadjusted" || basis === "raw"
+      ? "Unadjusted EOD price chart"
+      : "Split-adjusted EOD price chart";
+
   return `
-    <svg class="mkt-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Split-adjusted EOD price chart">
+    <svg class="mkt-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(chartLabel)}">
       <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" class="mkt-grid"/>
       <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" class="mkt-grid"/>
       <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" class="mkt-grid"/>
@@ -3781,14 +3796,10 @@ function renderMarketChartSvg(marketData) {
   `;
 }
 
-function renderMarketHeaderStrip(marketData) {
+export function renderMarketHeaderStrip(marketData) {
   const s = marketData?.summary;
-  if (!s || s.close == null) {
-    if (marketData?.status === "unmapped") {
-      return "";
-    }
-    return "";
-  }
+  if (adjustmentUnavailable(marketData)) return renderMarketChartSvg(marketData);
+  if (!s || s.close == null) return "";
   const ccy = s.currency || "";
   const pill = (label, val) => {
     if (val == null) return "";

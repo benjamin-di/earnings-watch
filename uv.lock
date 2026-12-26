@@ -648,7 +648,7 @@ wheels = [
 
 [[package]]
 name = "earnings-watch"
-version = "0.59.0"
+version = "0.60.0"
 source = { editable = "." }
 dependencies = [
     { name = "eod-market-data" },
@@ -696,8 +696,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", marker = "extra == 'filings'", specifier = ">=4.12,<5" },
-    { name = "eod-market-data", specifier = ">=0.2.1,<1" },
-    { name = "eod-market-data", extras = ["calendars", "yfinance"], marker = "extra == 'market'", specifier = ">=0.2.1,<1" },
+    { name = "eod-market-data", specifier = ">=0.13.6,<1" },
+    { name = "eod-market-data", extras = ["calendars", "yfinance"], marker = "extra == 'market'", specifier = ">=0.13.6,<1" },
     { name = "fastmcp", specifier = "==4.1.3" },
     { name = "html2text", specifier = ">=2024.2" },
     { name = "httpx", specifier = ">=0.28,<1" },
@@ -745,11 +745,11 @@ wheels = [
 
 [[package]]
 name = "eod-market-data"
-version = "0.12.0"
+version = "0.13.6"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ac/70/a87c2c31169fc2164420196ca98ec5a1261ef570a1e763965b905874202c/eod_market_data-0.12.0.tar.gz", hash = "sha256:4324027617a8a4e277e6f073c1a20abf3c8c83968eec5b3be296b2d4f0448505", size = 335578, upload-time = "2026-12-22T08:27:07.615Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4a/2d/21feb0d1cf547d9e1283d3b8d3075504480ca41635e4dd704dc8ec68634a/eod_market_data-0.13.6.tar.gz", hash = "sha256:c231b8926cbeb890ddd5db6c4098d0b58879f6045c0083ced5ba7c3fe5155dc7", size = 371240, upload-time = "2026-12-26T21:24:42.855Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/41/af/74363722991feb76e08744d53efb7857bd089628935df1ac5ae4e1e82cc3/eod_market_data-0.12.0-py3-none-any.whl", hash = "sha256:f77a09d7f2fef19ae993d861bdad2a3c79394e34cc527c3af1d1fb0fd08e4d08", size = 174003, upload-time = "2026-12-22T08:27:06.33Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/e9/43349563e352a22d62e3a5cc02cbf26a41197b1600a3ea5a8b1782e2b251/eod_market_data-0.13.6-py3-none-any.whl", hash = "sha256:83db4ae926630ff6ef0ff3b5075ceb366accb0dd7051d2b05733329d997da927", size = 177838, upload-time = "2026-12-26T21:24:41.611Z" },
 ]
 
 [package.optional-dependencies]

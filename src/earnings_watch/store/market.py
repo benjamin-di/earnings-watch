@@ -8,8 +8,9 @@ when absent or during legacy cache rotation); worker sync owns all writes.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 
 from eod_market_data import (
     Bar,
+    BasisMismatchError,
     Batch,
     CorporateAction,
     Instrument,
@@ -30,6 +32,12 @@ from eod_market_data import (
 from eod_market_data.schema import APPLICATION_ID
 
 DEFAULT_BAR_POLICY = ["manual", "lse", "euronext", "hkex", "nasdaq", "twelvedata", "yfinance"]
+
+
+@dataclass(frozen=True)
+class BarReadResult:
+    bars: list[dict[str, Any]]
+    basis_mismatch: bool = False
 
 
 def _is_legacy_db(path: Path) -> bool:
@@ -256,22 +264,7 @@ def read_all_instruments(path: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def read_bars(
-    path: Path, source_key: str, *, since_date: str | None = None
-) -> list[dict[str, Any]]:
-    ro = _open_read(path)
-    if ro is None:
-        return []
-    start = date.fromisoformat(since_date[:10]) if since_date else None
-    try:
-        bars = ro.series(source_key, start=start, adjustment="split")
-    except MarketDataError:
-        try:
-            bars = ro.raw_bars(source_key, start=start)
-        except (MarketDataError, sqlite3.Error):
-            return []
-    except sqlite3.Error:
-        return []
+def _bar_dicts(bars: Sequence[Any]) -> list[dict[str, Any]]:
     return [
         {
             "trade_date": b.trade_date.isoformat(),
@@ -284,6 +277,29 @@ def read_bars(
         }
         for b in bars
     ]
+
+
+def read_bars_checked(
+    path: Path, source_key: str, *, since_date: str | None = None
+) -> BarReadResult:
+    """Keep the store's provider policy for both prices and corporate actions."""
+    ro = _open_read(path)
+    if ro is None:
+        return BarReadResult([])
+    start = date.fromisoformat(since_date[:10]) if since_date else None
+    try:
+        bars = ro.series(source_key, start=start, adjustment="split")
+    except BasisMismatchError:
+        return BarReadResult([], basis_mismatch=True)
+    except (MarketDataError, sqlite3.Error):
+        return BarReadResult([])
+    return BarReadResult(_bar_dicts(bars))
+
+
+def read_bars(
+    path: Path, source_key: str, *, since_date: str | None = None
+) -> list[dict[str, Any]]:
+    return read_bars_checked(path, source_key, since_date=since_date).bars
 
 
 def read_latest_bar_date(path: Path, source_key: str) -> str | None:
@@ -334,17 +350,26 @@ def read_corporate_actions(
     return out
 
 
-def read_all_bars_for_summary(path: Path, *, since_date: str) -> dict[str, list[dict[str, Any]]]:
-    """Batch-read recent bars across all issuers for compact `/api/companies` summaries."""
+def read_all_bars_checked_for_summary(path: Path, *, since_date: str) -> dict[str, BarReadResult]:
+    """Batch-read recent bars and basis status across all issuers for `/api/companies` summaries."""
     ro = _open_read(path)
     if ro is None:
         return {}
-    out: dict[str, list[dict[str, Any]]] = {}
+    out: dict[str, BarReadResult] = {}
     for inst in ro.list_instruments():
-        bars = read_bars(path, inst.instrument_id, since_date=since_date)
-        if bars:
-            out[inst.instrument_id] = bars
+        res = read_bars_checked(path, inst.instrument_id, since_date=since_date)
+        if res.bars or res.basis_mismatch:
+            out[inst.instrument_id] = res
     return out
+
+
+def read_all_bars_for_summary(path: Path, *, since_date: str) -> dict[str, list[dict[str, Any]]]:
+    """Batch-read recent bars across all issuers for compact `/api/companies` summaries."""
+    return {
+        key: res.bars
+        for key, res in read_all_bars_checked_for_summary(path, since_date=since_date).items()
+        if res.bars
+    }
 
 
 def read_all_actions_for_summary(path: Path, *, since_date: str) -> dict[str, list[dict[str, Any]]]:
