@@ -349,13 +349,7 @@ def test_mcp_market_data_and_company_brief_enrichment(tmp_path: Path):
         person_context.reset(token)
 
 
-def test_split_adjusted_bars_not_double_adjusted_and_legacy_db_rotation(tmp_path: Path):
-    """Mutant proofs: split_adjusted bars never double-adjust, legacy DB rotates cleanly, and zero pandas import."""
-    import sqlite3
-    import subprocess
-    import sys
-
-    # 1. Mutant proof: split_adjusted bars + 8:1 split must keep 80.0 (not 10.0).
+def test_split_adjusted_bars_not_double_adjusted():
     bars = [
         {
             "trade_date": "2026-11-19",
@@ -377,18 +371,11 @@ def test_split_adjusted_bars_not_double_adjusted_and_legacy_db_rotation(tmp_path
     assert abs(series[0]["split_close"] - 80.0) < 1e-9
     assert abs(series[1]["split_close"] - 80.0) < 1e-9
 
-    # 2. Legacy application_id=0 DB degrades gracefully on read and rotates cleanly on init_market_db.
-    legacy = tmp_path / "market.sqlite3"
-    conn = sqlite3.connect(str(legacy))
-    conn.execute("CREATE TABLE market_bars (source_key TEXT, trade_date TEXT, close_raw REAL)")
-    conn.commit()
-    conn.close()
-    assert read_instrument(legacy, "example") is None
-    assert read_bars(legacy, "example") == []
-    init_market_db(legacy)
-    assert read_all_instruments(legacy) == {}
 
-    # 3. Serve-image zero-pandas guarantee: store.market imports cleanly with pandas/yfinance blocked.
+def test_market_store_imports_without_market_extras():
+    import subprocess
+    import sys
+
     src_dir = Path(__file__).resolve().parents[1] / "src"
     code = (
         "import sys\n"

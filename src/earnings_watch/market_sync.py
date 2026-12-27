@@ -18,6 +18,7 @@ from .model.sources import Source
 from .settings import Settings
 from .store.database import LibraryReader
 from .store.market import (
+    MarketCacheError,
     init_market_db,
     read_fx_rate,
     read_latest_bar_date,
@@ -322,6 +323,8 @@ def _sync_fx_rates(settings: Settings) -> int:
                     trade_date=today_iso,
                 )
                 synced += 1
+        except MarketCacheError:
+            raise
         except Exception as exc:
             log.debug("FX sync failed for %s/%s: %s", base, quote, exc)
     return synced
@@ -349,6 +352,8 @@ def sync_market_data(
     for src in sources:
         try:
             item = _sync_single_source(settings, src, backfill_years=backfill_years, force=force)
+        except MarketCacheError:
+            raise
         except Exception as exc:
             log.warning("market_sync failed for %s: %s", src.key, exc)
             item = {"source_key": src.key, "status": "error", "error": str(exc)}

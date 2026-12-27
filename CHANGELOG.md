@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.60.1] - 2026-12-27
+
+### Fixed
+
+- Preserve the market database when a lock or inspection error prevents synchronization. Recognized older caches keep their tables during initialization. Unknown formats stop the sync for inspection.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: 0.60.0 can read the current format. Suspend market writes before rolling back because the earlier worker can discard a locked cache.
+
 ## [0.60.0] - 2026-12-27
 
 ### Added

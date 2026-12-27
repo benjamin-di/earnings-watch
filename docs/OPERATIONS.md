@@ -60,6 +60,24 @@ See [financial verification](FINANCIALS.md) for the distinction between verified
 unverified and withheld values. The optional `market` extra supplies additional
 dependencies for `earnings-watch market-sync`.
 
+### Market cache recovery
+
+The worker stores public prices and exchange rates in `market.sqlite3` under
+the data directory. If the cache is busy, `market-sync` exits with code 3.
+Wait for the other writer to finish and retry. A successful retry keeps
+previously committed history. Earlier writes in the same run may already
+have committed when a later write fails.
+
+An unrecognized or incomplete cache requires inspection. On a cache
+`conflict` (exit 1), stop writers and preserve the database together with
+any WAL, shared-memory and rollback journal files. Inspect a separate copy.
+Do not delete individual files or change the database header to force a sync.
+
+For caches created by versions 0.28 through 0.37, the worker initializes
+the current tables in the same file. It leaves the old tables intact, so
+they still use disk space. The next sync populates the new tables from
+providers. Old prices are not converted or served as current history.
+
 ## Run from source
 
 From a checkout, run `make bootstrap` and use `uv run earnings-watch` for

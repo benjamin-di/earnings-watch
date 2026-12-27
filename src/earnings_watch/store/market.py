@@ -2,12 +2,14 @@
 
 Strictly separated from personal holdings/portfolio state. Serving code reads
 this database in read-only mode (zero pandas/yfinance deps; degrades cleanly
-when absent or during legacy cache rotation); worker sync owns all writes.
+when absent or uninitialized); worker sync owns all writes.
 """
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 from collections.abc import Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -21,6 +23,7 @@ from eod_market_data import (
     BasisMismatchError,
     Batch,
     CorporateAction,
+    IngestResult,
     Instrument,
     MarketDataError,
     MarketDB,
@@ -29,9 +32,79 @@ from eod_market_data import (
     ReplaceWindow,
     SnapshotError,
 )
-from eod_market_data.schema import APPLICATION_ID
+from eod_market_data.schema import APPLICATION_ID, SCHEMA_VERSION
+
+from ..errors import EarningsError
 
 DEFAULT_BAR_POLICY = ["manual", "lse", "euronext", "hkex", "nasdaq", "twelvedata", "yfinance"]
+
+_CONFLICT_MESSAGE = (
+    "Cannot safely open the market cache. Preserve the database and journal files "
+    "and inspect a copy before retrying."
+)
+
+# SQLite stores the original definitions without IF NOT EXISTS. Match the
+# entire catalog, including checks and index predicates, before adopting a
+# database that has no application ID. Version 0.29 added the dividend table.
+_LEGACY_028 = {
+    """CREATE TABLE market_instruments (
+    source_key TEXT PRIMARY KEY,
+    market_symbol TEXT NOT NULL DEFAULT '',
+    market_exchange TEXT NOT NULL DEFAULT '',
+    currency TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'unmapped',
+    market_cap REAL,
+    shares_outstanding REAL,
+    provider TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+)""",
+    """CREATE TABLE market_bars (
+    source_key TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    close_raw REAL NOT NULL,
+    adj_close REAL NOT NULL,
+    volume REAL NOT NULL DEFAULT 0.0,
+    currency TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source_key, trade_date)
+)""",
+    """CREATE INDEX idx_market_bars_source_date
+    ON market_bars(source_key, trade_date DESC)""",
+    """CREATE TABLE market_corporate_actions (
+    source_key TEXT NOT NULL,
+    action_date TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('split', 'dividend')),
+    value REAL NOT NULL,
+    currency TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source_key, action_date, kind)
+)""",
+    """CREATE INDEX idx_market_actions_source_date
+    ON market_corporate_actions(source_key, action_date DESC)""",
+}
+_LEGACY_029 = _LEGACY_028 | {
+    """CREATE TABLE market_upcoming_dividends (
+    source_key TEXT NOT NULL,
+    ex_date TEXT,
+    pay_date TEXT,
+    provider TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_key)
+)""",
+}
+_EOD_TABLES = {
+    "instruments",
+    "identifiers",
+    "ingest_runs",
+    "eod_bars",
+    "eod_points",
+    "corporate_actions",
+    "source_policy",
+}
+
+
+class MarketCacheError(EarningsError):
+    """Raised when the market cache cannot be safely inspected or initialized."""
 
 
 @dataclass(frozen=True)
@@ -40,16 +113,61 @@ class BarReadResult:
     basis_mismatch: bool = False
 
 
-def _is_legacy_db(path: Path) -> bool:
-    if not path.is_file():
+def _cache_error(exc: sqlite3.Error) -> MarketCacheError:
+    # Extended SQLite error codes keep the primary code in the low byte.
+    if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return MarketCacheError(
+            "temporarily_unavailable",
+            "Market cache busy. Preserve the files and retry after the lock clears.",
+        )
+    return MarketCacheError("conflict", _CONFLICT_MESSAGE)
+
+
+def _recognized_cache(conn: sqlite3.Connection) -> bool:
+    conn.execute("BEGIN")
+    app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if app_id == APPLICATION_ID and 1 <= version <= SCHEMA_VERSION:
+        tables = conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+        return _EOD_TABLES.issubset(name for (name,) in tables)
+    if app_id or version:
         return False
+
+    # MarketDB adopts *any* unversioned database. Limit that to an empty
+    # schema or one of our two historical formats, leaving old rows in place.
+    rows = conn.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
+    definitions = {sql for (sql,) in rows}
+    return not definitions or definitions in (_LEGACY_028, _LEGACY_029)
+
+
+def _validate_existing_market_db(path: Path) -> None:
     try:
-        with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
-            app_id = int(conn.execute("PRAGMA application_id").fetchone()[0])
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            return app_id != APPLICATION_ID or version == 0
-    except sqlite3.Error:
-        return True
+        main = os.lstat(path)
+    except FileNotFoundError:
+        main = None
+    if main is not None and not stat.S_ISREG(main.st_mode):
+        raise MarketCacheError("conflict", _CONFLICT_MESSAGE)
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            sidecar = os.lstat(f"{path}{suffix}")
+        except FileNotFoundError:
+            continue
+        if not main or not main.st_size or not stat.S_ISREG(sidecar.st_mode):
+            raise MarketCacheError("conflict", _CONFLICT_MESSAGE)
+    if main is None:
+        return
+
+    uri = f"{path.absolute().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        if not _recognized_cache(conn):
+            raise MarketCacheError("conflict", _CONFLICT_MESSAGE)
+
+
+def _ingest(db: MarketDB, batch: Batch) -> IngestResult:
+    try:
+        return db.ingest(batch)
+    except sqlite3.Error as exc:
+        raise _cache_error(exc) from exc
 
 
 def _open_read(path: Path) -> ReadStore | None:
@@ -79,14 +197,16 @@ def _normalize_provider_slug(raw: str) -> tuple[str, str]:
 
 
 def init_market_db(path: Path) -> MarketDB:
-    """Initialize `MarketDB` at `path`, rotating any legacy pre-0.2 bespoke cache DB cleanly."""
-    if _is_legacy_db(path):
-        for suffix in ("", "-wal", "-shm"):
-            candidate = Path(f"{path}{suffix}")
-            candidate.unlink(missing_ok=True)
-    db = MarketDB(path)
-    db.set_source_policy("bars", DEFAULT_BAR_POLICY)
-    db.set_source_policy("default", DEFAULT_BAR_POLICY)
+    """Validate and initialize `MarketDB` at `path` in place without deleting existing files."""
+    try:
+        _validate_existing_market_db(path)
+        db = MarketDB(path)
+        db.set_source_policy("bars", DEFAULT_BAR_POLICY)
+        db.set_source_policy("default", DEFAULT_BAR_POLICY)
+    except sqlite3.Error as exc:
+        raise _cache_error(exc) from exc
+    except (SnapshotError, OSError) as exc:
+        raise MarketCacheError("conflict", _CONFLICT_MESSAGE) from exc
     return db
 
 
@@ -149,7 +269,7 @@ def upsert_instrument(
         name=source_key,
         meta=meta,
     )
-    db.ingest(Batch(source="earnings-watch", instruments=(inst,), points=tuple(points)))
+    _ingest(db, Batch(source="earnings-watch", instruments=(inst,), points=tuple(points)))
 
 
 def upsert_bars(
@@ -181,8 +301,9 @@ def upsert_bars(
     if not bar_objs:
         return 0
     db = init_market_db(path)
-    res = db.ingest(
-        Batch(source="earnings-watch", bars=tuple(bar_objs), replace_windows=replace_windows)
+    res = _ingest(
+        db,
+        Batch(source="earnings-watch", bars=tuple(bar_objs), replace_windows=replace_windows),
     )
     return res.bars_upserted
 
@@ -225,7 +346,7 @@ def upsert_corporate_actions(path: Path, source_key: str, actions: Iterable[dict
     if not act_objs:
         return 0
     db = init_market_db(path)
-    res = db.ingest(Batch(source="earnings-watch", actions=tuple(act_objs)))
+    res = _ingest(db, Batch(source="earnings-watch", actions=tuple(act_objs)))
     return res.actions_upserted
 
 
@@ -418,7 +539,7 @@ def upsert_upcoming_dividend(
         name=existing.name if existing else source_key,
         meta=meta,
     )
-    db.ingest(Batch(source="earnings-watch", instruments=(inst,)))
+    _ingest(db, Batch(source="earnings-watch", instruments=(inst,)))
 
 
 def read_upcoming_dividend(path: Path, source_key: str) -> dict[str, Any] | None:
@@ -479,7 +600,7 @@ def upsert_fx_rate(
         close=float(rate),
         basis="unadjusted",
     )
-    db.ingest(Batch(source="earnings-watch", instruments=(inst,), bars=(bar,)))
+    _ingest(db, Batch(source="earnings-watch", instruments=(inst,), bars=(bar,)))
 
 
 def read_fx_rate(path: Path, from_ccy: str, to_ccy: str) -> tuple[float, str] | None:
