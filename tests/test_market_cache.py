@@ -172,6 +172,7 @@ def test_historical_cache_keeps_old_rows(tmp_path, schema_sql):
         "PRAGMA application_id=123; PRAGMA user_version=1",
         f"PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version={SCHEMA_VERSION + 1}",
         f"PRAGMA application_id={APPLICATION_ID}",
+        f"PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=-1",
         "PRAGMA user_version=1",
         f"PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version=1; CREATE TABLE notes(body TEXT)",
         None,
@@ -182,6 +183,7 @@ def test_historical_cache_keeps_old_rows(tmp_path, schema_sql):
         "foreign",
         "future",
         "no-version",
+        "negative-version",
         "no-app-id",
         "missing-eod-tables",
         "malformed",
@@ -275,7 +277,7 @@ def test_refuses_missing_or_zero_length_main_with_orphan_sidecar(
         assert not db.exists()
 
 
-@pytest.mark.parametrize("stage", ["open", "second-header", "ingest"])
+@pytest.mark.parametrize("stage", ["open", "second-header", "library-check", "ingest"])
 @pytest.mark.parametrize(
     "code,expected",
     [
@@ -297,10 +299,18 @@ def test_cache_error_at_each_stage(tmp_path, monkeypatch, stage, code, expected)
         raise exc
 
     class Fault(sqlite3.Connection):
+        checked = False
+
         def execute(self, sql, *args, **kwargs):
             if "user_version" in sql:
                 assert self.in_transaction
-                fail("second-header")
+                if stage == "second-header":
+                    fail("second-header")
+            if "application_id" in sql and stage == "library-check":
+                if self.checked:
+                    assert self.in_transaction
+                    fail("library-check")
+                self.checked = True
             return super().execute(sql, *args, **kwargs)
 
     def probe(database, **kwargs):

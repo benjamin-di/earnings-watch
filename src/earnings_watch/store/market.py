@@ -32,7 +32,7 @@ from eod_market_data import (
     ReplaceWindow,
     SnapshotError,
 )
-from eod_market_data.schema import APPLICATION_ID, SCHEMA_VERSION
+from eod_market_data.schema import APPLICATION_ID, verify_readable_schema
 
 from ..errors import EarningsError
 
@@ -127,7 +127,14 @@ def _recognized_cache(conn: sqlite3.Connection) -> bool:
     conn.execute("BEGIN")
     app_id = conn.execute("PRAGMA application_id").fetchone()[0]
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if app_id == APPLICATION_ID and 1 <= version <= SCHEMA_VERSION:
+    if app_id == APPLICATION_ID and version > 0:
+        # Check support in the installed EOD library within the same snapshot.
+        try:
+            verify_readable_schema(conn)
+        except SnapshotError as exc:
+            if isinstance(exc.__cause__, sqlite3.Error):
+                raise _cache_error(exc.__cause__) from exc
+            raise
         tables = conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")
         return _EOD_TABLES.issubset(name for (name,) in tables)
     if app_id or version:

@@ -9,7 +9,7 @@
 ### Upgrade
 
 - Action required: none.
-- Rollback: 0.60.0 can read the current format. Suspend market writes before rolling back because the earlier worker can discard a locked cache.
+- Rollback: Compatible with 0.60.0 storage. Suspend market writes before rolling back because the earlier worker can discard a locked cache.
 
 ## [0.60.0] - 2026-12-27
 
