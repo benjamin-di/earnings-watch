@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 FROM node:24-bookworm-slim AS clis
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --prefix /opt/clis @anthropic-ai/claude-code@2.1.312 @openai/codex@0.164.0
+    npm install --prefix /opt/clis @anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0
 FROM ghcr.io/astral-sh/uv:0.13.5 AS uv
 FROM python:3.12-slim-bookworm AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/earnings EARNINGS_WATCH_DATA_DIR=/data PATH=/app/.venv/bin:$PATH

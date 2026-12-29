@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.60.2] - 2026-12-29
+
+### Changed
+
+- Update the worker image's bundled agent CLIs to `@anthropic-ai/claude-code@2.1.358` and `@openai/codex@0.180.0`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 0.60.1 storage and configuration.
+
 ## [0.60.1] - 2026-12-27
 
 ### Fixed
