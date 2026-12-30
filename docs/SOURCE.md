@@ -5,16 +5,17 @@ source. Open issues and pull requests there. Generic source, synthetic tests and
 public documentation are accepted directly; accepted contributions remain in
 the public history across releases. See [Contributing](../CONTRIBUTING.md).
 
-The `.public-source.toml` contract identifies this source and its two public
+The `.public-source.toml` contract identifies this source and its three public
 images. It also prevents a release-export writer from replacing this tree.
 Historical releases remain immutable. No private history is imported by the
 source-home transition, and no application state migration is implied.
 
 Releases build from a checked public commit and an immutable annotated version
 tag. Package and registry versions must agree. Public images retain the names
-`earnings-watch` and `earnings-watch-worker`; their source and revision labels
-identify this repository and the exact tagged public commit. Package names,
-CLI entry points, MCP names and data formats do not change with the source home.
+`earnings-watch`, `earnings-watch-worker` and `earnings-watch-filings`; their
+source and revision labels identify this repository and the exact tagged public
+commit. Package names, CLI entry points, MCP names and data formats do not
+change with the source home.
 
 The public Release workflow remains responsible for the tested distributions,
 image architectures, release checksums, PyPI attestations and MCP Registry

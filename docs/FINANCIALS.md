@@ -45,6 +45,8 @@ file missing from storage stays pending until it is available again.
 `latest_results` in `earnings_company_brief`, and the card above the financial statements, show
 the newest quarter or half year with its headline lines against the same period a year earlier.
 
+![Alphabet Inc. latest results card and verified Consolidated Statements of Income](images/alphabet-financials.png)
+
 - Amounts change in percent, ratios and margins in percentage points. Where a percentage would
   mislead, because a profit became a loss or the other way round, the change is given in words.
 - Nothing is compared across currencies, or when the two period ends are not a year apart.

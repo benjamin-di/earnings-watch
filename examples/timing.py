@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["earnings-watch>=0.58.0,<0.59"]
+# dependencies = ["earnings-watch>=0.58.0,<1"]
 # ///
 """Run with uv run examples/timing.py. No account, database or live issuer needed."""
 

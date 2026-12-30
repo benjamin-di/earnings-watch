@@ -2,18 +2,46 @@
 
 <!-- mcp-name: io.github.benjamin-di/earnings-watch -->
 
-**Know when your companies report and what changed in their filings.**
+**Track earnings dates without mistaking the investor call for the results release — then inspect the filings and financials when results land.**
 
-Earnings Watch is a self-hosted earnings calendar. Follow a watchlist, tell
-confirmed dates from estimates and open the announcement behind each event.
-After results land, compare financial statements and spot changes in filings.
+Earnings Watch is a self-hosted earnings calendar, filings library and MCP
+server. Verify results dates and call times against official company
+announcements, compare quarterly financial statements against the prior year,
+and redline wording changes in SEC and HKEX filings.
 
-[Quickstart](#quickstart) · [Track your own companies](#track-your-own-companies) · [MCP setup](#connect-an-ai-assistant) · [Self-hosting](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md) · [Python 3.12+](https://pypi.org/project/earnings-watch/) · [MIT](https://github.com/benjamin-di/earnings-watch/blob/main/LICENSE)
+[Quickstart](#quickstart) · [Filings workspace](#filings-and-financials-workspace) · [Track your own companies](#track-your-own-companies) · [MCP setup](#connect-an-ai-assistant) · [Self-hosting](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md) · [Python 3.12+](https://pypi.org/project/earnings-watch/) · [MIT](https://github.com/benjamin-di/earnings-watch/blob/main/LICENSE)
 
-![Calendar showing separate results and call entries for Example Components, plus confirmed and estimated dates](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/calendar.svg)
+![Alphabet Inc. (GOOGL) financials view in Earnings Watch showing Q3 2026 vs Q3 2025 latest results, segment revenue drivers, and verified Consolidated Statements of Income from public SEC EDGAR filings](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/alphabet-financials.png)
 
-*Fictional companies, New York time. Example Components has a 9 a.m. call.
-When will the results come out? The company has only confirmed the date.*
+*Self-hosted web workspace showing Alphabet Inc. (`GOOGL`) from public SEC EDGAR
+filings and market data: YoY results summary, segment drivers, and verified
+statements.*
+
+## What runs where
+
+| Mode | What you get | Requirements |
+| --- | --- | --- |
+| **Offline quickstart** | Verify timing rules and diff filing excerpts locally | `uv` only (no account, database or model) |
+| **CLI & local MCP** | Watchlist, verified events, `.ics` export, 13 stdio MCP tools | `uv tool install earnings-watch` (+ Codex or Claude Code CLI for live date discovery) |
+| **Self-hosted web workspace** | Browser calendar, alerts, private `.ics` feed, plus `/filings` financials & YoY redlines | `earnings-watch[filings]`, OIDC browser sign-in and filings sync ([setup](https://github.com/benjamin-di/earnings-watch/blob/main/docs/CONNECTIONS.md)) |
+
+## Filings and financials workspace
+
+Once the [filings library](https://github.com/benjamin-di/earnings-watch/blob/main/docs/OPERATIONS.md#filings-and-financials)
+is populated, each company page combines verified financial statements with a
+filterable filing archive, section-indexed reader, and word-level year-over-year
+redlines.
+
+![NVIDIA Corp. (NVDA) filings archive in Earnings Watch showing 10-Q, 10-K, DEF 14A, and 8-K EX-99.1 earnings releases from public SEC EDGAR filings alongside market metrics](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/nvidia-filings.png)
+
+*NVIDIA Corp. (`NVDA`) filing archive with category filters (`Results`,
+`Quarterly`, `Annual`, `Proxy`) and public market summary.*
+
+![Alphabet Inc. Q3 2026 Form 10-Q Management's Discussion and Analysis open alongside a YoY Redline comparing against the Q3 2025 Form 10-Q](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/alphabet-redline.png)
+
+*Alphabet Inc. (`GOOGL`) Q3 2026 Form 10-Q open alongside a YoY Redline against
+Q3 2025, highlighting newly added AI research disclosure in green and wording
+revisions in red.*
 
 ## Quickstart
 
@@ -30,6 +58,11 @@ adds a publication time. Here’s how the two notices appear on your calendar.
 | --- | --- | --- |
 | “Results on Monday. Call at 9 a.m.” | Monday, all day | Monday, 9 a.m. |
 | “Results on Monday at 7 a.m. Call at 9 a.m.” | Monday, 7 a.m. | Monday, 9 a.m. |
+
+![Calendar showing separate results and call entries for Example Components, plus confirmed and estimated dates](https://github.com/benjamin-di/earnings-watch/raw/main/docs/images/calendar.svg)
+
+*Example Components, New York time. The company has confirmed a 9 a.m. call,
+while the results release stays all-day until a publication time is announced.*
 
 ```sh
 uv run https://github.com/benjamin-di/earnings-watch/raw/main/examples/timing.py
@@ -53,7 +86,7 @@ uv run https://github.com/benjamin-di/earnings-watch/raw/main/examples/changes.p
 Our largest customer represented [-12%-] {+27%+} of sales.
 ```
 
-**Try your own excerpts.** Save [changes.py](https://github.com/benjamin-di/earnings-watch/raw/main/examples/changes.py)
+**Try your own excerpts.** Save [changes.py](https://github.com/benjamin-di/earnings-watch/blob/main/examples/changes.py)
 and copy the same section from two filings into UTF-8 text files, older first.
 After the sample run, you can compare them offline.
 

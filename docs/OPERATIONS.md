@@ -95,10 +95,12 @@ or environment overrides, use `earnings_watch.settings.load()` instead.
 
 ## Docker Compose
 
-Build both images from a clean Git checkout. The build records the full
-source revision and package version. Run the following from the repository
-root with Python 3.12+ and Docker Compose. Keep your existing configuration
-if you have already created one.
+`compose.yaml` builds the calendar server and worker from a clean Git checkout
+(the filings library and OIDC browser sign-in require additional storage,
+acquisition and identity configuration). The build records the full source
+revision and package version. Run the following from the repository root with
+Python 3.12+ and Docker Compose. Keep your existing configuration if you have
+already created one.
 
 ```sh
 test -f earnings-watch.toml || cp earnings-watch.example.toml earnings-watch.toml
@@ -110,6 +112,12 @@ docker compose run --rm server init
 docker compose run --rm server users add example
 docker compose up -d --no-build --pull never
 ```
+
+Pre-built multi-architecture images for each release are also published to GHCR
+as `ghcr.io/benjamin-di/earnings-watch`,
+`ghcr.io/benjamin-di/earnings-watch-worker` and
+`ghcr.io/benjamin-di/earnings-watch-filings`; pin published images by digest in
+production deployments.
 
 Save the returned token privately and use it only on that person's HTTP path. The server binds to loopback by default. Both images run as uid 1000; Compose drops capabilities, prevents privilege escalation and mounts the root filesystem read-only. The worker image includes pinned model CLIs. Their auth volume is optional with `backends=["none"]`. Configure CLI sign-in outside the read-only worker before enabling model maintenance. Protect auth files and the data volume from other users.
 

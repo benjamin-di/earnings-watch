@@ -1,6 +1,5 @@
 services:
   server:
-    image: ghcr.io/benjamin-di/earnings-watch:0.1.0
     build:
       context: .
       target: serve
@@ -12,7 +11,6 @@ services:
     tmpfs: ["/tmp:mode=1777"]
     restart: unless-stopped
   worker:
-    image: ghcr.io/benjamin-di/earnings-watch-worker:0.1.0
     build:
       context: .
       target: worker

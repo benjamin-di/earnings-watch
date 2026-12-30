@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["earnings-watch>=0.58.1,<0.59"]
+# dependencies = ["earnings-watch>=0.58.1,<1"]
 # ///
 """Compare two short filing excerpts locally, or run with no arguments for a sample."""
 
