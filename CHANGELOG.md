@@ -2,15 +2,15 @@
 
 ## [0.60.3] - 2026-12-30
 
+### Changed
+
+- Showcase the filings and financials web workspace in `README.md` and `docs/FINANCIALS.md` with public SEC Alphabet and NVIDIA screenshots, relax stale `<0.59` example dependency pins, and remove stale `:0.1.0` tags from `compose.yaml`.
+
 ### Fixed
 
 - Require exact standalone flow durations (`3M` for quarters, `6M` for half-years, `12M` for full years) when building P&L and cash flow statement cells so cumulative year-to-date observations cannot leak into quarterly columns.
 - Reject inverted or oversized `period_end` spans when deriving standalone quarters from year-to-date observations.
 - Upgrade `period_scheme` from `calendar-q` to `fiscal-q` when SEC identity enrichment resolves a non-December fiscal year end.
-
-### Changed
-
-- Showcase the filings and financials web workspace in `README.md` and `docs/FINANCIALS.md` with public SEC Alphabet and NVIDIA screenshots, relax stale `<0.59` example dependency pins, and remove stale `:0.1.0` tags from `compose.yaml`.
 
 ### Upgrade
 
