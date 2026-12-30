@@ -346,3 +346,105 @@ async def test_layer1_hash_gating_skips_llm_when_unchanged_and_probe_triggers_on
     probe_changed = await maint_v2.probe_near_earnings()
     assert probe_changed["changed"] == ["q4gated"]
     assert runner.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sec_identity_enrichment_sets_fiscal_q_for_non_december_fy(settings, monkeypatch):
+    from earnings_watch import registration as reg_mod
+    from earnings_watch.providers.base import Capture
+    from earnings_watch.providers.sec_edgar import SecIdentityResult
+
+    sec_settings = settings.model_copy(update={"sec_contact": "sec-ops@example.com"})
+    catalogue = Catalogue(sec_settings.db)
+    svc = open_service(sec_settings)
+    svc.watch("CHIP", "XNAS")
+
+    proposed = Source(
+        key="chipco",
+        issuer="ChipCo Synthetic",
+        ticker="CHIP",
+        name="ChipCo Synthetic",
+        exchange="XNAS",
+        calendar_url="https://ir.chipco.example.com/events",
+        fetch=FetchStrategy.PLAIN,
+        period_scheme=PeriodScheme.CALENDAR_Q,
+        fy_end_month=12,
+        sec_cik=None,
+    )
+
+    class _RegRunner:
+        async def run(self, task: AgentTask, **kwargs) -> AgentResult:
+            return AgentResult(proposed, "fake")
+
+    async def _fake_capture(transport, url):
+        return Capture(url=url, text="ChipCo Synthetic CHIP investor calendar")
+
+    async def _fake_resolve(transport, src, contact, *, today=None, catalogue=None):
+        if src.key == "chipco":
+            return SecIdentityResult(sec_cik=999001, fy_end_month=1, ipo_date=None)
+        if src.key == "semi-co":
+            return SecIdentityResult(sec_cik=999002, fy_end_month=6, ipo_date=None)
+        return SecIdentityResult(sec_cik=999003, fy_end_month=3, ipo_date=None)
+
+    monkeypatch.setattr(reg_mod, "capture", _fake_capture)
+    monkeypatch.setattr("earnings_watch.providers.sec_edgar.resolve_sec_identity", _fake_resolve)
+
+    # 1. Registration path upgrades calendar-q -> fiscal-q when SEC fy_end_month != 12.
+    res = await reg_mod.register_pending(sec_settings, catalogue, _RegRunner())
+    assert res["registered"] == ["chipco"]
+    reg_src = {s.key: s for s in catalogue.sources()}["chipco"]
+    assert reg_src.sec_cik == 999001
+    assert reg_src.fy_end_month == 1
+    assert reg_src.period_scheme == PeriodScheme.FISCAL_Q
+
+    # 2. Maintenance path upgrades calendar-q -> fiscal-q, but preserves half-year.
+    maint_src = Source(
+        key="maint-chip",
+        issuer="Maint Chip Synthetic",
+        ticker="MCHP",
+        name="Maint Chip Synthetic",
+        exchange="XNAS",
+        calendar_url="https://ir.maintchip.example.com/events",
+        fetch=FetchStrategy.PLAIN,
+        period_scheme=PeriodScheme.CALENDAR_Q,
+        fy_end_month=12,
+        sec_cik=None,
+    )
+    semi_src = Source(
+        key="semi-co",
+        issuer="SemiCo Synthetic",
+        ticker="SEMI",
+        name="SemiCo Synthetic",
+        exchange="XNAS",
+        calendar_url="https://ir.semico.example.com/events",
+        fetch=FetchStrategy.PLAIN,
+        period_scheme=PeriodScheme.HALF_YEAR,
+        fy_end_month=12,
+        sec_cik=None,
+    )
+    catalogue.put_source(maint_src)
+    catalogue.put_source(semi_src)
+    svc.watch("MCHP", "XNAS")
+    svc.watch("SEMI", "XNAS")
+
+    class _NoopRunner:
+        async def run(self, task: AgentTask, **kwargs) -> AgentResult:
+            return AgentResult(ExtractResult(events=[], complete=True, page_relevant=True), "fake")
+
+    transport = _StubTransport(
+        {
+            maint_src.calendar_url: (200, b"<html>Maint Chip Synthetic events</html>"),
+            semi_src.calendar_url: (200, b"<html>SemiCo Synthetic events</html>"),
+        }
+    )
+    maint = Maintenance(sec_settings, runner=_NoopRunner(), transport=transport)
+    await maint.sweep()
+
+    sources = {s.key: s for s in catalogue.sources()}
+    updated_maint = sources["maint-chip"]
+    assert updated_maint.fy_end_month == 3
+    assert updated_maint.period_scheme == PeriodScheme.FISCAL_Q
+
+    updated_semi = sources["semi-co"]
+    assert updated_semi.fy_end_month == 6
+    assert updated_semi.period_scheme == PeriodScheme.HALF_YEAR

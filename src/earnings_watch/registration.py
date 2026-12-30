@@ -4,7 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from .llm.runner import AgentTask, NotStarted
-from .model.sources import Source
+from .model.sources import PeriodScheme, Source
 from .providers.generic_ir import capture
 from .store.database import connect
 from .transport import Transport
@@ -156,6 +156,11 @@ async def register_pending(
                     updates["sec_cik"] = sec_id.sec_cik
                 if sec_id.fy_end_month is not None:
                     updates["fy_end_month"] = sec_id.fy_end_month
+                    if (
+                        sec_id.fy_end_month != 12
+                        and source.period_scheme == PeriodScheme.CALENDAR_Q
+                    ):
+                        updates["period_scheme"] = PeriodScheme.FISCAL_Q
                 if updates:
                     source = source.model_copy(update=updates)
                 ipo_date = sec_id.ipo_date

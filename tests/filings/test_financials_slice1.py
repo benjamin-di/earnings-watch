@@ -6,6 +6,7 @@ from pathlib import Path
 
 from filings_library.financials import (
     build_financial_statements,
+    derive_missing_observations,
     detect_template_kind,
     number_occurs_in_text,
     sanitize_filed_date,
@@ -413,3 +414,226 @@ def test_store_financial_tables_and_warnings_preserve_schema_v1(tmp_path: Path) 
     cached = store.get_esef_json_cache("fxo-123")
     assert cached is not None
     assert cached["fact_count"] == 402
+
+
+def test_standalone_duration_filter_blocks_ytd_in_all_quarters() -> None:
+    """Quarterly flow tables must accept only 3M (and H1/H2 only 6M), never leaking YTD rows."""
+    base = {
+        "source_key": "synth-chip",
+        "fiscal_year": 2026,
+        "basis": "reported",
+        "currency": "USD",
+        "tier": 1,
+        "source_method": "sec_xbrl",
+        "verification_status": "verified",
+        "filed_date": "2026-11-20",
+    }
+    obs = [
+        # Earlier 9M and 6M entries in Q4/Q3 must never beat 3M or display on their own.
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "Q4",
+            "period_end": "2026-10-25",
+            "duration": "9M",
+            "value": 293_680_000_000,
+        },
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "Q4",
+            "period_end": "2026-10-25",
+            "duration": "3M",
+            "value": 115_840_000_000,
+        },
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "Q3",
+            "period_end": "2026-07-26",
+            "duration": "6M",
+            "value": 177_840_000_000,
+        },
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "Q3",
+            "period_end": "2026-07-26",
+            "duration": "3M",
+            "value": 96_220_000_000,
+        },
+        # YTD-only observations in Q1/Q2/Q3/Q4 must stay absent rather than render cumulative totals.
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "Q1",
+            "period_end": "2026-03-31",
+            "duration": "9M",
+            "value": 200_000_000_000,
+        },
+        {
+            **base,
+            "statement": "cf",
+            "metric_key": "operating_cash_flow",
+            "fiscal_period": "Q2",
+            "period_end": "2026-04-26",
+            "duration": "3M",
+            "value": 50_340_000_000,
+        },
+        {
+            **base,
+            "statement": "cf",
+            "metric_key": "operating_cash_flow",
+            "fiscal_period": "Q3",
+            "period_end": "2026-07-26",
+            "duration": "6M",
+            "value": 74_420_000_000,
+        },
+        {
+            **base,
+            "statement": "cf",
+            "metric_key": "operating_cash_flow",
+            "fiscal_period": "Q4",
+            "period_end": "2026-10-25",
+            "duration": "9M",
+            "value": 122_670_000_000,
+        },
+    ]
+
+    stmts = build_financial_statements(obs, periodicity="quarterly", max_periods=8)
+    rows = {r["key"]: r["values"] for r in stmts["rows"]}
+
+    assert rows["revenue"]["2026-Q4"]["val"] == 115_840_000_000
+    assert rows["revenue"]["2026-Q3"]["val"] == 96_220_000_000
+    assert rows["revenue"].get("2026-Q1") is None
+    assert rows["operating_cash_flow"]["2026-Q2"]["val"] == 50_340_000_000
+    assert rows["operating_cash_flow"].get("2026-Q3") is None
+    assert rows["operating_cash_flow"].get("2026-Q4") is None
+
+    # Semi-annual H1/H2 flows must accept only 6M (never 9M).
+    semi_obs = [
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "H1",
+            "period_end": "2026-06-30",
+            "duration": "9M",
+            "value": 90_000_000,
+        },
+        {
+            **base,
+            "statement": "pnl",
+            "metric_key": "revenue",
+            "fiscal_period": "H1",
+            "period_end": "2026-06-30",
+            "duration": "6M",
+            "value": 60_000_000,
+        },
+    ]
+    semi = build_financial_statements(semi_obs, periodicity="quarterly", max_periods=8)
+    semi_rows = {r["key"]: r["values"] for r in semi["rows"]}
+    assert semi_rows["revenue"]["2026-H1"]["val"] == 60_000_000
+
+
+def test_ytd_derivation_rejects_inverted_and_oversized_date_spans() -> None:
+    """YTD subtraction blocks inverted/oversized date spans while keeping 53-week and stub dates."""
+    base = {
+        "source_key": "synth-co",
+        "statement": "pnl",
+        "metric_key": "revenue",
+        "fiscal_year": 2025,
+        "basis": "reported",
+        "currency": "USD",
+        "tier": 1,
+        "source_method": "sec_xbrl",
+        "verification_status": "verified",
+        "filed_date": "2026-02-20",
+    }
+
+    # Inverted period_end (FY ends before Q3 9M, e.g. fiscal-year-end change) must not derive Q4.
+    inverted = [
+        {
+            **base,
+            "fiscal_period": "Q3",
+            "duration": "9M",
+            "period_end": "2025-11-30",
+            "value": 90.0,
+        },
+        {
+            **base,
+            "fiscal_period": "FY",
+            "duration": "12M",
+            "period_end": "2025-03-31",
+            "value": 100.0,
+        },
+    ]
+    assert derive_missing_observations(inverted) == []
+
+    # Oversized span (>130 days between Q3 9M and FY 12M) must not derive Q4.
+    oversized = [
+        {
+            **base,
+            "fiscal_period": "Q3",
+            "duration": "9M",
+            "period_end": "2025-05-31",
+            "value": 90.0,
+        },
+        {
+            **base,
+            "fiscal_period": "FY",
+            "duration": "12M",
+            "period_end": "2025-12-31",
+            "value": 100.0,
+        },
+    ]
+    assert derive_missing_observations(oversized) == []
+
+    # Valid 53-week quarter span (98 days) derives Q4 normally.
+    valid_53w = [
+        {
+            **base,
+            "fiscal_period": "Q3",
+            "duration": "9M",
+            "period_end": "2025-10-25",
+            "value": 90.0,
+        },
+        {
+            **base,
+            "fiscal_period": "FY",
+            "duration": "12M",
+            "period_end": "2026-01-31",
+            "value": 125.0,
+        },
+    ]
+    derived_53w = derive_missing_observations(valid_53w)
+    assert len(derived_53w) == 1
+    assert derived_53w[0]["fiscal_period"] == "Q4"
+    assert derived_53w[0]["value"] == 35.0
+
+    # Shared stubbed period_end (delta == 0) still derives Q2 for synthetic fixtures.
+    stub_same_day = [
+        {
+            **base,
+            "fiscal_period": "Q1",
+            "duration": "3M",
+            "period_end": "2025-12-31",
+            "value": 40.0,
+        },
+        {
+            **base,
+            "fiscal_period": "Q2",
+            "duration": "6M",
+            "period_end": "2025-12-31",
+            "value": 95.0,
+        },
+    ]
+    derived_stub = derive_missing_observations(stub_same_day)
+    assert len(derived_stub) == 1
+    assert derived_stub[0]["fiscal_period"] == "Q2"
+    assert derived_stub[0]["value"] == 55.0

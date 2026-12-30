@@ -578,6 +578,18 @@ def derive_missing_observations(
             return abs(a) - abs(b)
         return a - b
 
+    def _ytd_dates_compatible(longer: Mapping[str, Any], shorter: Mapping[str, Any]) -> bool:
+        """Reject inverted or oversized period_end spans when subtracting YTD windows."""
+        raw_l = str(longer.get("period_end") or "").strip()[:10]
+        raw_s = str(shorter.get("period_end") or "").strip()[:10]
+        if not (_ISO_DATE_RE.match(raw_l) and _ISO_DATE_RE.match(raw_s)):
+            return True
+        try:
+            delta = (date.fromisoformat(raw_l) - date.fromisoformat(raw_s)).days
+        except ValueError:
+            return True
+        return 0 <= delta <= 130
+
     # 1. Standalone Q2 (6M - 3M), Q3 (9M - 6M), and Q4 (FY 12M - 9M) for flow metrics
     flow_keys: set[tuple[str, str, int]] = {
         (stmt, mkey, fy)
@@ -605,6 +617,7 @@ def derive_missing_observations(
             and q2_6m is not None
             and q1_3m is not None
             and q2_6m.get("currency") == q1_3m.get("currency")
+            and _ytd_dates_compatible(q2_6m, q1_3m)
         ):
             d_obs = _make_derived(
                 q2_6m,
@@ -622,6 +635,7 @@ def derive_missing_observations(
             and q3_9m is not None
             and q2_6m is not None
             and q3_9m.get("currency") == q2_6m.get("currency")
+            and _ytd_dates_compatible(q3_9m, q2_6m)
         ):
             d_obs = _make_derived(
                 q3_9m,
@@ -639,6 +653,7 @@ def derive_missing_observations(
             and fy_12m is not None
             and q3_9m is not None
             and fy_12m.get("currency") == q3_9m.get("currency")
+            and _ytd_dates_compatible(fy_12m, q3_9m)
         ):
             d_obs = _make_derived(
                 fy_12m,
@@ -1042,13 +1057,15 @@ def build_financial_statements(
     # over derived, and prefer standalone duration ('3M'/'12M'/'instant'/'6M' for H1) over YTD.
     collapsed: dict[tuple[str, str, int, str], dict[str, Any]] = {}
     for (stmt, mkey, fy, fp, dur, basis), obs in winners.items():
-        # Filter out YTD flow entries for Q2 (6M) and Q3 (9M) — standalone Q2/Q3 (3M) is used instead
-        if stmt in ("pnl", "cf") and fp == "Q2" and dur == "6M":
-            continue
-        if stmt in ("pnl", "cf") and fp == "Q3" and dur == "9M":
-            continue
-        if stmt in ("pnl", "cf") and fp == "FY" and dur != "12M":
-            continue
+        # Enforce exact standalone flow durations so cumulative YTD rows (6M/9M/12M) never leak into
+        # quarterly or half-year display columns (even when a misconfigured fy_end_month shifts labels).
+        if stmt in ("pnl", "cf"):
+            if fp in ("Q1", "Q2", "Q3", "Q4") and dur != "3M":
+                continue
+            if fp in ("H1", "H2") and dur != "6M":
+                continue
+            if fp == "FY" and dur != "12M":
+                continue
         slot = (stmt, mkey, fy, fp)
         prev = collapsed.get(slot)
         if _prefer_observation(obs, prev, fp):

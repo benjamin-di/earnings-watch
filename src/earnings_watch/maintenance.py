@@ -30,7 +30,7 @@ from .model.events import (
     NoticeDate,
     TimingSelection,
 )
-from .model.sources import FetchStrategy
+from .model.sources import FetchStrategy, PeriodScheme
 from .model.urls import apex_domain
 from .providers.generic_ir import capture
 from .providers.base import BrowserReader
@@ -504,6 +504,11 @@ class Maintenance:
                                     src_updates["sec_cik"] = sec_id.sec_cik
                                 if sec_id.fy_end_month is not None and source.sec_cik is None:
                                     src_updates["fy_end_month"] = sec_id.fy_end_month
+                                    if (
+                                        sec_id.fy_end_month != 12
+                                        and source.period_scheme == PeriodScheme.CALENDAR_Q
+                                    ):
+                                        src_updates["period_scheme"] = PeriodScheme.FISCAL_Q
                                 if src_updates:
                                     source = source.model_copy(update=src_updates)
                                     if not dry_run:
