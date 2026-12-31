@@ -28,10 +28,31 @@ class UnsafeUrlError(ValueError):
     """Raised when a URL fails HTTPS, host allowlist, or public-IP SSRF checks."""
 
 
+class TransientDnsError(UnsafeUrlError):
+    """Raised when DNS resolution fails due to a transient resolver or transport error."""
+
+
+_TRANSIENT_GAI_ERRNOS: frozenset[int] = frozenset(
+    code for name in ("EAI_AGAIN", "EAI_FAIL") if (code := getattr(socket, name, None)) is not None
+)
+
+
+def _is_transient_resolver_error(exc: OSError) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, socket.gaierror):
+        return exc.errno in _TRANSIENT_GAI_ERRNOS
+    return True
+
+
 def _default_resolve_host(host: str, port: int) -> list[str]:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
+        if _is_transient_resolver_error(exc):
+            raise TransientDnsError(
+                f"Temporary DNS resolution failure for host {host!r}: {exc}"
+            ) from exc
         raise UnsafeUrlError(f"DNS resolution failed for host {host!r}: {exc}") from exc
     ips: list[str] = []
     for info in infos:
@@ -148,7 +169,16 @@ def validate_public_https_url(
         _assert_public_ip(host, host=host)
     else:
         resolve_fn = resolver or _default_resolve_host
-        ips = list(resolve_fn(host, effective_port))
+        try:
+            ips = list(resolve_fn(host, effective_port))
+        except UnsafeUrlError:
+            raise
+        except OSError as exc:
+            if _is_transient_resolver_error(exc):
+                raise TransientDnsError(
+                    f"Temporary DNS resolution failure for host {host!r}: {exc}"
+                ) from exc
+            raise UnsafeUrlError(f"DNS resolution failed for host {host!r}: {exc}") from exc
         if not ips:
             raise UnsafeUrlError(f"Host {host!r} resolved to no IP addresses")
         for ip_str in ips:

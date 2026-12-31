@@ -390,8 +390,18 @@ class FilingsStore:
                 check_same_thread=False,
             )
             self._conn.row_factory = sqlite3.Row
-            self._configure_pragmas()
-            self._init_schema()
+            try:
+                row = self._conn.execute("PRAGMA user_version;").fetchone()
+                version = int(row[0]) if row is not None else 0
+                if version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Unsupported filings schema version {version} > {SCHEMA_VERSION}"
+                    )
+                self._configure_pragmas()
+                self._init_schema()
+            except Exception:
+                self._conn.close()
+                raise
 
     @classmethod
     def open_readonly(cls, db_path: Path | str) -> FilingsStore:
@@ -733,6 +743,10 @@ class FilingsStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES(?, ?)", (key, value)
             )
+
+    def delete_meta(self, key: str) -> None:
+        with self._tx():
+            self._conn.execute("DELETE FROM schema_meta WHERE key = ?", (key,))
 
     def schema_version(self) -> int:
         row = self._conn.execute(
@@ -1193,29 +1207,105 @@ class FilingsStore:
         ).fetchall()
         return [self._row_to_document(r) for r in rows]
 
+    def _eligible_current_report_victims(
+        self,
+        source_key: str,
+        *,
+        today: date | None = None,
+        exclude_document_ids: Collection[str] = (),
+    ) -> list[tuple[str, str]]:
+        """Return `(sort_when, document_id)` for unprotected routine current_reports, oldest first."""
+        ref_date = today or date.today()
+        excluded = set(exclude_document_ids)
+        rows = self._conn.execute(
+            """
+            SELECT document_id, title, period_end, filing_date FROM documents
+            WHERE source_key = ? AND form_family = 'current_report'
+            """,
+            (source_key,),
+        )
+        eligible: list[tuple[str, str]] = []
+        for row in rows:
+            doc_id = str(row["document_id"])
+            if doc_id in excluded:
+                continue
+            protected, when = current_report_priority(
+                row["title"], row["period_end"], row["filing_date"], ref_date
+            )
+            if not protected:
+                eligible.append((when, doc_id))
+        eligible.sort()
+        return eligible
+
+    def count_evictable_current_reports(
+        self,
+        source_key: str,
+        *,
+        today: date | None = None,
+        exclude_document_ids: Collection[str] = (),
+    ) -> int:
+        """Read-only count of routine `current_report` documents eligible for eviction."""
+        return len(
+            self._eligible_current_report_victims(
+                source_key, today=today, exclude_document_ids=exclude_document_ids
+            )
+        )
+
+    def oldest_evictable_current_report_bytes(
+        self,
+        source_key: str,
+        *,
+        today: date | None = None,
+        exclude_document_ids: Collection[str] = (),
+    ) -> int:
+        """Return per-issuer tracked bytes freed if the oldest eligible routine victim is evicted."""
+        eligible = self._eligible_current_report_victims(
+            source_key, today=today, exclude_document_ids=exclude_document_ids
+        )
+        if not eligible:
+            return 0
+        victim_id = eligible[0][1]
+        row = self._conn.execute(
+            "SELECT source_sha256, source_bytes FROM documents WHERE document_id = ?",
+            (victim_id,),
+        ).fetchone()
+        if row is None:
+            return 0
+        freed = int(row["source_bytes"] or 0)
+        sha = str(row["source_sha256"] or "")
+        if sha:
+            other = self._conn.execute(
+                """
+                SELECT 1 FROM documents
+                WHERE source_key = ? AND source_sha256 = ? AND document_id != ?
+                LIMIT 1
+                """,
+                (source_key, sha, victim_id),
+            ).fetchone()
+            if other is None:
+                art = self._conn.execute(
+                    "SELECT COALESCE(SUM(byte_size), 0) AS total FROM artifacts WHERE source_sha256 = ?",
+                    (sha,),
+                ).fetchone()
+                freed += int(art["total"] or 0) if art is not None else 0
+        return freed
+
     def evict_oldest_current_reports(
-        self, source_key: str, *, limit: int, today: date | None = None
+        self,
+        source_key: str,
+        *,
+        limit: int,
+        today: date | None = None,
+        exclude_document_ids: Collection[str] = (),
     ) -> int:
         """Keep recent Pillar 3 reports while making room for periodic filings."""
-        ref_date = today or date.today()
         if limit <= 0:
             return 0
         with self._tx():
-            rows = self._conn.execute(
-                """
-                SELECT document_id, title, period_end, filing_date FROM documents
-                WHERE source_key = ? AND form_family = 'current_report'
-                """,
-                (source_key,),
+            eligible = self._eligible_current_report_victims(
+                source_key, today=today, exclude_document_ids=exclude_document_ids
             )
-            eligible = []
-            for row in rows:
-                protected, when = current_report_priority(
-                    row["title"], row["period_end"], row["filing_date"], ref_date
-                )
-                if not protected:
-                    eligible.append((when, row["document_id"]))
-            doc_ids = [(doc_id,) for _, doc_id in sorted(eligible)[:limit]]
+            doc_ids = [(doc_id,) for _, doc_id in eligible[:limit]]
             if not doc_ids:
                 return 0
             self._conn.executemany("DELETE FROM fts_chunks WHERE document_id = ?", doc_ids)
@@ -1632,11 +1722,23 @@ class FilingsStore:
             return int(cur.lastrowid)
 
     def lease_job(
-        self, owner: str, *, lease_seconds: int = 300, now: datetime | None = None
+        self,
+        owner: str,
+        *,
+        lease_seconds: int = 300,
+        now: datetime | None = None,
+        exclude_ids: set[int] | None = None,
     ) -> dict[str, Any] | None:
         current = now or datetime.now(tz=UTC)
         now_iso = current.strftime("%Y-%m-%dT%H:%M:%SZ")
         expires_iso = (current + timedelta(seconds=lease_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        excluded = sorted(int(jid) for jid in (exclude_ids or ()))
+        exclude_clause = ""
+        params: list[Any] = [now_iso]
+        if excluded:
+            placeholders = ", ".join("?" for _ in excluded)
+            exclude_clause = f" AND id NOT IN ({placeholders})"
+            params.extend(excluded)
         with self._tx():
             self._conn.execute(
                 """
@@ -1653,13 +1755,14 @@ class FilingsStore:
                 (now_iso, now_iso),
             )
             row = self._conn.execute(
-                """
+                f"""
                 SELECT * FROM jobs
                 WHERE (
                     status = 'pending'
                     OR (status = 'leased' AND lease_expires_at <= ?)
                 )
                   AND attempts < max_attempts
+                  {exclude_clause}
                 ORDER BY CASE
                            WHEN kind = 'audio_transcribe'
                             AND COALESCE(json_extract(payload_json, '$.filing_date'), '') NOT IN ('', 'undated')
@@ -1669,7 +1772,7 @@ class FilingsStore:
                          id ASC
                 LIMIT 1
                 """,
-                (now_iso,),
+                tuple(params),
             ).fetchone()
             if row is None:
                 return None
@@ -2511,13 +2614,14 @@ class FilingsStore:
         *,
         dividends: Sequence[dict[str, Any]],
         buybacks: Sequence[dict[str, Any]],
-    ) -> None:
+    ) -> tuple[int, int]:
         """Replace all extracted dividends and buybacks of one issuer in one transaction."""
         with self._tx():
             for table in ("dividend_declarations", "buyback_events"):
                 self._conn.execute(f"DELETE FROM {table} WHERE source_key = ?", (source_key,))
-            self.upsert_dividend_declarations(dividends)
-            self.upsert_buyback_events(buybacks)
+            div_written = self.upsert_dividend_declarations(dividends)
+            bb_written = self.upsert_buyback_events(buybacks)
+            return div_written, bb_written
 
     def upsert_dividend_declarations(self, rows: Sequence[dict[str, Any]]) -> int:
         """Idempotently upsert dividend declarations; returns count written."""

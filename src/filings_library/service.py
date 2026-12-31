@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol, TypeVar
 from filings_library.adapters.earnings_watch import classify_webcast_vendor
 from filings_library.adapters.sec_edgar import query_facts, search_concepts
 from filings_library.capital_returns import derive_active_buybacks
-from filings_library.bank_snapshot import bank_line, bank_lines
+from filings_library.bank_snapshot import bank_line, bank_lines_checked
 from filings_library.cas import ContentAddressedStore
 from filings_library.financials import (
     PeriodicityKind,
@@ -589,6 +589,7 @@ class FilingsService:
         company = self._store.get_company(resolved)
         meta = self._store.get_company_facts(resolved)
         stored_obs = self._store.list_financial_observations(resolved)
+        degraded_stages: list[str] = []
 
         sec_obs: list[dict[str, Any]] = []
         accn_rows = self._store.conn.execute(
@@ -620,15 +621,26 @@ class FilingsService:
                     if pe[:4].isdigit():
                         annual_doc_by_year.setdefault(int(pe[:4]), did)
 
-        if meta is not None and self._cas.has(str(meta["facts_sha256"])):
-            facts_json = json.loads(self._cas.get_bytes(str(meta["facts_sha256"])).decode("utf-8"))
-            sec_obs = extract_sec_observations(
-                facts_json,
-                source_key=resolved,
-                fy_end_month=company.fy_end_month if company else 12,
-                period_scheme=company.period_scheme if company else "calendar-q",
-                doc_id_by_accn=doc_id_by_accn,
-            )
+        if meta is not None:
+            facts_sha = str(meta["facts_sha256"])
+            if not self._cas.has(facts_sha):
+                degraded_stages.append("facts_missing_cas")
+            else:
+                try:
+                    facts_json = json.loads(self._cas.get_bytes(facts_sha).decode("utf-8"))
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to decode company facts from CAS for %s (%s)", resolved, facts_sha
+                    )
+                    degraded_stages.append("facts_missing_cas")
+                else:
+                    sec_obs = extract_sec_observations(
+                        facts_json,
+                        source_key=resolved,
+                        fy_end_month=company.fy_end_month if company else 12,
+                        period_scheme=company.period_scheme if company else "calendar-q",
+                        doc_id_by_accn=doc_id_by_accn,
+                    )
 
         # When SEC companyfacts are freshly extracted from CAS, prefer them over previously
         # persisted `sec_xbrl` rows so legacy unlinked or TTM-polluted rows cannot shadow them.
@@ -660,7 +672,7 @@ class FilingsService:
         receipts = read_receipts(self._store, resolved)
         all_obs, withheld = qualify_observations([*filtered_stored, *sec_obs], receipts=receipts)
         if not all_obs:
-            return {
+            empty_payload: dict[str, Any] = {
                 "source_key": resolved,
                 "ticker": company.ticker if company else "",
                 "name": company.name if company else resolved,
@@ -674,6 +686,9 @@ class FilingsService:
                 "derived_rows": [],
                 "checks": [],
             }
+            if degraded_stages:
+                empty_payload["degraded_stages"] = sorted(set(degraded_stages))
+            return empty_payload
 
         from filings_library.financials import (
             detect_template_kind,
@@ -705,11 +720,14 @@ class FilingsService:
                 trees: list[dict[str, Any]] = []
                 for mr in meta_rows:
                     sha = str(mr.get("tree_sha256") or "")
-                    if sha and self._cas.has(sha):
-                        try:
-                            trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
-                        except Exception:
-                            continue
+                    if not sha or not self._cas.has(sha):
+                        degraded_stages.append("statement_tree_missing_cas")
+                        continue
+                    try:
+                        trees.append(json.loads(self._cas.get_bytes(sha).decode("utf-8")))
+                    except Exception:
+                        degraded_stages.append("statement_tree_decode")
+                        continue
                 if trees:
                     bs_annual = stitch_as_reported_statement(
                         trees,
@@ -852,6 +870,7 @@ class FilingsService:
                     )
             except Exception:
                 logging.getLogger(__name__).exception("Bank equity unavailable for %s", resolved)
+                degraded_stages.append("bank_tree_enrichment")
                 bank_bs_bridge = None
 
         ordinary_income = None
@@ -931,7 +950,7 @@ class FilingsService:
                     detail="CET1 less requirement only. Other capital tiers have not been reconciled.",
                 )
             reconcile_capital_rows(stmts)
-        return {
+        payload: dict[str, Any] = {
             "source_key": resolved,
             "ticker": company.ticker if company else "",
             "name": company.name if company else resolved,
@@ -949,6 +968,9 @@ class FilingsService:
                 max_periods=bounded_periods,
             ),
         }
+        if degraded_stages:
+            payload["degraded_stages"] = sorted(set(degraded_stages))
+        return payload
 
     def _releases_after(self, source_key: str, period_end: str) -> list[dict[str, str]]:
         """The issuer's results releases of the weeks after a quarter's end, first one first.
@@ -1020,27 +1042,51 @@ class FilingsService:
 
         return await self._run_db(_query)
 
+    def compute_bank_line_sync(self, source_key: str) -> dict[str, Any] | None:
+        """Strict bank comparison inputs; raises on calculation or degraded-stage errors."""
+        stmts = self.statements_sync(
+            {source_key}, source_key, periodicity="combined", max_periods=8
+        )
+        degraded = stmts.get("degraded_stages")
+        if degraded:
+            raise RuntimeError(f"degraded bank statements for {source_key}: {','.join(degraded)}")
+        return bank_line(stmts)
+
     def bank_line_sync(self, source_key: str) -> dict[str, Any] | None:
         """One company's inputs for the bank comparison; `None` when it is no bank or has no figures."""
         try:
-            return bank_line(
-                self.statements_sync(
-                    {source_key}, source_key, periodicity="combined", max_periods=8
-                )
-            )
+            return self.compute_bank_line_sync(source_key)
         except Exception:
             logging.getLogger(__name__).exception("bank comparison unavailable for %s", source_key)
             return None
 
-    async def bank_comparison(self, person: str) -> list[dict[str, Any]]:
-        """Comparison inputs of every bank `person` follows and of every peer, marked which is which."""
+    async def bank_comparison_report(self, person: str) -> dict[str, Any]:
+        """Comparison inputs of followed and peer banks plus scope-split incomplete keys."""
         readable = await self._readable_keys(person)
 
-        def _query() -> list[dict[str, Any]]:
-            lines = bank_lines(self._store, readable, self.bank_line_sync)
-            return [{**line, "followed": line["source_key"] in readable.followed} for line in lines]
+        def _query() -> dict[str, Any]:
+            lines, incomplete = bank_lines_checked(
+                self._store, readable, self.compute_bank_line_sync
+            )
+            banks = [
+                {**line, "followed": line["source_key"] in readable.followed} for line in lines
+            ]
+            incomplete_followed = sorted(k for k in incomplete if k in readable.followed)
+            incomplete_peers = sorted(k for k in incomplete if k not in readable.followed)
+            incomplete_keys = sorted(set(incomplete_followed) | set(incomplete_peers))
+            return {
+                "banks": banks,
+                "incomplete_followed": incomplete_followed,
+                "incomplete_peers": incomplete_peers,
+                "incomplete_keys": incomplete_keys,
+            }
 
         return await self._run_db(_query)
+
+    async def bank_comparison(self, person: str) -> list[dict[str, Any]]:
+        """Comparison inputs of every bank `person` follows and of every peer, marked which is which."""
+        report = await self.bank_comparison_report(person)
+        return list(report["banks"])
 
     async def export_financials_xlsx(
         self,

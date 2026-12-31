@@ -44,6 +44,25 @@ def _open_store_and_cas(data_dir: Path | str) -> tuple[FilingsStore, ContentAddr
     return store, cas
 
 
+def _open_readonly_store_and_cas(
+    data_dir: Path | str,
+) -> tuple[FilingsStore, ContentAddressedStore]:
+    root = Path(data_dir)
+    db_path = root / DB_FILENAME
+    if not db_path.is_file():
+        raise FileNotFoundError(
+            f"Filings database not found at {db_path}; "
+            "run 'filings-library init' or 'filings-library sync' first"
+        )
+    store = FilingsStore.open_readonly(db_path)
+    try:
+        cas = ContentAddressedStore(root, readonly=True)
+    except Exception:
+        store.close()
+        raise
+    return store, cas
+
+
 def _build_targets_client(args: argparse.Namespace) -> LibraryTargetsClient:
     targets_url = getattr(args, "targets_url", None) or os.environ.get("FILINGS_TARGETS_URL", "")
     if not targets_url:
@@ -177,6 +196,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Multi-user company financial filings library CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Initialize filings.sqlite3 and CAS directory")
+    _add_common_data_args(p_init)
+    p_init.add_argument("--json", action="store_true", dest="as_json")
 
     # sync
     p_sync = sub.add_parser("sync", help="Run one bounded sync pass against targets hub")
@@ -457,6 +481,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    store, cas = _open_store_and_cas(args.data_dir)
+    try:
+        payload = {
+            "data_dir": str(Path(args.data_dir)),
+            "db_path": str(store.db_path),
+            "cas_dir": str(cas.objects_dir),
+            "schema_version": store.schema_version(),
+        }
+        _print_output(
+            payload,
+            as_json=args.as_json,
+            text_formatter=lambda d: (
+                f"Initialized filings store at {d['db_path']} (schema v{d['schema_version']})"
+            ),
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_sync(args: argparse.Namespace) -> int:
     store, cas = _open_store_and_cas(args.data_dir)
     try:
@@ -502,7 +547,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
-    store, cas = _open_store_and_cas(args.data_dir)
+    store, cas = _open_readonly_store_and_cas(args.data_dir)
     try:
         resolver, person = _build_scope_resolver(args, store)
         svc = FilingsService(store, cas, resolver)
@@ -523,7 +568,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 
 def _cmd_read(args: argparse.Namespace) -> int:
-    store, cas = _open_store_and_cas(args.data_dir)
+    store, cas = _open_readonly_store_and_cas(args.data_dir)
     try:
         resolver, person = _build_scope_resolver(args, store)
         svc = FilingsService(store, cas, resolver)
@@ -543,7 +588,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
 
 
 def _cmd_facts(args: argparse.Namespace) -> int:
-    store, cas = _open_store_and_cas(args.data_dir)
+    store, cas = _open_readonly_store_and_cas(args.data_dir)
     try:
         resolver, person = _build_scope_resolver(args, store)
         svc = FilingsService(store, cas, resolver)
@@ -562,7 +607,7 @@ def _cmd_facts(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    store, cas = _open_store_and_cas(args.data_dir)
+    store, cas = _open_readonly_store_and_cas(args.data_dir)
     try:
         resolver, person = _build_scope_resolver(args, store)
         svc = FilingsService(store, cas, resolver)
@@ -574,7 +619,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_md(args: argparse.Namespace) -> int:
-    store, cas = _open_store_and_cas(args.data_dir)
+    store, cas = _open_readonly_store_and_cas(args.data_dir)
     try:
         written = export_markdown(store, cas, args.out_dir)
         payload = {"exported": len(written), "files": [str(p) for p in written]}
@@ -604,78 +649,57 @@ def _cmd_rebuild_fts(args: argparse.Namespace) -> int:
 
 
 def _cmd_backfill_capital_returns(args: argparse.Namespace) -> int:
-    from filings_library.capital_returns import (
-        extract_buyback_events,
-        extract_dividend_declarations,
-        is_us_domestic_issuer,
-    )
+    from filings_library.capital_returns import extract_capital_returns_for_company
 
     store, _cas = _open_store_and_cas(args.data_dir)
     try:
-        clauses = [
-            "(form_family IN ('current_report', 'results_release') OR form_type LIKE '6-K%')"
-        ]
-        params: list[Any] = []
+        rebuild = bool(getattr(args, "rebuild", False))
         if args.source_key:
-            clauses.append("source_key = ?")
-            params.append(str(args.source_key))
-        rows = store.conn.execute(
-            f"""
-            SELECT document_id, source_key, form_type, form_family, title,
-                   filing_date, source_url, source_sha256
-            FROM documents
-            WHERE {" AND ".join(clauses)}
-            ORDER BY source_key ASC,
-                     CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END ASC,
-                     document_id ASC
-            """,
-            params,
-        ).fetchall()
-
-        if getattr(args, "rebuild", False) and not args.dry_run:
-            with store.conn:
-                if args.source_key:
-                    store.conn.execute(
-                        "DELETE FROM dividend_declarations WHERE source_key = ?",
-                        (str(args.source_key),),
+            target_source_keys = [str(args.source_key)]
+        else:
+            key_set = {
+                str(r["source_key"])
+                for r in store.conn.execute(
+                    """
+                    SELECT DISTINCT source_key
+                    FROM documents
+                    WHERE (form_family IN ('current_report', 'results_release') OR form_type LIKE '6-K%')
+                    """
+                ).fetchall()
+            }
+            if rebuild:
+                for table in ("dividend_declarations", "buyback_events"):
+                    key_set.update(
+                        str(r["source_key"])
+                        for r in store.conn.execute(
+                            f"SELECT DISTINCT source_key FROM {table}"
+                        ).fetchall()
                     )
-                    store.conn.execute(
-                        "DELETE FROM buyback_events WHERE source_key = ?",
-                        (str(args.source_key),),
-                    )
-                else:
-                    store.conn.execute("DELETE FROM dividend_declarations")
-                    store.conn.execute("DELETE FROM buyback_events")
+            target_source_keys = sorted(key_set)
 
-        company_cache: dict[str, Any] = {}
         docs_scanned = 0
         dividends_extracted = 0
         buybacks_extracted = 0
         dividends_stored = 0
         buybacks_stored = 0
 
-        for row in rows:
-            docs_scanned += 1
-            doc_id = str(row["document_id"])
-            sk = str(row["source_key"])
-            if sk not in company_cache:
-                company_cache[sk] = store.get_company(sk)
-            company = company_cache[sk]
-            sections = store.get_sections(doc_id)
-            markdown = "\n\n".join(s.markdown for s in sections)
-            if not markdown.strip():
-                continue
-            doc_meta = dict(row)
-            is_us = is_us_domestic_issuer(company, form_type=str(row["form_type"] or ""))
-            divs = extract_dividend_declarations(doc_meta, markdown, is_us_issuer=is_us)
-            bbs = extract_buyback_events(doc_meta, markdown)
-            dividends_extracted += len(divs)
-            buybacks_extracted += len(bbs)
+        for sk in target_source_keys:
+            issuer_docs, issuer_divs, issuer_bbs = extract_capital_returns_for_company(store, sk)
+            docs_scanned += issuer_docs
+            dividends_extracted += len(issuer_divs)
+            buybacks_extracted += len(issuer_bbs)
             if not args.dry_run:
-                if divs:
-                    dividends_stored += store.upsert_dividend_declarations(divs)
-                if bbs:
-                    buybacks_stored += store.upsert_buyback_events(bbs)
+                if rebuild:
+                    div_w, bb_w = store.replace_capital_returns(
+                        sk, dividends=issuer_divs, buybacks=issuer_bbs
+                    )
+                    dividends_stored += div_w
+                    buybacks_stored += bb_w
+                else:
+                    if issuer_divs:
+                        dividends_stored += store.upsert_dividend_declarations(issuer_divs)
+                    if issuer_bbs:
+                        buybacks_stored += store.upsert_buyback_events(issuer_bbs)
 
         payload = {
             "dry_run": bool(args.dry_run),
@@ -924,7 +948,7 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    store, cas = _open_store_and_cas(args.data_dir)
+    store, cas = _open_readonly_store_and_cas(args.data_dir)
     try:
         resolver = TargetsScopeResolver(_build_targets_client(args))
         svc = FilingsService(store, cas, resolver)
@@ -1201,6 +1225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     dispatch = {
+        "init": _cmd_init,
         "sync": _cmd_sync,
         "search": _cmd_search,
         "read": _cmd_read,

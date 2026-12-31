@@ -117,7 +117,11 @@ def _range_zip_handler(zip_bytes: bytes):
             start_s, end_s = rng[6:].split("-", 1)
             start = int(start_s)
             end = int(end_s)
-            return httpx.Response(206, content=zip_bytes[start : end + 1])
+            return httpx.Response(
+                206,
+                headers={"Content-Range": f"bytes {start}-{end}/{len(zip_bytes)}"},
+                content=zip_bytes[start : end + 1],
+            )
         return httpx.Response(200, content=zip_bytes)
 
     return _handle

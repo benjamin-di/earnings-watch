@@ -23,7 +23,7 @@ from filings_library.adapters.earnings_watch import EarningsWatchAdapter, is_dir
 from filings_library.adapters.esef_xbrl import EsefXbrlAdapter
 from filings_library.adapters.hkexnews import HkexnewsAdapter
 from filings_library.adapters.sec_edgar import SecEdgarAdapter
-from filings_library.bank_snapshot import stale_bank_snapshots, write_bank_snapshot
+from filings_library.bank_snapshot import refresh_bank_snapshot, stale_bank_snapshots
 from filings_library.cas import ContentAddressedStore, SymlinkRejectedError
 from filings_library.extractor.app import MAX_EXTRACT_BYTES, ExtractorClient
 from filings_library.models import (
@@ -47,6 +47,8 @@ from filings_library.tls_aia import build_aia_ssl_context, is_missing_issuer_ssl
 from filings_library.transcribe import (
     ASR_FORM_TYPE,
     TranscriptionBusyError,
+    TranscriptionError,
+    UnsupportedHlsStreamError,
     normalize_audio_to_wav,
     normalize_stream_to_wav,
     parse_parakeet_segments,
@@ -360,64 +362,308 @@ _WEBCAST_LINK = "webcast-bookmark"
 _REPORT_LINK = "report-link"
 
 
+class _QuotaRollback(Exception):
+    """Sentinel raised inside `store.transaction()` to roll back eviction/writes on quota rejection."""
+
+
+def _can_evict_routine_reports(
+    form_family: FormFamily,
+    title: str,
+    period_end: str | None,
+    filing_date: str,
+    ref_date: date,
+) -> bool:
+    """Return True if this filing is periodic (or a protected Pillar 3 report) and may evict routine reports."""
+    if form_family != FormFamily.CURRENT_REPORT:
+        return True
+    protected, _when = current_report_priority(title, period_end, filing_date, ref_date)
+    return protected
+
+
+def _early_quota_allows(
+    store: FilingsStore,
+    *,
+    additional_bytes: int,
+    source_key: str,
+    global_cap_bytes: int,
+    per_issuer_cap_bytes: int,
+    per_issuer_max_docs: int,
+    cas_bytes: int,
+    can_evict: bool,
+    existing_doc: DocumentRecord | None,
+    ref_date: date,
+    exclude_document_ids: Collection[str] = (),
+) -> bool:
+    """Pre-download / pre-persist byte check that allows replacements fitting after victim eviction."""
+    global_usage = store.storage_usage()["total_bytes"]
+    effective_global = max(global_usage, cas_bytes)
+    if effective_global + additional_bytes > global_cap_bytes:
+        return False
+
+    issuer_usage = store.storage_usage(source_key)["total_bytes"]
+    if existing_doc is not None:
+        # In-place upgrade replaces the existing row's tracked source_bytes (and possibly its artifact).
+        adjusted_issuer = max(0, issuer_usage - existing_doc.source_bytes)
+        return adjusted_issuer + additional_bytes <= per_issuer_cap_bytes
+
+    if can_evict and store.count_documents_for_issuer(source_key) >= per_issuer_max_docs:
+        freed = store.oldest_evictable_current_report_bytes(
+            source_key, today=ref_date, exclude_document_ids=exclude_document_ids
+        )
+        adjusted_issuer = max(0, issuer_usage - freed)
+        return adjusted_issuer + additional_bytes <= per_issuer_cap_bytes
+
+    return issuer_usage + additional_bytes <= per_issuer_cap_bytes
+
+
+def _admit_and_persist_document(
+    *,
+    store: FilingsStore,
+    cas: ContentAddressedStore,
+    doc_record: DocumentRecord,
+    sections: Sequence[ExtractedSection],
+    artifacts: Sequence[tuple[str, ArtifactKind | str, str, str, str, int]],
+    cfg: SyncConfig,
+    global_cap_bytes: int,
+    ref_date: date,
+    cas_blobs: Sequence[bytes] = (),
+    warnings: Sequence[str] = (),
+    base_form_type: str | None = None,
+    check_url_dedup: bool = True,
+    check_sha256_dedup: bool = True,
+    supersede_webcast_stub: bool = False,
+    check_official_transcript: bool = False,
+    allow_link_upgrade: bool = False,
+) -> str:
+    """Atomically recheck dedup/supersession, evict at most one routine victim if needed,
+    persist artifacts/document/sections, and enforce final global + per-issuer quotas.
+
+    Returns `"ingested"` or `"existing"`. Raises `_QuotaRollback` (rolling back all writes
+    and any eviction) if capacity or byte quotas are exceeded.
+    """
+    source_key = doc_record.source_key
+    with store.transaction():
+        if check_official_transcript and store.has_official_transcript(
+            source_key=source_key,
+            period_end=doc_record.period_end,
+            filing_date=doc_record.filing_date,
+        ):
+            return "existing"
+
+        existing_doc = store.get_document_by_external_id(
+            source_key, doc_record.adapter, doc_record.external_id
+        )
+        if existing_doc is not None:
+            is_allowed_link_upgrade = (
+                allow_link_upgrade
+                and existing_doc.converter_id == _REPORT_LINK
+                and doc_record.converter_id not in (_REPORT_LINK, _WEBCAST_LINK)
+            )
+            if not is_allowed_link_upgrade:
+                return "existing"
+        else:
+            if check_url_dedup and store.has_document_by_url(source_key, doc_record.source_url):
+                return "existing"
+            if check_sha256_dedup and store.has_document_by_sha256(
+                source_key, doc_record.source_sha256
+            ):
+                return "existing"
+
+        supersedes_id = doc_record.supersedes_document_id
+        if supersedes_id is None:
+            if doc_record.is_amendment and base_form_type:
+                supersedes_id = store.find_superseded_document_id(
+                    source_key=source_key,
+                    base_form_type=base_form_type,
+                    period_end=doc_record.period_end,
+                    before_filing_date=doc_record.filing_date,
+                )
+            elif doc_record.form_family == FormFamily.TRANSCRIPT and doc_record.form_type not in {
+                ASR_FORM_TYPE,
+                "prepared_remarks",
+            }:
+                supersedes_id = store.find_asr_transcript_to_supersede(
+                    source_key=source_key,
+                    period_end=doc_record.period_end,
+                    filing_date=doc_record.filing_date,
+                )
+
+        stub_id: str | None = None
+        if supersede_webcast_stub:
+            stub_id = store.find_webcast_stub_by_url(
+                source_key, doc_record.source_url, exclude_document_id=doc_record.document_id
+            )
+
+        global_tracked_before = store.storage_usage()["total_bytes"]
+        if (
+            existing_doc is None
+            and store.count_documents_for_issuer(source_key) >= cfg.per_issuer_max_docs
+        ):
+            can_evict = _can_evict_routine_reports(
+                doc_record.form_family,
+                doc_record.title,
+                doc_record.period_end,
+                doc_record.filing_date,
+                ref_date,
+            )
+            if not can_evict:
+                raise _QuotaRollback(f"Per-issuer document cap reached for {source_key}")
+            exclude_ids: set[str] = set()
+            if supersedes_id:
+                exclude_ids.add(supersedes_id)
+            if stub_id:
+                exclude_ids.add(stub_id)
+            evicted = store.evict_oldest_current_reports(
+                source_key,
+                limit=1,
+                today=ref_date,
+                exclude_document_ids=exclude_ids,
+            )
+            if (
+                evicted == 0
+                or store.count_documents_for_issuer(source_key) >= cfg.per_issuer_max_docs
+            ):
+                raise _QuotaRollback(f"No eligible routine victim to evict for {source_key}")
+        global_tracked_after_evict = store.storage_usage()["total_bytes"]
+        evicted_tracked_bytes = max(0, global_tracked_before - global_tracked_after_evict)
+
+        final_doc = (
+            doc_record.model_copy(update={"supersedes_document_id": supersedes_id})
+            if supersedes_id != doc_record.supersedes_document_id
+            else doc_record
+        )
+        for src_sha, art_kind, conv_id, conv_ver, art_sha, byte_size in artifacts:
+            store.put_artifact(
+                source_sha256=src_sha,
+                kind=art_kind,
+                converter_id=conv_id,
+                converter_version=conv_ver,
+                artifact_sha256=art_sha,
+                byte_size=byte_size,
+            )
+        store.upsert_document(final_doc)
+        store.replace_sections(final_doc.document_id, sections)
+        if warnings:
+            store.set_document_warnings(final_doc.document_id, warnings)
+        if stub_id is not None:
+            store.mark_superseded(stub_id, final_doc.document_id)
+
+        issuer_used_after = store.storage_usage(source_key)["total_bytes"]
+        global_tracked_after = store.storage_usage()["total_bytes"]
+        pending_cas_bytes = 0
+        seen_blob_shas: set[str] = set()
+        for blob in cas_blobs:
+            blob_sha = hashlib.sha256(blob).hexdigest()
+            if blob_sha not in seen_blob_shas and not cas.has(blob_sha):
+                seen_blob_shas.add(blob_sha)
+                pending_cas_bytes += len(blob)
+        cas_bytes_after = cas.total_bytes() + pending_cas_bytes
+        # Evicted DB rows do not reclaim CAS bytes on disk; never credit them globally.
+        effective_global = max(global_tracked_after + evicted_tracked_bytes, cas_bytes_after)
+        if effective_global > global_cap_bytes:
+            raise _QuotaRollback(
+                f"Global storage cap exceeded: {effective_global} > {global_cap_bytes}"
+            )
+        if issuer_used_after > cfg.per_issuer_cap_bytes:
+            raise _QuotaRollback(
+                f"Per-issuer storage cap exceeded for {source_key}: "
+                f"{issuer_used_after} > {cfg.per_issuer_cap_bytes}"
+            )
+        # Write CAS blobs only after admission & quota checks pass, before SQLite commits.
+        for blob in cas_blobs:
+            cas.put_bytes(blob)
+    return "ingested"
+
+
 def _store_link(
     store: FilingsStore,
     cas: ContentAddressedStore,
     cand: FilingCandidate,
     kind: str,
     words: str,
-) -> None:
-    """Store where a document is instead of the document."""
+    *,
+    cfg: SyncConfig,
+    global_cap_bytes: int,
+    ref_date: date,
+) -> str:
+    """Store where a document is instead of the document, under transactional admission."""
     doc_id = _make_document_id(cand.source_key, str(cand.adapter), cand.external_id)
     md_text = f"## {cand.title}\n\n{words}: [{cand.source_url}]({cand.source_url})\n"
     md_bytes = md_text.encode("utf-8")
-    md_sha256 = cas.put_bytes(md_bytes)
+    existing_doc = store.get_document_by_external_id(
+        cand.source_key, cand.adapter, cand.external_id
+    )
+    if existing_doc is not None:
+        return "existing"
+    can_evict = _can_evict_routine_reports(
+        cand.form_family, cand.title, cand.period_end, cand.filing_date, ref_date
+    )
+    if not _early_quota_allows(
+        store,
+        additional_bytes=len(md_bytes),
+        source_key=cand.source_key,
+        global_cap_bytes=global_cap_bytes,
+        per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
+        per_issuer_max_docs=cfg.per_issuer_max_docs,
+        cas_bytes=cas.total_bytes(),
+        can_evict=can_evict,
+        existing_doc=existing_doc,
+        ref_date=ref_date,
+    ):
+        raise _QuotaRollback(f"Storage quota exceeded for link {cand.external_id}")
+    md_sha256 = hashlib.sha256(md_bytes).hexdigest()
     link_sha256 = hashlib.sha256(cand.source_url.encode("utf-8")).hexdigest()
-    with store.transaction():
-        store.put_artifact(
-            source_sha256=link_sha256,
-            kind=ArtifactKind.MARKDOWN,
-            converter_id=kind,
-            converter_version="1.0.0",
-            artifact_sha256=md_sha256,
-            byte_size=len(md_bytes),
-        )
-        store.upsert_document(
-            DocumentRecord(
-                document_id=doc_id,
-                source_key=cand.source_key,
-                adapter=cand.adapter,
-                external_id=cand.external_id,
-                form_type=cand.form_type,
-                form_family=cand.form_family,
+    doc_record = DocumentRecord(
+        document_id=doc_id,
+        source_key=cand.source_key,
+        adapter=cand.adapter,
+        external_id=cand.external_id,
+        form_type=cand.form_type,
+        form_family=cand.form_family,
+        title=cand.title,
+        filing_date=cand.filing_date,
+        period_end=cand.period_end,
+        language=cand.language,
+        source_url=cand.source_url,
+        source_sha256=link_sha256,
+        source_mime="text/html",
+        source_bytes=len(md_bytes),
+        refetchable=False,
+        is_amendment=cand.is_amendment,
+        converter_id=kind,
+        converter_version="1.0.0",
+        markdown_sha256=md_sha256,
+        page_count=None,
+    )
+    return _admit_and_persist_document(
+        store=store,
+        cas=cas,
+        doc_record=doc_record,
+        sections=[
+            ExtractedSection(
+                locator="section:webcast" if kind == _WEBCAST_LINK else "section:document",
                 title=cand.title,
-                filing_date=cand.filing_date,
-                period_end=cand.period_end,
-                language=cand.language,
-                source_url=cand.source_url,
-                source_sha256=link_sha256,
-                source_mime="text/html",
-                source_bytes=len(md_bytes),
-                refetchable=False,
-                is_amendment=cand.is_amendment,
-                converter_id=kind,
-                converter_version="1.0.0",
-                markdown_sha256=md_sha256,
-                page_count=None,
+                ordinal=0,
+                markdown=md_text,
+                ocr_used=False,
             )
-        )
-        store.replace_sections(
-            doc_id,
-            [
-                ExtractedSection(
-                    locator="section:webcast" if kind == _WEBCAST_LINK else "section:document",
-                    title=cand.title,
-                    ordinal=0,
-                    markdown=md_text,
-                    ocr_used=False,
-                )
-            ],
-        )
+        ],
+        artifacts=[
+            (
+                link_sha256,
+                ArtifactKind.MARKDOWN,
+                kind,
+                "1.0.0",
+                md_sha256,
+                len(md_bytes),
+            )
+        ],
+        cfg=cfg,
+        global_cap_bytes=global_cap_bytes,
+        ref_date=ref_date,
+        cas_blobs=(md_bytes,),
+        base_form_type=cand.base_form_type,
+    )
 
 
 def _rest_key(cand: FilingCandidate) -> str:
@@ -464,6 +710,16 @@ def _sanitize_path_component(value: str, *, fallback: str) -> str:
     if not cleaned or cleaned in {".", ".."}:
         return fallback
     return cleaned
+
+
+def _sanitize_media_download_error(media_url: str, exc: Exception) -> TranscriptionError:
+    """Return a sanitized TranscriptionError preserving only host, HTTP status, and error class."""
+    host = (urlparse(media_url).hostname or "<unknown>").lower()
+    if isinstance(exc, httpx.HTTPStatusError):
+        return TranscriptionError(
+            f"Webcast media HTTP {exc.response.status_code} from {host} ({type(exc).__name__})"
+        )
+    return TranscriptionError(f"Webcast media download failed from {host} ({type(exc).__name__})")
 
 
 async def _download_bytes(
@@ -573,7 +829,10 @@ async def _drain_audio_transcriptions(
     url_resolver: HostResolver | None,
     transcriber: Callable[[bytes, str], Awaitable[tuple[bytes, ExtractedDocument]]] | None,
     followed: Collection[str],
+    today: date | None = None,
 ) -> None:
+    ref_date = today or date.today()
+
     def _is_transcribable(url: str) -> bool:
         return is_direct_audio_url(url) or (
             cfg.enable_webcast_asr and is_resolvable_webcast_url(url)
@@ -588,9 +847,10 @@ async def _drain_audio_transcriptions(
 
     attempted = 0
     leased = 0
+    seen_job_ids: set[int] = set()
     max_leases = max(cfg.max_transcriptions_per_sync * 20, 50)
     while attempted < cfg.max_transcriptions_per_sync and leased < max_leases:
-        job = store.lease_job("filings-worker-asr", lease_seconds=1800)
+        job = store.lease_job("filings-worker-asr", lease_seconds=1800, exclude_ids=seen_job_ids)
         if job is None:
             break
         if job["kind"] != "audio_transcribe":
@@ -600,6 +860,7 @@ async def _drain_audio_transcriptions(
                 (job["id"],),
             )
             break
+        seen_job_ids.add(int(job["id"]))
         leased += 1
         payload = job["payload"]
         source_key = str(payload["source_key"])
@@ -621,15 +882,18 @@ async def _drain_audio_transcriptions(
 
             if is_direct_audio_url(source_url):
                 attempted += 1
-                raw_bytes, fetched_mime = await _download_bytes(
-                    source_url,
-                    sec_user_agent=cfg.sec_user_agent,
-                    transport=download_transport,
-                    timeout=max(cfg.download_timeout, 180.0),
-                    max_bytes=cfg.max_download_bytes,
-                    allowed_hosts=None,
-                    resolver=url_resolver,
-                )
+                try:
+                    raw_bytes, fetched_mime = await _download_bytes(
+                        source_url,
+                        sec_user_agent=cfg.sec_user_agent,
+                        transport=download_transport,
+                        timeout=max(cfg.download_timeout, 180.0),
+                        max_bytes=cfg.max_download_bytes,
+                        allowed_hosts=None,
+                        resolver=url_resolver,
+                    )
+                except Exception as exc:
+                    raise _sanitize_media_download_error(source_url, exc) from exc
                 audio_sha256 = hashlib.sha256(raw_bytes).hexdigest()
                 source_bytes = len(raw_bytes)
                 if transcriber is not None:
@@ -645,7 +909,7 @@ async def _drain_audio_transcriptions(
                         prefix="filings-asr-", dir=scratch_dir
                     ) as tmpdir:
                         tdir = Path(tmpdir)
-                        raw_path = tdir / (_filename_from_url(source_url) or "audio.bin")
+                        raw_path = tdir / "input.media"
                         wav_path = tdir / "audio.wav"
                         out_json = tdir / "segments.json"
                         raw_path.write_bytes(raw_bytes)
@@ -696,9 +960,37 @@ async def _drain_audio_transcriptions(
                         tdir = Path(tmpdir)
                         wav_path = tdir / "audio.wav"
                         out_json = tdir / "segments.json"
-                        await normalize_stream_to_wav(resolved.media_url, wav_path)
-                        audio_sha256 = _sha256_file(wav_path)
-                        source_bytes = wav_path.stat().st_size
+                        if resolved.is_hls:
+                            await normalize_stream_to_wav(
+                                resolved.media_url,
+                                wav_path,
+                                transport=download_transport,
+                                resolver=url_resolver,
+                            )
+                            audio_sha256 = _sha256_file(wav_path)
+                            source_bytes = wav_path.stat().st_size
+                        else:
+                            try:
+                                raw_bytes, resolved_mime = await _download_bytes(
+                                    resolved.media_url,
+                                    sec_user_agent=cfg.sec_user_agent,
+                                    transport=download_transport,
+                                    timeout=max(cfg.download_timeout, 180.0),
+                                    max_bytes=cfg.max_download_bytes,
+                                    allowed_hosts=None,
+                                    resolver=url_resolver,
+                                )
+                            except Exception as exc:
+                                raise _sanitize_media_download_error(
+                                    resolved.media_url, exc
+                                ) from exc
+                            if resolved_mime:
+                                fetched_mime = resolved_mime
+                            raw_path = tdir / "input.media"
+                            raw_path.write_bytes(raw_bytes)
+                            await normalize_audio_to_wav(raw_path, wav_path)
+                            audio_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                            source_bytes = len(raw_bytes)
                         prov = await run_remote_parakeet(
                             wav_path, out_json, command=ssh_parakeet_command(ssh_cfg)
                         )
@@ -710,21 +1002,28 @@ async def _drain_audio_transcriptions(
                         )
 
             md_bytes = extracted.markdown.encode("utf-8")
-            quota = store.check_quota(
-                len(asr_json_bytes) + len(md_bytes),
+            existing_asr = store.get_document_by_external_id(
+                source_key, SourceAdapter.EARNINGS_WATCH, external_id
+            )
+            if not _early_quota_allows(
+                store,
+                additional_bytes=len(asr_json_bytes) + len(md_bytes),
                 source_key=source_key,
                 global_cap_bytes=cfg.global_cap_bytes,
                 per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
+                per_issuer_max_docs=cfg.per_issuer_max_docs,
                 cas_bytes=cas.total_bytes(),
-            )
-            if not quota.allowed:
-                store.fail_job(job["id"], quota.reason or "quota_exceeded")
+                can_evict=True,
+                existing_doc=existing_asr,
+                ref_date=ref_date,
+            ):
+                store.fail_job(job["id"], "quota_exceeded")
                 result.documents_skipped_quota += 1
                 continue
 
-            # Discard raw audio; persist immutable raw ASR JSON + Markdown in CAS
-            asr_sha256 = cas.put_bytes(asr_json_bytes)
-            md_sha256 = cas.put_bytes(md_bytes)
+            # Discard raw audio; hash raw ASR JSON + Markdown and write to CAS on admission.
+            asr_sha256 = hashlib.sha256(asr_json_bytes).hexdigest()
+            md_sha256 = hashlib.sha256(md_bytes).hexdigest()
             doc_id = _make_document_id(source_key, str(SourceAdapter.EARNINGS_WATCH), external_id)
             doc_record = DocumentRecord(
                 document_id=doc_id,
@@ -749,30 +1048,46 @@ async def _drain_audio_transcriptions(
                 markdown_sha256=md_sha256,
                 page_count=None,
             )
-            with store.transaction():
-                store.put_artifact(
-                    source_sha256=audio_sha256,
-                    kind=ArtifactKind.ASR_JSON,
-                    converter_id=extracted.converter_id,
-                    converter_version=extracted.converter_version,
-                    artifact_sha256=asr_sha256,
-                    byte_size=len(asr_json_bytes),
+            try:
+                outcome = _admit_and_persist_document(
+                    store=store,
+                    cas=cas,
+                    doc_record=doc_record,
+                    sections=extracted.sections,
+                    artifacts=[
+                        (
+                            audio_sha256,
+                            ArtifactKind.ASR_JSON,
+                            extracted.converter_id,
+                            extracted.converter_version,
+                            asr_sha256,
+                            len(asr_json_bytes),
+                        ),
+                        (
+                            audio_sha256,
+                            ArtifactKind.MARKDOWN,
+                            extracted.converter_id,
+                            extracted.converter_version,
+                            md_sha256,
+                            len(md_bytes),
+                        ),
+                    ],
+                    cfg=cfg,
+                    global_cap_bytes=cfg.global_cap_bytes,
+                    ref_date=ref_date,
+                    cas_blobs=(asr_json_bytes, md_bytes),
+                    check_url_dedup=False,
+                    check_sha256_dedup=False,
+                    supersede_webcast_stub=True,
+                    check_official_transcript=True,
                 )
-                store.put_artifact(
-                    source_sha256=audio_sha256,
-                    kind=ArtifactKind.MARKDOWN,
-                    converter_id=extracted.converter_id,
-                    converter_version=extracted.converter_version,
-                    artifact_sha256=md_sha256,
-                    byte_size=len(md_bytes),
-                )
-                store.upsert_document(doc_record)
-                store.replace_sections(doc_id, extracted.sections)
-                stub_id = store.find_webcast_stub_by_url(
-                    source_key, source_url, exclude_document_id=doc_id
-                )
-                if stub_id is not None:
-                    store.mark_superseded(stub_id, doc_id)
+            except _QuotaRollback as exc:
+                store.fail_job(job["id"], str(exc))
+                result.documents_skipped_quota += 1
+                continue
+            if outcome == "existing":
+                store.complete_job(job["id"], note="skipped: official transcript already exists")
+                continue
             store.complete_job(job["id"])
             result.transcriptions_completed += 1
             result.documents_ingested += 1
@@ -784,6 +1099,9 @@ async def _drain_audio_transcriptions(
             )
             store.conn.commit()
             break
+        except UnsupportedHlsStreamError as exc:
+            store.complete_job(job["id"], note=f"UnsupportedHlsStreamError: {exc}")
+            continue
         except Exception as exc:
             store.fail_job(job["id"], str(exc))
             result.errors.append(f"transcribe {external_id}: {exc}")
@@ -792,11 +1110,8 @@ async def _drain_audio_transcriptions(
 def _refresh_bank_snapshot(
     store: FilingsStore, cas: ContentAddressedStore, source_key: str, result: SyncResult
 ) -> None:
-    from filings_library.service import FilingsService, StaticScopeResolver
-
     try:
-        service = FilingsService(store, cas, StaticScopeResolver({}))
-        write_bank_snapshot(store, source_key, service.bank_line_sync(source_key))
+        refresh_bank_snapshot(store, cas, source_key)
     except Exception as exc:
         result.errors.append(f"{source_key}/bank_snapshot: {exc}")
 
@@ -931,6 +1246,7 @@ async def sync_once(
             ]
         max_allowed_date = (ref_date + timedelta(days=2)).isoformat()
         pending_candidates: list[FilingCandidate] = []
+        upgrade_keys: set[tuple[str, SourceAdapter, str]] = set()
         seen_batch_urls: set[str] = set()
         for cand in candidates:
             existing = store.get_document_by_external_id(
@@ -943,6 +1259,7 @@ async def sync_once(
                 and not _is_resting(store, cand)
             ):
                 # Someone follows the company by now: the report takes the place of its link.
+                upgrade_keys.add((cand.source_key, cand.adapter, cand.external_id))
                 pending_candidates.append(cand)
                 continue
             if existing is not None:
@@ -1028,21 +1345,35 @@ async def sync_once(
                 periodic, when = True, "" if c.filing_date == "undated" else c.filing_date
             return periodic, when, c.external_id
 
-        periodic_count = sum(priority(c)[0] for c in pending_candidates)
-        existing_count = store.count_documents_for_issuer(company.source_key)
-        remaining_slots = max(0, cfg.per_issuer_max_docs - existing_count)
-        needed = min(periodic_count, cfg.per_issuer_max_docs) - remaining_slots
-        if needed > 0:
-            remaining_slots += store.evict_oldest_current_reports(
-                company.source_key, limit=needed, today=ref_date
-            )
+        # Zero-delta upgrades (e.g. unfollowed ESEF report-link -> full report) are
+        # selected independently of free doc slots and never require eviction.
+        upgrade_candidates: list[FilingCandidate] = []
+        periodic_new: list[FilingCandidate] = []
+        routine_new: list[FilingCandidate] = []
+        for cand in pending_candidates:
+            if (cand.source_key, cand.adapter, cand.external_id) in upgrade_keys:
+                upgrade_candidates.append(cand)
+            elif priority(cand)[0]:
+                periodic_new.append(cand)
+            else:
+                routine_new.append(cand)
 
-        if len(pending_candidates) > remaining_slots:
-            prioritized = sorted(pending_candidates, key=priority, reverse=True)
-            selected_candidates = prioritized[:remaining_slots]
-            result.documents_skipped_quota += len(prioritized) - len(selected_candidates)
-        else:
-            selected_candidates = pending_candidates
+        existing_count = store.count_documents_for_issuer(company.source_key)
+        free_slots = max(0, cfg.per_issuer_max_docs - existing_count)
+        eligible_victims = store.count_evictable_current_reports(company.source_key, today=ref_date)
+        periodic_budget = min(cfg.per_issuer_max_docs, free_slots + eligible_victims)
+
+        periodic_new.sort(key=priority, reverse=True)
+        selected_periodic = periodic_new[:periodic_budget]
+        remaining_free_slots = max(0, free_slots - len(selected_periodic))
+
+        routine_new.sort(key=priority, reverse=True)
+        selected_routine = routine_new[:remaining_free_slots]
+
+        result.documents_skipped_quota += (len(periodic_new) - len(selected_periodic)) + (
+            len(routine_new) - len(selected_routine)
+        )
+        selected_candidates = upgrade_candidates + selected_periodic + selected_routine
 
         # Process the selected batch oldest-first (and base forms before amendments)
         # so amendment `supersedes_document_id` links still resolve cleanly.
@@ -1050,9 +1381,39 @@ async def sync_once(
         sec_docs_ingested_for_company = 0
 
         for cand in selected_candidates:
-            if store.count_documents_for_issuer(company.source_key) >= cfg.per_issuer_max_docs:
-                result.documents_skipped_quota += 1
-                continue
+            existing_doc = store.get_document_by_external_id(
+                cand.source_key, cand.adapter, cand.external_id
+            )
+            can_evict = _can_evict_routine_reports(
+                cand.form_family, cand.title, cand.period_end, cand.filing_date, ref_date
+            )
+            exclude_victim_ids: set[str] = set()
+            if cand.is_amendment and cand.base_form_type:
+                base_id = store.find_superseded_document_id(
+                    source_key=company.source_key,
+                    base_form_type=cand.base_form_type,
+                    period_end=cand.period_end,
+                    before_filing_date=cand.filing_date,
+                )
+                if base_id is not None:
+                    exclude_victim_ids.add(base_id)
+
+            if (
+                existing_doc is None
+                and not is_direct_audio_url(cand.source_url)
+                and store.count_documents_for_issuer(company.source_key) >= cfg.per_issuer_max_docs
+            ):
+                if (
+                    not can_evict
+                    or store.count_evictable_current_reports(
+                        company.source_key,
+                        today=ref_date,
+                        exclude_document_ids=exclude_victim_ids,
+                    )
+                    == 0
+                ):
+                    result.documents_skipped_quota += 1
+                    continue
 
             if is_direct_audio_url(cand.source_url):
                 if store.has_official_transcript(
@@ -1087,15 +1448,47 @@ async def sync_once(
                     form_family=FormFamily.WEBCAST,
                     is_amendment=False,
                 )
-                _store_link(store, cas, replay, _WEBCAST_LINK, "Official webcast replay")
-                result.documents_ingested += 1
+                try:
+                    outcome = _store_link(
+                        store,
+                        cas,
+                        replay,
+                        _WEBCAST_LINK,
+                        "Official webcast replay",
+                        cfg=cfg,
+                        global_cap_bytes=global_cap,
+                        ref_date=ref_date,
+                    )
+                except _QuotaRollback:
+                    result.documents_skipped_quota += 1
+                    continue
+                if outcome == "ingested":
+                    result.documents_ingested += 1
+                else:
+                    result.documents_skipped_existing += 1
                 continue
 
             if cand.adapter == SourceAdapter.ESEF_XBRL and not company.followed:
                 # The figures come in small files of their own. The report itself is often over
                 # 100 MB, and nobody reads it here unless someone follows the company.
-                _store_link(store, cas, cand, _REPORT_LINK, "Annual report at the ESEF index")
-                result.documents_ingested += 1
+                try:
+                    outcome = _store_link(
+                        store,
+                        cas,
+                        cand,
+                        _REPORT_LINK,
+                        "Annual report at the ESEF index",
+                        cfg=cfg,
+                        global_cap_bytes=global_cap,
+                        ref_date=ref_date,
+                    )
+                except _QuotaRollback:
+                    result.documents_skipped_quota += 1
+                    continue
+                if outcome == "ingested":
+                    result.documents_ingested += 1
+                else:
+                    result.documents_skipped_existing += 1
                 continue
 
             try:
@@ -1175,19 +1568,26 @@ async def sync_once(
                     continue
 
             raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-            if store.has_document_by_sha256(company.source_key, raw_sha256):
+            if existing_doc is None and store.has_document_by_sha256(
+                company.source_key, raw_sha256
+            ):
                 _let_rest(store, cand, days=7.0, reason="same content as a stored document")
                 result.documents_skipped_existing += 1
                 continue
 
-            quota = store.check_quota(
-                len(raw_bytes),
+            if not _early_quota_allows(
+                store,
+                additional_bytes=len(raw_bytes),
                 source_key=company.source_key,
                 global_cap_bytes=global_cap,
                 per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
+                per_issuer_max_docs=cfg.per_issuer_max_docs,
                 cas_bytes=cas.total_bytes(),
-            )
-            if not quota.allowed:
+                can_evict=can_evict,
+                existing_doc=existing_doc,
+                ref_date=ref_date,
+                exclude_document_ids=exclude_victim_ids,
+            ):
                 result.documents_skipped_quota += 1
                 continue
 
@@ -1225,38 +1625,28 @@ async def sync_once(
                             period_end=six_k.period_end or six_k.fiscal_period or cand.period_end,
                         )
 
+            can_evict = _can_evict_routine_reports(
+                cand.form_family, doc_title, cand.period_end, cand.filing_date, ref_date
+            )
             md_bytes = extracted.markdown.encode("utf-8")
-            md_quota = store.check_quota(
-                len(raw_bytes) + len(md_bytes),
+            if not _early_quota_allows(
+                store,
+                additional_bytes=len(raw_bytes) + len(md_bytes),
                 source_key=company.source_key,
                 global_cap_bytes=global_cap,
                 per_issuer_cap_bytes=cfg.per_issuer_cap_bytes,
+                per_issuer_max_docs=cfg.per_issuer_max_docs,
                 cas_bytes=cas.total_bytes(),
-            )
-            if not md_quota.allowed:
+                can_evict=can_evict,
+                existing_doc=existing_doc,
+                ref_date=ref_date,
+                exclude_document_ids=exclude_victim_ids,
+            ):
                 result.documents_skipped_quota += 1
                 continue
 
-            source_sha256 = cas.put_bytes(raw_bytes)
-            md_sha256 = cas.put_bytes(md_bytes)
-
-            supersedes_id: str | None = None
-            if cand.is_amendment and cand.base_form_type:
-                supersedes_id = store.find_superseded_document_id(
-                    source_key=company.source_key,
-                    base_form_type=cand.base_form_type,
-                    period_end=cand.period_end,
-                    before_filing_date=cand.filing_date,
-                )
-            elif cand.form_family == FormFamily.TRANSCRIPT and cand.form_type not in {
-                ASR_FORM_TYPE,
-                "prepared_remarks",
-            }:
-                supersedes_id = store.find_asr_transcript_to_supersede(
-                    source_key=company.source_key,
-                    period_end=cand.period_end,
-                    filing_date=cand.filing_date,
-                )
+            source_sha256 = raw_sha256
+            md_sha256 = hashlib.sha256(md_bytes).hexdigest()
 
             doc_id = _make_document_id(cand.source_key, str(cand.adapter), cand.external_id)
             doc_record = DocumentRecord(
@@ -1276,28 +1666,44 @@ async def sync_once(
                 source_bytes=len(raw_bytes),
                 refetchable=cand.refetchable,
                 is_amendment=cand.is_amendment,
-                supersedes_document_id=supersedes_id,
+                supersedes_document_id=None,
                 converter_id=extracted.converter_id,
                 converter_version=extracted.converter_version,
                 markdown_sha256=md_sha256,
                 page_count=extracted.page_count,
             )
             try:
-                with store.transaction():
-                    store.put_artifact(
-                        source_sha256=source_sha256,
-                        kind=ArtifactKind.MARKDOWN,
-                        converter_id=extracted.converter_id,
-                        converter_version=extracted.converter_version,
-                        artifact_sha256=md_sha256,
-                        byte_size=len(md_bytes),
-                    )
-                    store.upsert_document(doc_record)
-                    store.replace_sections(doc_id, extracted.sections)
-                    if extracted.warnings:
-                        store.set_document_warnings(doc_id, extracted.warnings)
+                outcome = _admit_and_persist_document(
+                    store=store,
+                    cas=cas,
+                    doc_record=doc_record,
+                    sections=extracted.sections,
+                    artifacts=[
+                        (
+                            source_sha256,
+                            ArtifactKind.MARKDOWN,
+                            extracted.converter_id,
+                            extracted.converter_version,
+                            md_sha256,
+                            len(md_bytes),
+                        )
+                    ],
+                    cfg=cfg,
+                    global_cap_bytes=global_cap,
+                    ref_date=ref_date,
+                    cas_blobs=(raw_bytes, md_bytes),
+                    warnings=extracted.warnings,
+                    base_form_type=cand.base_form_type,
+                    allow_link_upgrade=company.followed,
+                )
+            except _QuotaRollback:
+                result.documents_skipped_quota += 1
+                continue
             except Exception as exc:
                 result.errors.append(f"persist {cand.external_id}: {exc}")
+                continue
+            if outcome == "existing":
+                result.documents_skipped_existing += 1
                 continue
             # Deterministic capital returns extraction (dividends & buybacks)
             try:
@@ -1449,18 +1855,6 @@ async def sync_once(
                         cas_bytes=cas.total_bytes(),
                     )
                     if facts_quota.allowed:
-                        facts_sha256 = cas.put_bytes(facts_bytes)
-                        store.put_artifact(
-                            source_sha256=facts_sha256,
-                            kind=ArtifactKind.FACTS_JSON,
-                            converter_id="sec-companyfacts",
-                            converter_version="1.0.0",
-                            artifact_sha256=facts_sha256,
-                            byte_size=len(facts_bytes),
-                        )
-                        store.upsert_company_facts(
-                            company.source_key, company.sec_cik, facts_sha256
-                        )
                         from filings_library.xbrl import extract_sec_observations
 
                         accn_rows = store.conn.execute(
@@ -1487,7 +1881,20 @@ async def sync_once(
                             period_scheme=company.period_scheme,
                             doc_id_by_accn=doc_id_by_accn,
                         )
-                        store.upsert_financial_observations(sec_obs)
+                        facts_sha256 = cas.put_bytes(facts_bytes)
+                        with store.transaction():
+                            store.put_artifact(
+                                source_sha256=facts_sha256,
+                                kind=ArtifactKind.FACTS_JSON,
+                                converter_id="sec-companyfacts",
+                                converter_version="1.0.0",
+                                artifact_sha256=facts_sha256,
+                                byte_size=len(facts_bytes),
+                            )
+                            store.upsert_company_facts(
+                                company.source_key, company.sec_cik, facts_sha256
+                            )
+                            store.upsert_financial_observations(sec_obs)
                         result.facts_updated += 1
                     else:
                         result.documents_skipped_quota += 1
@@ -1665,6 +2072,7 @@ async def sync_once(
         url_resolver=url_resolver,
         transcriber=transcriber,
         followed={c.source_key for c in followed},
+        today=today,
     )
 
     return result

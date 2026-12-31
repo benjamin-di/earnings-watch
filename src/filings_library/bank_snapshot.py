@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Collection
 from functools import cache
 from pathlib import Path
 from typing import Any
 
+from filings_library.cas import ContentAddressedStore
 from filings_library.store import FilingsStore
 
 _META = "bank_snapshot:"
+_ERROR_META = "bank_snapshot_error:"
 
 
 @cache
@@ -77,14 +80,83 @@ def bank_line(statements: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def write_bank_snapshot(store: FilingsStore, source_key: str, line: dict[str, Any] | None) -> None:
-    row = {"code": _code_version(), "data": _data_version(store, source_key), "bank": line}
-    store.set_meta(_META + source_key, json.dumps(row))
+def write_bank_snapshot(
+    store: FilingsStore,
+    source_key: str,
+    line: dict[str, Any] | None,
+    *,
+    expected_data_version: str | None = None,
+) -> bool:
+    with store.transaction():
+        current = _data_version(store, source_key)
+        if expected_data_version is not None and current != expected_data_version:
+            return False
+        row = {"code": _code_version(), "data": current, "bank": line}
+        store.set_meta(_META + source_key, json.dumps(row))
+        store.delete_meta(_ERROR_META + source_key)
+        return True
+
+
+def record_bank_snapshot_failure(
+    store: FilingsStore,
+    source_key: str,
+    error: str,
+    *,
+    expected_data_version: str | None = None,
+) -> bool:
+    """Record a snapshot refresh failure for this input version without discarding the last good snapshot."""
+    with store.transaction():
+        current = _data_version(store, source_key)
+        if expected_data_version is not None and current != expected_data_version:
+            return False
+        row = {"code": _code_version(), "data": current, "error": error}
+        store.set_meta(_ERROR_META + source_key, json.dumps(row))
+        return True
+
+
+def refresh_bank_snapshot(store: FilingsStore, cas: ContentAddressedStore, source_key: str) -> bool:
+    """Compute and store one bank snapshot unless its inputs changed during computation."""
+    from filings_library.service import FilingsService, StaticScopeResolver
+
+    before_version = _data_version(store, source_key)
+    service = FilingsService(store, cas, StaticScopeResolver({}))
+    try:
+        line = service.compute_bank_line_sync(source_key)
+    except Exception as exc:
+        record_bank_snapshot_failure(
+            store, source_key, str(exc), expected_data_version=before_version
+        )
+        raise
+    return write_bank_snapshot(store, source_key, line, expected_data_version=before_version)
 
 
 def stale_bank_snapshots(store: FilingsStore, source_keys: Collection[str]) -> list[str]:
     """Companies without a line that matches this code and their present figures."""
     return [key for key in source_keys if _read(store, key) is None]
+
+
+def bank_lines_checked(
+    store: FilingsStore,
+    source_keys: Collection[str],
+    compute: Callable[[str], dict[str, Any] | None],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return `(lines, incomplete_keys)` without letting one company's failure abort the batch."""
+    lines: list[dict[str, Any]] = []
+    incomplete: list[str] = []
+    for key in sorted(source_keys):
+        stored = _read(store, key)
+        if stored is not None:
+            line = stored["bank"]
+        else:
+            try:
+                line = compute(key)
+            except Exception:
+                logging.getLogger(__name__).exception("bank comparison unavailable for %s", key)
+                incomplete.append(key)
+                continue
+        if line is not None:
+            lines.append(line)
+    return lines, incomplete
 
 
 def bank_lines(
@@ -102,6 +174,18 @@ def bank_lines(
     return lines
 
 
+def _read_refresh_error(
+    store: FilingsStore, source_key: str, *, data_version: str
+) -> dict[str, Any] | None:
+    try:
+        row = json.loads(store.get_meta(_ERROR_META + source_key) or "null")
+    except ValueError:
+        return None
+    if not isinstance(row, dict) or row.get("code") != _code_version():
+        return None
+    return row if row.get("data") == data_version else None
+
+
 def _read(store: FilingsStore, source_key: str) -> dict[str, Any] | None:
     try:
         row = json.loads(store.get_meta(_META + source_key) or "null")
@@ -109,4 +193,9 @@ def _read(store: FilingsStore, source_key: str) -> dict[str, Any] | None:
         return None
     if not isinstance(row, dict) or row.get("code") != _code_version() or "bank" not in row:
         return None
-    return row if row.get("data") == _data_version(store, source_key) else None
+    current = _data_version(store, source_key)
+    if row.get("data") != current:
+        return None
+    if _read_refresh_error(store, source_key, data_version=current) is not None:
+        return None
+    return row

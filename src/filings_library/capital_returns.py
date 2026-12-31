@@ -1047,11 +1047,14 @@ def derive_active_buybacks(
 CAPITAL_RETURNS_VERSION = "capital-returns-4"
 
 
-def sync_capital_returns_for_company(company: Any, store: FilingsStore) -> int:
-    """Rebuild an issuer's dividends and buybacks once per rule version."""
-    meta_key = f"capital_returns:{company.source_key}"
-    if store.get_meta(meta_key) == CAPITAL_RETURNS_VERSION:
-        return 0
+def extract_capital_returns_for_company(
+    store: FilingsStore,
+    source_key: str,
+    *,
+    company: Any | None = None,
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically extract all dividends and buybacks for one issuer without writing."""
+    resolved_company = company if company is not None else store.get_company(source_key)
     docs = store.conn.execute(
         """
         SELECT document_id, source_key, form_type, form_family, title, filing_date,
@@ -1059,18 +1062,34 @@ def sync_capital_returns_for_company(company: Any, store: FilingsStore) -> int:
         FROM documents
         WHERE source_key = ?
           AND (form_family IN ('current_report', 'results_release') OR form_type LIKE '6-K%')
-        ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END, document_id
+        ORDER BY CASE WHEN filing_date = 'undated' THEN '' ELSE filing_date END ASC,
+                 document_id ASC
         """,
-        (company.source_key,),
+        (source_key,),
     ).fetchall()
     dividends: list[dict[str, Any]] = []
     buybacks: list[dict[str, Any]] = []
+    docs_scanned = 0
     for row in docs:
+        docs_scanned += 1
         doc = dict(row)
         markdown = "\n\n".join(s.markdown for s in store.get_sections(doc["document_id"]))
-        us_issuer = is_us_domestic_issuer(company, form_type=str(doc["form_type"] or ""))
-        dividends += extract_dividend_declarations(doc, markdown, is_us_issuer=us_issuer)
-        buybacks += extract_buyback_events(doc, markdown)
+        if not markdown.strip():
+            continue
+        us_issuer = is_us_domestic_issuer(resolved_company, form_type=str(doc["form_type"] or ""))
+        dividends.extend(extract_dividend_declarations(doc, markdown, is_us_issuer=us_issuer))
+        buybacks.extend(extract_buyback_events(doc, markdown))
+    return docs_scanned, dividends, buybacks
+
+
+def sync_capital_returns_for_company(company: Any, store: FilingsStore) -> int:
+    """Rebuild an issuer's dividends and buybacks once per rule version."""
+    meta_key = f"capital_returns:{company.source_key}"
+    if store.get_meta(meta_key) == CAPITAL_RETURNS_VERSION:
+        return 0
+    _scanned, dividends, buybacks = extract_capital_returns_for_company(
+        store, company.source_key, company=company
+    )
     store.replace_capital_returns(company.source_key, dividends=dividends, buybacks=buybacks)
     store.set_meta(meta_key, CAPITAL_RETURNS_VERSION)
     return len(dividends) + len(buybacks)

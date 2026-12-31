@@ -73,6 +73,8 @@ class ContentAddressedStore:
 
     def put_bytes(self, data: bytes) -> str:
         """Store `data` immutably using atomic temp + fsync + replace. Returns SHA-256."""
+        if self._readonly:
+            raise PermissionError("ContentAddressedStore is read-only")
         digest = hashlib.sha256(data).hexdigest()
         target = self.path_for(digest)
         shard_dir = target.parent

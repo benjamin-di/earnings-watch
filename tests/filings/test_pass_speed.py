@@ -167,7 +167,11 @@ async def test_a_package_arrives_although_two_of_three_requests_are_dropped(monk
                 200, headers={"content-length": str(len(data)), "accept-ranges": "bytes"}
             )
         start, end = map(int, request.headers["range"].removeprefix("bytes=").split("-"))
-        return httpx.Response(206, content=data[start : end + 1])
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"},
+            content=data[start : end + 1],
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(index)) as client:
         parts = await fetch_remote_zip_entries(

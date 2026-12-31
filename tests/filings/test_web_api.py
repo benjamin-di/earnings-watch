@@ -757,6 +757,7 @@ def test_cli_serve_configures_browser_auth_root_home(
     monkeypatch.setattr(cli, "create_http_app", _capture_create_http_app)
     monkeypatch.setattr(uvicorn, "run", lambda app, host, port, **kwargs: captured.update(kwargs))
 
+    assert cli.main(["init", "--data-dir", str(tmp_path)]) == 0
     rc = cli.main(
         [
             "serve",

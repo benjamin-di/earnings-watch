@@ -136,8 +136,23 @@ def _hub_html(content: str, status_code: int = 200) -> HTMLResponse:
     )
 
 
-def _valid_bearer(headers: dict[str, str], env_names: list[str]) -> bool:
-    auth_header = headers.get("authorization", "")
+def _valid_bearer(headers, env_names: list[str]) -> bool:
+    if hasattr(headers, "getlist"):
+        auth_headers = headers.getlist("authorization")
+        if len(auth_headers) != 1:
+            return False
+        auth_header = auth_headers[0]
+    elif isinstance(headers, dict):
+        auth_header = headers.get("authorization", "")
+    else:
+        auth_headers = [
+            (v.decode("latin-1") if isinstance(v, bytes) else str(v))
+            for k, v in headers
+            if (k.decode("latin-1") if isinstance(k, bytes) else str(k)).lower() == "authorization"
+        ]
+        if len(auth_headers) != 1:
+            return False
+        auth_header = auth_headers[0]
     token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
     if len(token) < 32:
         return False
@@ -1968,7 +1983,7 @@ def create_app(
             )
 
     async def internal_targets(request):
-        if not _valid_bearer(dict(request.headers), settings.targets_tokens_env):
+        if not _valid_bearer(request.headers, settings.targets_tokens_env):
             return JSONResponse(
                 {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
             )
@@ -1989,7 +2004,7 @@ def create_app(
         return JSONResponse(payload, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def internal_news_links(request):
-        if not _valid_bearer(dict(request.headers), settings.targets_tokens_env):
+        if not _valid_bearer(request.headers, settings.targets_tokens_env):
             return JSONResponse(
                 {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
             )
@@ -2098,7 +2113,7 @@ def create_app(
         )
 
     async def internal_library_targets(request):
-        if not _valid_bearer(dict(request.headers), settings.library_targets_tokens_env):
+        if not _valid_bearer(request.headers, settings.library_targets_tokens_env):
             return JSONResponse(
                 {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
             )
@@ -2128,7 +2143,7 @@ def create_app(
         return JSONResponse(payload, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def internal_ir_asset_download(request):
-        if not _valid_bearer(dict(request.headers), settings.library_targets_tokens_env):
+        if not _valid_bearer(request.headers, settings.library_targets_tokens_env):
             return JSONResponse(
                 {"error": "unauthorized"}, status_code=401, headers={"Cache-Control": "no-store"}
             )
@@ -2741,8 +2756,9 @@ def create_app(
                 read_instrument,
             )
 
+            report = await filings_svc.bank_comparison_report(subject)
             rows: list[dict[str, Any]] = []
-            for bank in await filings_svc.bank_comparison(subject):
+            for bank in report["banks"]:
                 sk = bank["source_key"]
                 val_inputs = bank["inputs"]
 
@@ -2921,6 +2937,9 @@ def create_app(
             return {
                 "banks": rows,
                 "count": len(rows),
+                "incomplete_followed": list(report["incomplete_followed"]),
+                "incomplete_peers": list(report["incomplete_peers"]),
+                "incomplete_keys": list(report["incomplete_keys"]),
                 **_statistics(rows),
                 **_statistics([r for r in rows if r["followed"]], "_followed"),
             }
@@ -2960,13 +2979,22 @@ def create_app(
                     status_code=503,
                     headers=API_SECURITY_HEADERS,
                 )
+            scope = "all"
             if request.query_params.get("scope", "").strip().lower() == "followed":
+                scope = "followed"
                 payload["scope"] = "followed"
                 payload["banks"] = [b for b in payload["banks"] if b["followed"]]
                 payload["count"] = len(payload["banks"])
                 payload["medians"] = payload["medians_followed"]
                 payload["counts"] = payload["counts_followed"]
-            xlsx_bytes = await asyncio.to_thread(build_bank_comps_xlsx, payload)
+            incomplete_banks = (
+                payload.get("incomplete_followed")
+                if scope == "followed"
+                else payload.get("incomplete_keys")
+            )
+            xlsx_bytes = await asyncio.to_thread(
+                build_bank_comps_xlsx, payload, incomplete_banks=incomplete_banks
+            )
             return Response(
                 content=xlsx_bytes,
                 status_code=200,

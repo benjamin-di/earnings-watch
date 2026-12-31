@@ -8,6 +8,7 @@ a 50 MB ESEF archive without downloading the full ZIP.
 from __future__ import annotations
 
 import io
+import re
 import struct
 import zipfile
 import zlib
@@ -24,6 +25,26 @@ _CD_SIG = b"PK\x01\x02"
 _LOCAL_SIG = b"PK\x03\x04"
 _EOCD_TAIL_BYTES = 65_536
 _LOCAL_EXTRA_PAD = 512
+_MAX_CD_BYTES = 8 * 1024 * 1024
+_READ_CHUNK_BYTES = 65_536
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _parse_content_range(header: str | None) -> tuple[int, int, int | None] | None:
+    if not header:
+        return None
+    m = _CONTENT_RANGE_RE.match(header.strip())
+    if m is None:
+        return None
+    cr_start = int(m.group(1))
+    cr_end = int(m.group(2))
+    raw_total = m.group(3)
+    cr_total = None if raw_total == "*" else int(raw_total)
+    if cr_start > cr_end:
+        return None
+    if cr_total is not None and cr_end >= cr_total:
+        return None
+    return cr_start, cr_end, cr_total
 
 
 def _parse_central_directory(cd: bytes) -> list[dict[str, Any]]:
@@ -91,6 +112,7 @@ async def fetch_remote_zip_entries(
     resolver: HostResolver | None = None,
     max_entry_uncompressed_bytes: int = 15_000_000,
     max_full_fallback_bytes: int = 5_000_000,
+    max_cd_bytes: int = _MAX_CD_BYTES,
 ) -> dict[str, bytes]:
     """Fetch only entries matching `predicate(filename)` from a remote ZIP using HTTP `Range`."""
     safe_url = validate_public_https_url(url, allowed_hosts=allowed_hosts, resolver=resolver)
@@ -103,7 +125,7 @@ async def fetch_remote_zip_entries(
 
     if size <= 0 or "bytes" not in accept_ranges:
         if 0 < size <= max_full_fallback_bytes:
-            resp = await ask_index(client, safe_url)
+            resp = await ask_index(client, safe_url, max_bytes=max_full_fallback_bytes)
             resp.raise_for_status()
             out: dict[str, bytes] = {}
             with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -112,18 +134,59 @@ async def fetch_remote_zip_entries(
                         continue
                     if info.file_size > max_entry_uncompressed_bytes:
                         continue
-                    out[info.filename] = zf.read(info.filename)
+                    try:
+                        with zf.open(info, "r") as member:
+                            buf = bytearray()
+                            while True:
+                                piece = member.read(_READ_CHUNK_BYTES)
+                                if not piece:
+                                    break
+                                if len(buf) + len(piece) > max_entry_uncompressed_bytes:
+                                    raise ValueError("ZIP entry exceeds uncompressed byte cap")
+                                buf.extend(piece)
+                            out[info.filename] = bytes(buf)
+                    except ValueError:
+                        continue
             return out
         return {}
 
-    async def _get_range(start: int, end: int) -> bytes:
-        r = await ask_index(client, safe_url, headers={"Range": f"bytes={start}-{end}"})
-        if r.status_code not in (200, 206):
-            r.raise_for_status()
-        return r.content
+    async def _get_range(start: int, end: int, *, max_range_bytes: int) -> bytes:
+        if start < 0 or end < start or end >= size:
+            raise ValueError("Invalid byte range requested")
+        expected_len = end - start + 1
+        if expected_len > max_range_bytes:
+            raise ValueError("Requested byte range exceeds cap")
+        r = await ask_index(
+            client,
+            safe_url,
+            headers={"Range": f"bytes={start}-{end}"},
+            max_bytes=expected_len,
+        )
+        if r.status_code == 206:
+            parsed_cr = _parse_content_range(r.headers.get("content-range"))
+            if parsed_cr is None:
+                raise ValueError("Missing or malformed Content-Range on 206 response")
+            cr_start, cr_end, cr_total = parsed_cr
+            if cr_start != start or cr_end != end:
+                raise ValueError("Content-Range does not match requested byte span")
+            if cr_total is not None and cr_total != size:
+                raise ValueError("Content-Range total does not match resource size")
+            if len(r.content) != expected_len:
+                raise ValueError("206 response length does not match requested byte span")
+            return r.content
+        if r.status_code == 200:
+            if (
+                start != 0
+                or len(r.content) != expected_len
+                or len(r.content) > max_full_fallback_bytes
+            ):
+                raise ValueError("Unexpected 200 OK response to byte-range request")
+            return r.content
+        r.raise_for_status()
+        raise ValueError(f"Unexpected status {r.status_code} for byte-range request")
 
     tail_start = max(0, size - _EOCD_TAIL_BYTES)
-    tail = await _get_range(tail_start, size - 1)
+    tail = await _get_range(tail_start, size - 1, max_range_bytes=_EOCD_TAIL_BYTES)
     eocd_off = tail.rfind(_EOCD_SIG)
     if eocd_off < 0 or eocd_off + 22 > len(tail):
         return {}
@@ -131,12 +194,13 @@ async def fetch_remote_zip_entries(
     _sig, _disk, _cd_disk, _d_cnt, _t_cnt, cd_size, cd_offset, _comm_len = struct.unpack_from(
         "<4sHHHHIIH", tail, eocd_off
     )
-    if cd_size <= 0 or cd_offset + cd_size > size:
+    if cd_size <= 0 or cd_size > max_cd_bytes or cd_offset + cd_size > size:
         return {}
 
-    cd = await _get_range(cd_offset, cd_offset + cd_size - 1)
+    cd = await _get_range(cd_offset, cd_offset + cd_size - 1, max_range_bytes=max_cd_bytes)
     entries = _parse_central_directory(cd)
 
+    max_comp_fetch_bytes = max_entry_uncompressed_bytes + 65_536
     result: dict[str, bytes] = {}
     for ent in entries:
         fname = str(ent["name"])
@@ -144,21 +208,33 @@ async def fetch_remote_zip_entries(
             continue
         uncomp_sz = int(ent["uncomp_size"])
         comp_sz = int(ent["comp_size"])
-        if uncomp_sz > max_entry_uncompressed_bytes or comp_sz <= 0:
+        if (
+            uncomp_sz > max_entry_uncompressed_bytes
+            or comp_sz <= 0
+            or comp_sz > max_comp_fetch_bytes
+        ):
             continue
         rel_off = int(ent["rel_offset"])
+        if rel_off < 0 or rel_off >= size:
+            continue
         fetch_end = min(
             size - 1, rel_off + 30 + len(fname.encode("utf-8")) + _LOCAL_EXTRA_PAD + comp_sz
         )
-        chunk = await _get_range(rel_off, fetch_end)
+        if fetch_end - rel_off + 1 > max_comp_fetch_bytes + 65_536:
+            continue
+        chunk = await _get_range(rel_off, fetch_end, max_range_bytes=max_comp_fetch_bytes + 65_536)
         if len(chunk) < 30 or chunk[:4] != _LOCAL_SIG:
             continue
         _, _, _, _, _, _, _, _, _, lf_len, lx_len = struct.unpack_from("<4sHHHHHIIIHH", chunk, 0)
         data_start = 30 + lf_len + lx_len
         data_end = data_start + comp_sz
+        if data_end > max_comp_fetch_bytes + 65_536 or rel_off + data_end > size:
+            continue
         if data_end > len(chunk):
             # Re-fetch exact range if local extra field exceeded pad
-            chunk = await _get_range(rel_off, rel_off + data_end - 1)
+            chunk = await _get_range(
+                rel_off, rel_off + data_end - 1, max_range_bytes=max_comp_fetch_bytes + 65_536
+            )
         raw_payload = chunk[data_start:data_end]
         try:
             result[fname] = _decompress_entry(

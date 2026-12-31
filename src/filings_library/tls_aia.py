@@ -215,12 +215,19 @@ async def build_aia_ssl_context(
             except UnsafeUrlError:
                 continue
             try:
-                resp = await client.get(safe_uri)
-                if resp.status_code != 200 or not resp.content:
-                    continue
-                if len(resp.content) > _MAX_AIA_CERT_BYTES:
-                    continue
-                body = resp.content
+                async with client.stream("GET", safe_uri) as resp:
+                    if resp.status_code != 200:
+                        continue
+                    chunks = bytearray()
+                    too_large = False
+                    async for chunk in resp.aiter_bytes():
+                        if len(chunks) + len(chunk) > _MAX_AIA_CERT_BYTES:
+                            too_large = True
+                            break
+                        chunks.extend(chunk)
+                    if too_large or not chunks:
+                        continue
+                    body = bytes(chunks)
                 if b"-----BEGIN CERTIFICATE-----" in body:
                     pem_chunks.append(body.decode("ascii", errors="strict"))
                 else:

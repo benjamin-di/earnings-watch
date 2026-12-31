@@ -9,7 +9,7 @@ import os
 import re
 import signal
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -18,7 +18,12 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from filings_library.models import ExtractedDocument, ExtractedSection
-from filings_library.url_safety import validate_public_https_url
+from filings_library.url_safety import (
+    HostResolver,
+    TransientDnsError,
+    UnsafeUrlError,
+    validate_public_https_url,
+)
 
 PARAKEET_MODEL_NAME = "parakeet-unified-en-0.6b-int8"
 ASR_FORM_TYPE = "earnings_call_transcript_asr"
@@ -35,6 +40,10 @@ class TranscriptionError(RuntimeError):
 
 class TranscriptionBusyError(TranscriptionError):
     """Raised when the remote Parakeet worker is busy (exit code 75 / EX_TEMPFAIL)."""
+
+
+class UnsupportedHlsStreamError(TranscriptionError):
+    """Raised when an HLS playlist cannot be safely staged locally within bounds."""
 
 
 @dataclass(frozen=True)
@@ -221,6 +230,8 @@ async def normalize_audio_to_wav(
         "-loglevel",
         "error",
         "-y",
+        "-protocol_whitelist",
+        "file",
         "-t",
         str(max_duration_s),
         "-i",
@@ -258,8 +269,55 @@ async def normalize_audio_to_wav(
 _MAX_HLS_PLAYLIST_BYTES = 2 * 1024 * 1024
 _MAX_HLS_KEY_BYTES = 64
 _MAX_HLS_SEGMENT_BYTES = 512 * 1024 * 1024
+_MAX_HLS_VOD_SEGMENTS = 400
+_MAX_HLS_VOD_TOTAL_BYTES = 256 * 1024 * 1024
+_HLS_STAGE_TIMEOUT_S = 300.0
 _HLS_KEY_URI_RE = re.compile(r'URI="([^"]+)"')
 _HLS_BANDWIDTH_RE = re.compile(r"BANDWIDTH=(\d+)")
+
+
+def _hls_host(url: str) -> str:
+    return (urlsplit(url).hostname or "<unknown>").lower()
+
+
+async def _fetch_hls_bounded_bytes(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_bytes: int,
+    resource: str = "playlist",
+) -> bytes:
+    """Stream an HTTPS HLS playlist or key with a hard byte cap before buffering.
+
+    Raises `TranscriptionError` on transient HTTP/network failures (429/5xx, transport errors)
+    and `UnsupportedHlsStreamError` on permanent/policy rejections (4xx, oversize).
+    Diagnostics include only resource kind, hostname, status, and error category.
+    """
+    host = _hls_host(url)
+    try:
+        async with client.stream("GET", url) as resp:
+            if resp.status_code == 429 or resp.status_code >= 500:
+                raise TranscriptionError(
+                    f"Transient HLS {resource} HTTP {resp.status_code} from {host}"
+                )
+            if resp.status_code != 200:
+                raise UnsupportedHlsStreamError(
+                    f"HLS {resource} HTTP {resp.status_code} from {host}"
+                )
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(_CHUNK):
+                if len(buf) + len(chunk) > max_bytes:
+                    raise UnsupportedHlsStreamError(
+                        f"HLS {resource} from {host} exceeds max_bytes limit ({max_bytes})"
+                    )
+                buf.extend(chunk)
+            return bytes(buf)
+    except (UnsupportedHlsStreamError, TranscriptionError):
+        raise
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise TranscriptionError(
+            f"Transient HLS {resource} fetch failure from {host}: {type(exc).__name__}"
+        ) from exc
 
 
 def _select_lowest_bandwidth_variant(master_text: str) -> str | None:
@@ -282,71 +340,126 @@ def _select_lowest_bandwidth_variant(master_text: str) -> str | None:
     return candidates[0][1]
 
 
-async def _try_stage_single_file_byterange_hls(
+def _check_same_host_https(
+    raw: str,
+    *,
+    base_url: str,
+    base_host: str,
+    resolver: HostResolver | None = None,
+    resource: str = "playlist",
+) -> str | None:
+    resolved = urljoin(base_url, raw)
+    rp = urlsplit(resolved)
+    if rp.scheme != "https" or (rp.hostname or "").lower() != base_host:
+        return None
+    try:
+        validate_public_https_url(resolved, resolver=resolver)
+    except TransientDnsError as exc:
+        raise TranscriptionError(
+            f"Transient DNS failure validating HLS {resource} host {base_host}"
+        ) from exc
+    except UnsafeUrlError:
+        return None
+    return resolved
+
+
+async def _resolve_hls_media_playlist(
+    client: httpx.AsyncClient,
+    media_url: str,
+    *,
+    base_host: str,
+    resolver: HostResolver | None = None,
+) -> tuple[str, str]:
+    """Fetch an HLS playlist once, unwrapping at most one master playlist level."""
+    playlist_url = media_url
+    raw = await _fetch_hls_bounded_bytes(
+        client, playlist_url, max_bytes=_MAX_HLS_PLAYLIST_BYTES, resource="playlist"
+    )
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise UnsupportedHlsStreamError("HLS playlist is not valid UTF-8") from exc
+    if "#EXT-X-STREAM-INF" in text:
+        variant_raw = _select_lowest_bandwidth_variant(text)
+        if variant_raw is None:
+            raise UnsupportedHlsStreamError("HLS master playlist has no selectable variant")
+        variant_url = _check_same_host_https(
+            variant_raw,
+            base_url=playlist_url,
+            base_host=base_host,
+            resolver=resolver,
+            resource="variant playlist",
+        )
+        if variant_url is None:
+            raise UnsupportedHlsStreamError("HLS variant URI rejected by same-host HTTPS policy")
+        playlist_url = variant_url
+        raw = await _fetch_hls_bounded_bytes(
+            client, playlist_url, max_bytes=_MAX_HLS_PLAYLIST_BYTES, resource="variant playlist"
+        )
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise UnsupportedHlsStreamError("HLS variant playlist is not valid UTF-8") from exc
+        if "#EXT-X-STREAM-INF" in text:
+            raise UnsupportedHlsStreamError("Nested HLS master playlists are unsupported")
+    return playlist_url, text
+
+
+async def _stage_hls_playlist(
     media_url: str,
     stage_dir: Path,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
-    resolver: Callable[[str, int], list[str]] | None = None,
-) -> Path | None:
-    """Download a single-file `#EXT-X-BYTERANGE` HLS playlist locally to avoid O(N) range RTTs.
+    resolver: HostResolver | None = None,
+    allow_multisegment: bool = True,
+    max_segments: int = _MAX_HLS_VOD_SEGMENTS,
+    max_total_bytes: int = _MAX_HLS_VOD_TOTAL_BYTES,
+    timeout_s: float = _HLS_STAGE_TIMEOUT_S,
+) -> Path:
+    """Fetch and stage a bounded VOD HLS playlist locally in a single playlist fetch.
 
-    Returns the local `playlist.m3u8` path when the playlist matches the safe single-segment
-    shape (all segments in one same-host HTTPS file, at most one same-host HTTPS key), or
-    `None` to fall back to direct `ffmpeg` HTTPS streaming.
+    Raises `TranscriptionError` on transient network/timeout/429/5xx failures (retryable)
+    and `UnsupportedHlsStreamError` on structural or policy rejections (permanent).
     """
     parsed = urlsplit(media_url)
     if parsed.scheme != "https" or not parsed.path.lower().endswith(".m3u8"):
-        return None
+        raise UnsupportedHlsStreamError("HLS URL must be an https:// .m3u8 playlist")
     base_host = (parsed.hostname or "").lower()
     if not base_host:
-        return None
-
-    def _check_same_host_https(raw: str, base_url: str = media_url) -> str | None:
-        resolved = urljoin(base_url, raw)
-        rp = urlsplit(resolved)
-        if rp.scheme != "https" or (rp.hostname or "").lower() != base_host:
-            return None
-        try:
-            validate_public_https_url(resolved, resolver=resolver)
-        except Exception:
-            return None
-        return resolved
-
-    if _check_same_host_https(media_url) is None:
-        return None
+        raise UnsupportedHlsStreamError("HLS URL missing host")
+    if (
+        _check_same_host_https(
+            media_url, base_url=media_url, base_host=base_host, resolver=resolver
+        )
+        is None
+    ):
+        raise UnsupportedHlsStreamError("HLS URL rejected by public HTTPS safety check")
 
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, read=120.0),
-            follow_redirects=False,
-            transport=transport,
-        ) as client:
-            playlist_url = media_url
-            resp = await client.get(playlist_url)
-            if resp.status_code != 200 or len(resp.content) > _MAX_HLS_PLAYLIST_BYTES:
-                return None
-            text = resp.content.decode("utf-8", errors="strict")
-            if "#EXT-X-STREAM-INF" in text:
-                variant_raw = _select_lowest_bandwidth_variant(text)
-                if variant_raw is None:
-                    return None
-                variant_url = _check_same_host_https(variant_raw, playlist_url)
-                if variant_url is None:
-                    return None
-                playlist_url = variant_url
-                resp = await client.get(playlist_url)
-                if resp.status_code != 200 or len(resp.content) > _MAX_HLS_PLAYLIST_BYTES:
-                    return None
-                text = resp.content.decode("utf-8", errors="strict")
-                if "#EXT-X-STREAM-INF" in text:
-                    return None
-            if "#EXT-X-BYTERANGE:" not in text or "#EXT-X-MAP" in text:
-                return None
+        async with (
+            asyncio.timeout(timeout_s),
+            httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, read=120.0),
+                follow_redirects=False,
+                transport=transport,
+            ) as client,
+        ):
+            playlist_url, text = await _resolve_hls_media_playlist(
+                client, media_url, base_host=base_host, resolver=resolver
+            )
+            if "#EXT-X-MAP" in text:
+                raise UnsupportedHlsStreamError("HLS #EXT-X-MAP (fMP4) streams are unsupported")
+
+            lines = text.splitlines()
+            if not any(line.strip() == "#EXT-X-ENDLIST" for line in lines):
+                raise UnsupportedHlsStreamError("HLS playlist missing #EXT-X-ENDLIST (non-VOD)")
+
+            is_byterange = "#EXT-X-BYTERANGE:" in text
+            if not is_byterange and not allow_multisegment:
+                raise UnsupportedHlsStreamError("HLS playlist is not a single-file byterange VOD")
 
             key_uris: set[str] = set()
-            seg_uris: set[str] = set()
-            lines = text.splitlines()
+            seg_raws: list[str] = []
             for line in lines:
                 stripped = line.strip()
                 if not stripped:
@@ -356,53 +469,185 @@ async def _try_stage_single_file_byterange_hls(
                     if m is not None:
                         key_uris.add(m.group(1))
                 elif not stripped.startswith("#"):
-                    seg_uris.add(stripped)
+                    seg_raws.append(stripped)
 
-            if len(seg_uris) != 1 or len(key_uris) > 1:
-                return None
-
-            seg_url = _check_same_host_https(next(iter(seg_uris)), playlist_url)
-            if seg_url is None:
-                return None
+            if len(key_uris) > 1:
+                raise UnsupportedHlsStreamError("HLS playlist has multiple encryption keys")
 
             key_url: str | None = None
             if key_uris:
-                key_url = _check_same_host_https(next(iter(key_uris)), playlist_url)
+                key_url = _check_same_host_https(
+                    next(iter(key_uris)),
+                    base_url=playlist_url,
+                    base_host=base_host,
+                    resolver=resolver,
+                    resource="key",
+                )
                 if key_url is None:
-                    return None
-                kresp = await client.get(key_url)
-                if kresp.status_code != 200 or not 1 <= len(kresp.content) <= _MAX_HLS_KEY_BYTES:
-                    return None
-                (stage_dir / "segment.key").write_bytes(kresp.content)
+                    raise UnsupportedHlsStreamError(
+                        "HLS key URI rejected by same-host HTTPS policy"
+                    )
+                key_bytes = await _fetch_hls_bounded_bytes(
+                    client, key_url, max_bytes=_MAX_HLS_KEY_BYTES, resource="key"
+                )
+                if not 1 <= len(key_bytes) <= _MAX_HLS_KEY_BYTES:
+                    raise UnsupportedHlsStreamError("HLS key size out of bounds")
+                (stage_dir / "segment.key").write_bytes(key_bytes)
 
-            seg_path = stage_dir / "segment.ts"
-            written = 0
-            async with client.stream("GET", seg_url) as sresp:
-                if sresp.status_code != 200:
-                    return None
-                with seg_path.open("wb") as fh:
-                    async for chunk in sresp.aiter_bytes(_CHUNK):
-                        written += len(chunk)
-                        if written > _MAX_HLS_SEGMENT_BYTES:
-                            return None
-                        fh.write(chunk)
-            if written == 0:
-                return None
+            if is_byterange:
+                seg_unique = set(seg_raws)
+                if len(seg_unique) != 1:
+                    raise UnsupportedHlsStreamError(
+                        "Byterange HLS playlist must reference exactly one segment URI"
+                    )
+                seg_url = _check_same_host_https(
+                    next(iter(seg_unique)),
+                    base_url=playlist_url,
+                    base_host=base_host,
+                    resolver=resolver,
+                    resource="segment",
+                )
+                if seg_url is None:
+                    raise UnsupportedHlsStreamError(
+                        "HLS segment URI rejected by same-host HTTPS policy"
+                    )
+                seg_path = stage_dir / "segment.ts"
+                written = 0
+                try:
+                    async with client.stream("GET", seg_url) as sresp:
+                        if sresp.status_code == 429 or sresp.status_code >= 500:
+                            raise TranscriptionError(
+                                f"Transient HLS segment HTTP {sresp.status_code} from {base_host}"
+                            )
+                        if sresp.status_code != 200:
+                            raise UnsupportedHlsStreamError(
+                                f"HLS segment HTTP {sresp.status_code} from {base_host}"
+                            )
+                        with seg_path.open("wb") as fh:
+                            async for chunk in sresp.aiter_bytes(_CHUNK):
+                                written += len(chunk)
+                                if written > _MAX_HLS_SEGMENT_BYTES:
+                                    raise UnsupportedHlsStreamError(
+                                        "HLS byterange segment exceeds byte cap"
+                                    )
+                                fh.write(chunk)
+                except (UnsupportedHlsStreamError, TranscriptionError):
+                    raise
+                except (httpx.HTTPError, TimeoutError) as exc:
+                    raise TranscriptionError(
+                        f"Transient HLS segment fetch failure from {base_host}: {type(exc).__name__}"
+                    ) from exc
+                if written == 0:
+                    raise UnsupportedHlsStreamError("HLS segment is empty")
 
-            rewritten: list[str] = []
-            for line in lines:
-                stripped = line.strip()
-                if stripped.startswith("#EXT-X-KEY:") and key_url is not None:
-                    rewritten.append(_HLS_KEY_URI_RE.sub('URI="segment.key"', stripped, count=1))
-                elif stripped and not stripped.startswith("#"):
-                    rewritten.append("segment.ts")
-                else:
-                    rewritten.append(stripped)
+                rewritten: list[str] = []
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.startswith("#EXT-X-KEY:") and key_url is not None:
+                        rewritten.append(
+                            _HLS_KEY_URI_RE.sub('URI="segment.key"', stripped, count=1)
+                        )
+                    elif stripped and not stripped.startswith("#"):
+                        rewritten.append("segment.ts")
+                    else:
+                        rewritten.append(stripped)
+            else:
+                if not seg_raws or len(seg_raws) > max_segments:
+                    raise UnsupportedHlsStreamError(
+                        f"HLS VOD segment count ({len(seg_raws)}) out of bounds (1..{max_segments})"
+                    )
+                seg_urls: list[str] = []
+                for seg_raw in seg_raws:
+                    seg_url = _check_same_host_https(
+                        seg_raw,
+                        base_url=playlist_url,
+                        base_host=base_host,
+                        resolver=resolver,
+                        resource="segment",
+                    )
+                    if seg_url is None:
+                        raise UnsupportedHlsStreamError(
+                            "HLS VOD segment URI rejected by same-host HTTPS policy"
+                        )
+                    seg_urls.append(seg_url)
+
+                total_written = 0
+                local_seg_names: list[str] = []
+                for idx, seg_url in enumerate(seg_urls):
+                    local_name = f"seg_{idx:04d}.ts"
+                    seg_path = stage_dir / local_name
+                    seg_written = 0
+                    try:
+                        async with client.stream("GET", seg_url) as sresp:
+                            if sresp.status_code == 429 or sresp.status_code >= 500:
+                                raise TranscriptionError(
+                                    f"Transient HLS segment HTTP {sresp.status_code} from {base_host}"
+                                )
+                            if sresp.status_code != 200:
+                                raise UnsupportedHlsStreamError(
+                                    f"HLS segment HTTP {sresp.status_code} from {base_host}"
+                                )
+                            with seg_path.open("wb") as fh:
+                                async for chunk in sresp.aiter_bytes(_CHUNK):
+                                    seg_written += len(chunk)
+                                    total_written += len(chunk)
+                                    if total_written > max_total_bytes:
+                                        raise UnsupportedHlsStreamError(
+                                            "HLS VOD total staged bytes exceed cap"
+                                        )
+                                    fh.write(chunk)
+                    except (UnsupportedHlsStreamError, TranscriptionError):
+                        raise
+                    except (httpx.HTTPError, TimeoutError) as exc:
+                        raise TranscriptionError(
+                            f"Transient HLS segment fetch failure from {base_host}: {type(exc).__name__}"
+                        ) from exc
+                    if seg_written == 0:
+                        raise UnsupportedHlsStreamError("HLS VOD segment is empty")
+                    local_seg_names.append(local_name)
+
+                rewritten = []
+                seg_idx = 0
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.startswith("#EXT-X-KEY:") and key_url is not None:
+                        rewritten.append(
+                            _HLS_KEY_URI_RE.sub('URI="segment.key"', stripped, count=1)
+                        )
+                    elif stripped and not stripped.startswith("#"):
+                        rewritten.append(local_seg_names[seg_idx])
+                        seg_idx += 1
+                    else:
+                        rewritten.append(stripped)
 
             local_playlist = stage_dir / "playlist.m3u8"
             local_playlist.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
             return local_playlist
-    except Exception:
+    except (UnsupportedHlsStreamError, TranscriptionError):
+        raise
+    except (TimeoutError, httpx.HTTPError) as exc:
+        raise TranscriptionError(
+            f"HLS staging timed out or failed transiently for {base_host}: {type(exc).__name__}"
+        ) from exc
+
+
+async def _try_stage_single_file_byterange_hls(
+    media_url: str,
+    stage_dir: Path,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    resolver: HostResolver | None = None,
+) -> Path | None:
+    """Download a single-file `#EXT-X-BYTERANGE` HLS playlist locally, or return `None`."""
+    try:
+        return await _stage_hls_playlist(
+            media_url,
+            stage_dir,
+            transport=transport,
+            resolver=resolver,
+            allow_multisegment=False,
+        )
+    except (UnsupportedHlsStreamError, TranscriptionError):
         return None
 
 
@@ -412,67 +657,46 @@ async def normalize_stream_to_wav(
     *,
     max_duration_s: int = 9000,
     timeout_s: float = 600.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    resolver: HostResolver | None = None,
 ) -> None:
-    """Stream a validated HTTPS audio/HLS URL directly into 16 kHz mono PCM WAV via `ffmpeg`.
+    """Stage a validated HTTPS HLS playlist locally and normalize to 16 kHz mono WAV via `ffmpeg`.
 
-    For single-file `#EXT-X-BYTERANGE` HLS playlists (e.g. Media-Server audio replays with
-    hundreds of byterange segments in one `.ts` file), stages the `.key` and `.ts` in a
-    single HTTPS GET and normalizes locally (~40x faster than sequential range requests).
-    Otherwise restricts `ffmpeg` to `-protocol_whitelist https,tls,tcp,crypto` so a remote
-    HLS playlist can never reference local `file://` paths.
+    Never grants `ffmpeg` network access: stages single-file `#EXT-X-BYTERANGE` or finite VOD
+    multi-segment HLS playlists via bounded HTTPS streaming and runs `ffmpeg` strictly with
+    `-protocol_whitelist file,crypto -allowed_extensions m3u8,key,ts`.
     """
     if not media_url.startswith("https://"):
         raise TranscriptionError("normalize_stream_to_wav requires an https:// URL")
     with tempfile.TemporaryDirectory(prefix="filings-hls-", dir=wav_path.parent) as hls_tmp:
-        staged_playlist = await _try_stage_single_file_byterange_hls(media_url, Path(hls_tmp))
-        if staged_playlist is not None:
-            cmd = [
-                "ffmpeg",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-protocol_whitelist",
-                "file,crypto",
-                "-allowed_extensions",
-                "m3u8,key,ts",
-                "-t",
-                str(max_duration_s),
-                "-i",
-                str(staged_playlist),
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                str(wav_path),
-            ]
-        else:
-            cmd = [
-                "ffmpeg",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-protocol_whitelist",
-                "https,tls,tcp,crypto",
-                "-t",
-                str(max_duration_s),
-                "-i",
-                media_url,
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                str(wav_path),
-            ]
+        stage_dir = Path(hls_tmp)
+        staged_playlist = await _stage_hls_playlist(
+            media_url, stage_dir, transport=transport, resolver=resolver
+        )
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file,crypto",
+            "-allowed_extensions",
+            "m3u8,key,ts",
+            "-t",
+            str(max_duration_s),
+            "-i",
+            str(staged_playlist),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,

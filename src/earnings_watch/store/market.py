@@ -217,75 +217,7 @@ def init_market_db(path: Path) -> MarketDB:
     return db
 
 
-def upsert_instrument(
-    path: Path,
-    *,
-    source_key: str,
-    market_symbol: str,
-    market_exchange: str,
-    currency: str,
-    status: str,
-    market_cap: float | None,
-    shares_outstanding: float | None,
-    provider: str,
-    updated_at: str,
-) -> None:
-    db = init_market_db(path)
-    existing_meta: dict[str, Any] = {}
-    ro = _open_read(path)
-    if ro is not None:
-        try:
-            existing_meta = dict(ro.get_instrument(source_key).meta)
-        except MarketDataError:
-            existing_meta = {}
-
-    ccy = (currency or "").strip().upper()
-    if len(ccy) != 3 or not ccy.isalpha() or ccy in {"GBX", "ZAC", "ILA"}:
-        ccy = ""
-    meta: dict[str, Any] = {
-        **existing_meta,
-        "market_symbol": market_symbol,
-        "market_exchange": market_exchange,
-        "status": status,
-        "provider": provider,
-        "updated_at": updated_at,
-    }
-    if market_cap is not None:
-        meta["market_cap"] = market_cap
-    if shares_outstanding is not None:
-        meta["shares_outstanding"] = shares_outstanding
-
-    obs_date = (
-        date.fromisoformat(updated_at[:10]) if len(updated_at) >= 10 else datetime.now(UTC).date()
-    )
-    prov_slug, _ = _normalize_provider_slug(provider)
-    points: list[Point] = []
-    if market_cap is not None and market_cap > 0:
-        points.append(Point(source_key, obs_date, prov_slug, "market_cap", float(market_cap)))
-    if shares_outstanding is not None and shares_outstanding > 0:
-        points.append(
-            Point(source_key, obs_date, prov_slug, "shares_outstanding", float(shares_outstanding))
-        )
-
-    inst = Instrument(
-        instrument_id=source_key,
-        kind="equity",
-        price_unit="currency",
-        currency=ccy,
-        mic=market_exchange.strip().upper() or None,
-        name=source_key,
-        meta=meta,
-    )
-    _ingest(db, Batch(source="earnings-watch", instruments=(inst,), points=tuple(points)))
-
-
-def upsert_bars(
-    path: Path,
-    source_key: str,
-    bars: Iterable[dict[str, Any]],
-    *,
-    replace_windows: tuple[ReplaceWindow, ...] = (),
-) -> int:
+def _build_bar_objs(source_key: str, bars: Iterable[dict[str, Any]]) -> list[Bar]:
     bar_objs: list[Bar] = []
     for b in bars:
         prov_slug, default_basis = _normalize_provider_slug(str(b.get("provider", "")))
@@ -305,17 +237,10 @@ def upsert_bars(
                 basis=basis,
             )
         )
-    if not bar_objs:
-        return 0
-    db = init_market_db(path)
-    res = _ingest(
-        db,
-        Batch(source="earnings-watch", bars=tuple(bar_objs), replace_windows=replace_windows),
-    )
-    return res.bars_upserted
+    return bar_objs
 
 
-def upsert_corporate_actions(path: Path, source_key: str, actions: Iterable[dict[str, Any]]) -> int:
+def _build_action_objs(source_key: str, actions: Iterable[dict[str, Any]]) -> list[CorporateAction]:
     act_objs: list[CorporateAction] = []
     for a in actions:
         kind = str(a["kind"])
@@ -350,6 +275,177 @@ def upsert_corporate_actions(path: Path, source_key: str, actions: Iterable[dict
                     unit_basis=str(a.get("unit_basis") or "split_adjusted"),
                 )
             )
+    return act_objs
+
+
+def _build_instrument_and_points(
+    path: Path,
+    *,
+    source_key: str,
+    market_symbol: str,
+    market_exchange: str,
+    currency: str,
+    status: str,
+    market_cap: float | None,
+    shares_outstanding: float | None,
+    provider: str,
+    updated_at: str,
+    upcoming_dividend: tuple[str | None, str | None] | None = None,
+) -> tuple[Instrument, list[Point]]:
+    existing_meta: dict[str, Any] = {}
+    ro = _open_read(path)
+    if ro is not None:
+        try:
+            existing_meta = dict(ro.get_instrument(source_key).meta)
+        except MarketDataError:
+            existing_meta = {}
+
+    ccy = (currency or "").strip().upper()
+    if len(ccy) != 3 or not ccy.isalpha() or ccy in {"GBX", "ZAC", "ILA"}:
+        ccy = ""
+    meta: dict[str, Any] = {
+        **existing_meta,
+        "market_symbol": market_symbol,
+        "market_exchange": market_exchange,
+        "status": status,
+        "provider": provider,
+        "updated_at": updated_at,
+    }
+    if market_cap is not None:
+        meta["market_cap"] = market_cap
+    if shares_outstanding is not None:
+        meta["shares_outstanding"] = shares_outstanding
+    if upcoming_dividend is not None:
+        ex_date, pay_date = upcoming_dividend
+        if ex_date or pay_date:
+            meta["upcoming_dividend"] = {
+                "source_key": source_key,
+                "ex_date": ex_date,
+                "pay_date": pay_date,
+                "provider": provider,
+                "updated_at": updated_at,
+            }
+
+    obs_date = (
+        date.fromisoformat(updated_at[:10]) if len(updated_at) >= 10 else datetime.now(UTC).date()
+    )
+    prov_slug, _ = _normalize_provider_slug(provider)
+    points: list[Point] = []
+    if market_cap is not None and market_cap > 0:
+        points.append(Point(source_key, obs_date, prov_slug, "market_cap", float(market_cap)))
+    if shares_outstanding is not None and shares_outstanding > 0:
+        points.append(
+            Point(source_key, obs_date, prov_slug, "shares_outstanding", float(shares_outstanding))
+        )
+
+    inst = Instrument(
+        instrument_id=source_key,
+        kind="equity",
+        price_unit="currency",
+        currency=ccy,
+        mic=market_exchange.strip().upper() or None,
+        name=source_key,
+        meta=meta,
+    )
+    return inst, points
+
+
+def upsert_market_session(
+    path: Path,
+    *,
+    source_key: str,
+    market_symbol: str,
+    market_exchange: str,
+    currency: str,
+    status: str,
+    market_cap: float | None,
+    shares_outstanding: float | None,
+    provider: str,
+    updated_at: str,
+    bars: Iterable[dict[str, Any]] = (),
+    actions: Iterable[dict[str, Any]] = (),
+    replace_windows: tuple[ReplaceWindow, ...] = (),
+    upcoming_dividend: tuple[str | None, str | None] | None = None,
+) -> IngestResult:
+    """Atomically ingest instrument metadata, points, bars, actions, and upcoming dividend."""
+    db = init_market_db(path)
+    inst, points = _build_instrument_and_points(
+        path,
+        source_key=source_key,
+        market_symbol=market_symbol,
+        market_exchange=market_exchange,
+        currency=currency,
+        status=status,
+        market_cap=market_cap,
+        shares_outstanding=shares_outstanding,
+        provider=provider,
+        updated_at=updated_at,
+        upcoming_dividend=upcoming_dividend,
+    )
+    bar_objs = _build_bar_objs(source_key, bars)
+    act_objs = _build_action_objs(source_key, actions)
+    return _ingest(
+        db,
+        Batch(
+            source="earnings-watch",
+            instruments=(inst,),
+            points=tuple(points),
+            bars=tuple(bar_objs),
+            actions=tuple(act_objs),
+            replace_windows=replace_windows,
+        ),
+    )
+
+
+def upsert_instrument(
+    path: Path,
+    *,
+    source_key: str,
+    market_symbol: str,
+    market_exchange: str,
+    currency: str,
+    status: str,
+    market_cap: float | None,
+    shares_outstanding: float | None,
+    provider: str,
+    updated_at: str,
+) -> None:
+    db = init_market_db(path)
+    inst, points = _build_instrument_and_points(
+        path,
+        source_key=source_key,
+        market_symbol=market_symbol,
+        market_exchange=market_exchange,
+        currency=currency,
+        status=status,
+        market_cap=market_cap,
+        shares_outstanding=shares_outstanding,
+        provider=provider,
+        updated_at=updated_at,
+    )
+    _ingest(db, Batch(source="earnings-watch", instruments=(inst,), points=tuple(points)))
+
+
+def upsert_bars(
+    path: Path,
+    source_key: str,
+    bars: Iterable[dict[str, Any]],
+    *,
+    replace_windows: tuple[ReplaceWindow, ...] = (),
+) -> int:
+    bar_objs = _build_bar_objs(source_key, bars)
+    if not bar_objs:
+        return 0
+    db = init_market_db(path)
+    res = _ingest(
+        db,
+        Batch(source="earnings-watch", bars=tuple(bar_objs), replace_windows=replace_windows),
+    )
+    return res.bars_upserted
+
+
+def upsert_corporate_actions(path: Path, source_key: str, actions: Iterable[dict[str, Any]]) -> int:
+    act_objs = _build_action_objs(source_key, actions)
     if not act_objs:
         return 0
     db = init_market_db(path)

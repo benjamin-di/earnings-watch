@@ -715,6 +715,7 @@ def create(settings: Settings) -> FastMCP:
             "openWorldHint": False,
         },
     )
+    @envelope
     def earnings_market_data(
         company: Annotated[str, Field(description="Ticker, source_key, or company name.")],
         period: Annotated[

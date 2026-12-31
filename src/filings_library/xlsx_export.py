@@ -511,7 +511,11 @@ def _bank_notes(row: Mapping[str, Any]) -> str:
     return "; ".join(notes)
 
 
-def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
+def build_bank_comps_xlsx(
+    comps_payload: Mapping[str, Any],
+    *,
+    incomplete_banks: Sequence[str] | None = None,
+) -> bytes:
     """Render a 2-tab Excel workbook (`Bank Comps`, `Checks`) with supplied CoE, medians & counts."""
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -849,6 +853,35 @@ def build_bank_comps_xlsx(comps_payload: Mapping[str, Any]) -> bytes:
 
     for drow in detail_rows:
         ws_chk.append(drow)
+
+    effective_incomplete: list[str]
+    if incomplete_banks is not None:
+        effective_incomplete = sorted({str(k).strip() for k in incomplete_banks if str(k).strip()})
+    else:
+        raw_inc = (
+            comps_payload.get("incomplete_followed")
+            if scope == "followed"
+            else comps_payload.get("incomplete_keys")
+        )
+        effective_incomplete = (
+            sorted({str(k).strip() for k in raw_inc if str(k).strip()})
+            if isinstance(raw_inc, Sequence) and not isinstance(raw_inc, (str, bytes))
+            else []
+        )
+    if effective_incomplete:
+        ws_chk.append(
+            [
+                "COVERAGE",
+                f"Incomplete coverage ({len(effective_incomplete)})",
+                f"Bank comparison figures unavailable or degraded for: {', '.join(effective_incomplete)}",
+                "Coverage warning",
+                "",
+                "",
+                f"scope={scope}",
+            ]
+        )
+        for c_i in range(1, len(chk_headers) + 1):
+            ws_chk.cell(row=ws_chk.max_row, column=c_i).fill = _WARN_FILL
 
     chk_widths = [14, 28, 64, 20, 40, 44, 34]
     for idx, w in enumerate(chk_widths, start=1):

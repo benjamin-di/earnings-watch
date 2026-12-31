@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -99,31 +100,96 @@ def connect(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         db.close()
 
 
+def _validate_calendar_key_file(secret: Path) -> None:
+    try:
+        st = secret.stat()
+    except OSError as exc:
+        raise EarningsError(
+            "temporarily_unavailable", f"calendar.key is unreadable: {exc}"
+        ) from exc
+    if not secret.is_file() or st.st_size <= 0:
+        raise EarningsError("temporarily_unavailable", "calendar.key is empty or invalid")
+
+
+def _ensure_calendar_key(path: Path) -> None:
+    secret = path.parent / "calendar.key"
+    if secret.exists():
+        _validate_calendar_key_file(secret)
+        return
+    fd, name = tempfile.mkstemp(prefix=".calendar.key.init.", dir=path.parent)
+    staged = Path(name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(secrets.token_bytes(32))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, 0o600)
+        try:
+            os.link(staged, secret)
+        except FileExistsError:
+            _validate_calendar_key_file(secret)
+            return
+        except OSError as exc:
+            raise EarningsError(
+                "temporarily_unavailable", f"could not publish calendar key: {exc}"
+            ) from exc
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _ensure_wal(db: sqlite3.Connection) -> None:
+    try:
+        db.execute("PRAGMA busy_timeout=5000").fetchall()
+        rows = db.execute("PRAGMA journal_mode=WAL").fetchall()
+    except sqlite3.OperationalError as exc:
+        raise EarningsError("temporarily_unavailable", f"could not enable WAL mode: {exc}") from exc
+    mode = str(rows[0][0]).lower() if rows else ""
+    if mode != "wal":
+        raise EarningsError("temporarily_unavailable", f"could not enable WAL mode (got {mode!r})")
+
+
+def _cleanup_sqlite_files(base: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{base}{suffix}").unlink(missing_ok=True)
+
+
 def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_calendar_key(path)
     if path.exists():
         _upgrade(path)
         with connect(path):
             return
-    # Exclusive creation prevents two initializers truncating each other's DB.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
-    db = sqlite3.connect(path)
+    # Stage schema + WAL setup in a sibling temp file, then publish via os.link so
+    # an interrupted init never leaves a 0-byte or half-initialized DB at `path`.
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.init.", dir=path.parent)
+    staged = Path(name)
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.executescript(Path(__file__).with_name("schema.sql").read_text())
-        db.execute("INSERT INTO metadata VALUES('database_id',?)", (secrets.token_hex(16),))
-        db.commit()
+        os.fchmod(fd, 0o600)
+        os.close(fd)
+        db = sqlite3.connect(staged, timeout=5)
+        try:
+            db.executescript(Path(__file__).with_name("schema.sql").read_text())
+            db.execute("INSERT INTO metadata VALUES('database_id',?)", (secrets.token_hex(16),))
+            db.commit()
+            _ensure_wal(db)
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            db.close()
+        os.chmod(staged, 0o600)
+        try:
+            os.link(staged, path)
+        except FileExistsError:
+            _upgrade(path)
+            with connect(path):
+                return
+        except OSError as exc:
+            raise EarningsError(
+                "temporarily_unavailable", f"could not publish initialized database: {exc}"
+            ) from exc
     finally:
-        db.close()
-    secret = path.parent / "calendar.key"
-    try:
-        fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(secrets.token_bytes(32))
+        _cleanup_sqlite_files(staged)
 
 
 def _normalize_news_link_url(url: str) -> str:
@@ -173,6 +239,7 @@ def _upgrade(path: Path) -> None:
     """Explicit initialization upgrades candidate databases in one transaction."""
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)
     try:
+        db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -213,8 +280,10 @@ def _upgrade(path: Path) -> None:
         elif version != SCHEMA:
             raise EarningsError("temporarily_unavailable", "unsupported database schema")
         db.commit()
+        _ensure_wal(db)
     except BaseException:
-        db.rollback()
+        if db.in_transaction:
+            db.rollback()
         raise
     finally:
         db.close()
@@ -1327,23 +1396,105 @@ def restore(path: Path, source: Path) -> None:
         raise EarningsError("invalid_argument", "restore source failed integrity check")
     # Secure creation and SQLite must use the same target for dangling symlinks.
     path = path.resolve()
-    with connect(source) as origin:
-        # Use the backup API so existing readers and WAL handles stay valid.
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Stage a private copy, rotate database_id, validate, and switch it to WAL
+    # before touching `destination` so no fallible mutation runs after publication.
+    staged_fd, staged_name = tempfile.mkstemp(prefix=f".{path.name}.restore.", dir=path.parent)
+    staged = Path(staged_name)
+    created_destination = False
+    try:
+        os.fchmod(staged_fd, 0o600)
+        os.close(staged_fd)
+        staged_db = sqlite3.connect(staged, timeout=5)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(fd)
-        destination = sqlite3.connect(path, timeout=5)
-        try:
-            origin.backup(destination)
-            destination.execute(
-                "UPDATE metadata SET value=? WHERE key='database_id'", (secrets.token_hex(16),)
-            )
-            destination.commit()
+            staged_db.execute("PRAGMA busy_timeout=5000")
+            try:
+                with connect(source) as origin:
+                    origin.backup(staged_db)
+                _ensure_wal(staged_db)
+                new_id = secrets.token_hex(16)
+                cur = staged_db.execute(
+                    "UPDATE metadata SET value=? WHERE key='database_id'",
+                    (new_id,),
+                )
+                if cur.rowcount != 1:
+                    raise EarningsError(
+                        "temporarily_unavailable",
+                        "restore source missing database_id metadata",
+                    )
+                staged_db.commit()
+                if staged_db.execute("PRAGMA user_version").fetchall()[0][0] != SCHEMA:
+                    raise EarningsError("temporarily_unavailable", "unsupported database schema")
+                id_rows = staged_db.execute(
+                    "SELECT value FROM metadata WHERE key='database_id'"
+                ).fetchall()
+                if len(id_rows) != 1 or str(id_rows[0][0]) != new_id:
+                    raise EarningsError(
+                        "temporarily_unavailable",
+                        "staged restore database_id verification failed",
+                    )
+                integrity_rows = staged_db.execute("PRAGMA integrity_check").fetchall()
+                if len(integrity_rows) != 1 or str(integrity_rows[0][0]) != "ok":
+                    raise EarningsError(
+                        "temporarily_unavailable", "staged restore failed integrity check"
+                    )
+            except sqlite3.OperationalError as exc:
+                if staged_db.in_transaction:
+                    staged_db.rollback()
+                raise EarningsError(
+                    "temporarily_unavailable", f"restore staging failed: {exc}"
+                ) from exc
+
+            # Use the backup API so existing readers and WAL handles stay valid.
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                created_destination = True
+                os.fchmod(fd, 0o600)
+                os.close(fd)
+
+            destination = sqlite3.connect(path, timeout=5)
+            try:
+                destination.execute("PRAGMA busy_timeout=5000")
+                # Ensure destination is in WAL mode before backup() so a DELETE-mode reader
+                # holding a shared lock fails fast instead of hanging sqlite3.backup() forever.
+                _ensure_wal(destination)
+                deadline = time.monotonic() + 5.0
+                prev_remaining: int | None = None
+
+                def _progress(status: int, remaining: int, _total: int) -> None:
+                    nonlocal deadline, prev_remaining
+                    if status == sqlite3.SQLITE_DONE:
+                        return
+                    if status == sqlite3.SQLITE_OK and (
+                        prev_remaining is None or remaining < prev_remaining
+                    ):
+                        prev_remaining = remaining
+                        deadline = time.monotonic() + 5.0
+                        return
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("restore backup timed out waiting for database lock")
+
+                try:
+                    staged_db.backup(destination, pages=50, progress=_progress, sleep=0.05)
+                except (sqlite3.OperationalError, TimeoutError) as exc:
+                    if destination.in_transaction:
+                        destination.rollback()
+                    raise EarningsError(
+                        "temporarily_unavailable", f"restore blocked: {exc}"
+                    ) from exc
+            finally:
+                destination.close()
         finally:
-            destination.close()
+            staged_db.close()
+    except BaseException:
+        if created_destination:
+            _cleanup_sqlite_files(path)
+        raise
+    finally:
+        _cleanup_sqlite_files(staged)
 
 
 def sync_holdings(path: Path, person: str, feed: str, entries: list[Row]) -> Row:

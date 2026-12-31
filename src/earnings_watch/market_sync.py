@@ -23,10 +23,9 @@ from .store.market import (
     read_fx_rate,
     read_latest_bar_date,
     read_upcoming_dividend,
-    upsert_bars,
-    upsert_corporate_actions,
     upsert_fx_rate,
     upsert_instrument,
+    upsert_market_session,
     upsert_upcoming_dividend,
 )
 
@@ -257,23 +256,14 @@ def _sync_single_source(
                 )
                 have_dates.add(ds)
 
-    upserted_bars = upsert_bars(
-        settings.market_db, source.key, bars_to_write, replace_windows=batch.replace_windows
-    )
-    upserted_actions = upsert_corporate_actions(settings.market_db, source.key, actions_to_write)
+    upcoming_div: tuple[str | None, str | None] | None = None
     if norm_ccy == "USD" and "." not in symbol:
         ex_date, pay_date = _fetch_upcoming_us_dividend(symbol)
         if ex_date or pay_date:
-            upsert_upcoming_dividend(
-                settings.market_db,
-                source_key=source.key,
-                ex_date=ex_date,
-                pay_date=pay_date,
-                provider=provider_label,
-                updated_at=now_iso,
-            )
-    final_status = "ok" if (upserted_bars > 0 or latest_existing) else "error"
-    upsert_instrument(
+            upcoming_div = (ex_date, pay_date)
+
+    final_status = "ok" if (bars_to_write or latest_existing) else "error"
+    ingest_res = upsert_market_session(
         settings.market_db,
         source_key=source.key,
         market_symbol=symbol,
@@ -284,14 +274,18 @@ def _sync_single_source(
         shares_outstanding=shares,
         provider=provider_label,
         updated_at=now_iso,
+        bars=bars_to_write,
+        actions=actions_to_write,
+        replace_windows=batch.replace_windows,
+        upcoming_dividend=upcoming_div,
     )
     return {
         "source_key": source.key,
         "symbol": symbol,
         "exchange": mic or "",
         "status": final_status,
-        "bars_upserted": upserted_bars,
-        "actions_upserted": upserted_actions,
+        "bars_upserted": ingest_res.bars_upserted,
+        "actions_upserted": ingest_res.actions_upserted,
     }
 
 

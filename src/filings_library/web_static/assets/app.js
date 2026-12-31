@@ -1611,17 +1611,50 @@ export function renderBankCompsPaneHtml({
     return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">${esc(error)}</div>`;
   }
   const allBanks = Array.isArray(data?.banks) ? [...data.banks] : [];
-  const followedCount = allBanks.filter((b) => b.followed !== false).length;
-  const hasPeers = followedCount > 0 && followedCount < allBanks.length;
-  const onlyFollowed = hasPeers && scope === "followed";
-  const banks = onlyFollowed ? allBanks.filter((b) => b.followed !== false) : allBanks;
+  const followedBanks = allBanks.filter((b) => b.followed !== false);
+  const followedCount = followedBanks.length;
+  const peerCount = allBanks.length - followedCount;
+  const incompleteFollowed = Array.isArray(data?.incomplete_followed)
+    ? data.incomplete_followed.map((k) => String(k || "").trim()).filter(Boolean)
+    : [];
+  const incompletePeers = Array.isArray(data?.incomplete_peers)
+    ? data.incomplete_peers.map((k) => String(k || "").trim()).filter(Boolean)
+    : [];
+  const incompleteAll = Array.isArray(data?.incomplete_keys)
+    ? data.incomplete_keys.map((k) => String(k || "").trim()).filter(Boolean)
+    : [];
+  const onlyFollowed = scope === "followed";
+  const hasPeers =
+    (peerCount > 0 || incompletePeers.length > 0) &&
+    (followedCount > 0 || incompleteFollowed.length > 0 || onlyFollowed);
+  const banks = onlyFollowed ? followedBanks : allBanks;
   const medians = onlyFollowed ? data?.medians_followed || {} : data?.medians || {};
   const counts = onlyFollowed ? data?.counts_followed || {} : data?.counts || {};
   const exportHref = onlyFollowed
     ? "/api/banks/comps/export/xlsx?scope=followed"
     : "/api/banks/comps/export/xlsx";
+  const incompleteKeys = onlyFollowed ? incompleteFollowed : incompleteAll;
+  const scopeToggleHtml = hasPeers
+    ? `<div class="comps-scope" role="group" aria-label="Banks shown">
+                <button type="button" class="btn btn-sm ${onlyFollowed ? "" : "active"}" aria-pressed="${!onlyFollowed}" data-comps-scope="all">All (${allBanks.length})</button>
+                <button type="button" class="btn btn-sm ${onlyFollowed ? "active" : ""}" aria-pressed="${onlyFollowed}" data-comps-scope="followed">Followed (${followedCount})</button>
+              </div>`
+    : "";
+  const incompleteNoticeHtml = incompleteKeys.length
+    ? `<div class="xbrl-inline-bar bank-comps-incomplete-warning" role="alert"><div class="doc-sub" style="color:var(--warn, #d97706);">⚠ Incomplete bank coverage: figures unavailable or degraded for ${esc(incompleteKeys.join(", "))}.</div></div>`
+    : "";
   if (!banks.length) {
-    return `<div class="dossier-header"><h2>Bank Peer Comps</h2></div><div class="empty-state">No bank issuers with financial data in your authorized coverage yet.</div>`;
+    return `
+      <div class="dossier-header">
+        <div><h2>Bank Peer Comps</h2></div>
+        <div class="dossier-actions">
+          ${scopeToggleHtml}
+          <a class="btn btn-sm" href="${exportHref}" download="bank-peer-comps.xlsx">Export .xlsx</a>
+        </div>
+      </div>
+      ${incompleteNoticeHtml}
+      <div class="empty-state">No bank issuers with financial data in your authorized coverage yet.</div>
+    `;
   }
 
   const sortKey = sort?.key || "p_to_tbv";
@@ -1795,17 +1828,11 @@ export function renderBankCompsPaneHtml({
         <div class="doc-sub">${banks.length} banks · Imp. CoE: zero-growth, full-payout (ordinary earnings / mkt cap) · RoTBV: opening/closing avg TBV · Click headers to sort</div>
       </div>
       <div class="dossier-actions">
-        ${
-          hasPeers
-            ? `<div class="comps-scope" role="group" aria-label="Banks shown">
-                <button type="button" class="btn btn-sm ${onlyFollowed ? "" : "active"}" aria-pressed="${!onlyFollowed}" data-comps-scope="all">All (${allBanks.length})</button>
-                <button type="button" class="btn btn-sm ${onlyFollowed ? "active" : ""}" aria-pressed="${onlyFollowed}" data-comps-scope="followed">Followed (${followedCount})</button>
-              </div>`
-            : ""
-        }
+        ${scopeToggleHtml}
         <a class="btn btn-sm" href="${exportHref}" download="bank-peer-comps.xlsx">Export .xlsx</a>
       </div>
     </div>
+    ${incompleteNoticeHtml}
     ${renderBankCompsScatterSvg(banks, chartWidth)}
     <div class="table-card">
       <div class="table-scroll">

@@ -123,11 +123,14 @@ async def sync_segments_for_company(
         )
         await asyncio.sleep(max(0.0, min_interval_seconds - (time.monotonic() - last_request)))
         last_request = time.monotonic()
-        response = await client.get(safe_url)
-        response.raise_for_status()
-        if len(response.content) > MAX_INSTANCE_BYTES:
-            raise ValueError("SEC file exceeds the size limit")
-        return response.content
+        async with client.stream("GET", safe_url) as response:
+            response.raise_for_status()
+            chunks = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(chunks) + len(chunk) > MAX_INSTANCE_BYTES:
+                    raise ValueError("SEC file exceeds the size limit")
+                chunks.extend(chunk)
+            return bytes(chunks)
 
     written = 0
     headers = {"User-Agent": user_agent, "Accept-Encoding": "gzip, deflate"}

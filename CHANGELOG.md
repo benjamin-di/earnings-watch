@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.61.0] - 2026-12-31
+
+### Changed
+
+- Require an initialized filings database (`filings-library init` or `filings-library sync`) before running read-only filings CLI commands or `filings-library serve`, and refuse to open writable filings stores whose `PRAGMA user_version` exceeds the supported schema version.
+- Restrict HLS webcast transcription to bounded local VOD staging (single-file byterange and bounded multi-segment playlists with `#EXT-X-ENDLIST`, rejecting `#EXT-X-MAP`, cross-host URIs, and remote `ffmpeg` network access) and restrict local audio normalization to `-protocol_whitelist file`.
+- Wrap the `earnings_market_data` MCP tool in the standard `@envelope` response format and reject duplicate `Authorization` headers in bearer authentication.
+- Stream ESEF HTTP, remote ZIP range/central-directory/decompression, SEC segment, and TLS AIA certificate fetches under explicit byte caps and strict `206 Content-Range` validation.
+
+### Added
+
+- Add `filings-library init` to initialize the filings SQLite database and content-addressed store explicitly and idempotently.
+- Report scope-split degraded bank coverage (`incomplete_followed`, `incomplete_peers`, `incomplete_keys`) in `/api/banks/comps`, include a `COVERAGE` check row in `/api/banks/comps/export/xlsx`, and display a scope-aware incomplete-coverage warning banner in the Bank Peer Comps UI.
+
+### Fixed
+
+- Defer filings routine-report eviction into the transactional document admission path so quota failures roll back atomically without deleting victims or leaving orphan CAS blobs, exempt zero-delta link-to-full upgrades from eviction, protect amendment base documents from eviction, and prevent concurrent duplicate `external_id` writes from downgrading full filings.
+- Publish SEC `companyfacts` and per-issuer `backfill-capital-returns --rebuild` updates atomically, and reject writes on read-only CAS handles.
+- Preserve the last good bank snapshot when a refresh fails, record refresh failures against the input data version so missing CAS objects surface as incomplete until recovered, and keep followed-only Bank Peer Comps scope filtering, medians, export links, and warnings consistent when all followed banks fail.
+- Commit market session bars, corporate actions, replace windows, and upcoming dividends in a single `eod-market-data` batch per issuer.
+- Stage `earnings.db` initialization and `calendar.key` creation privately before exclusive `os.link` publication, reject empty keys or unsupported schema versions before mutating journal mode, and stage `restore()` (WAL switch, `database_id` rotation and read-back verification, and integrity checks) before backing up into the destination database with a progress-aware lock deadline.
+- Classify transient DNS (`EAI_AGAIN`/`EAI_FAIL`) and HTTP 429/5xx/timeout errors during webcast transcription as retryable without exhausting retries in a single drain, and scrub signed media URLs from persisted job errors and CLI diagnostics.
+
+### Upgrade
+
+- Action required: none for existing installations; fresh deployments must run `filings-library init` (or `filings-library sync`) before read-only filings commands or `filings-library serve`.
+- Rollback: Compatible with 0.60.3 storage and configuration.
+
 ## [0.60.3] - 2026-12-30
 
 ### Changed
